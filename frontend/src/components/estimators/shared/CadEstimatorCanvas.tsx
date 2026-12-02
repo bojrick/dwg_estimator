@@ -63,7 +63,7 @@ function isExactCadMark(raw: string, targetUpper: string): boolean {
   const clean = raw.trim().toUpperCase();
   if (clean === targetUpper) return true;
   const escaped = targetUpper.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const regex = new RegExp(`(^|[^A-Z0-9\\-_])(${escaped})([^A-Z0-9\\-_]|$)`);
+  const regex = new RegExp(`(^|[^A-Z0-9\\-_'])(${escaped})([^A-Z0-9\\-_']|$)`);
   return regex.test(clean);
 }
 

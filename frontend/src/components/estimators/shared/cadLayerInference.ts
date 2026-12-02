@@ -1,7 +1,10 @@
 import { WorldBBox } from './CadEstimatorCanvas';
 import {
   RoomDefinition,
+  ExcludedVoidPolygon,
   OpeningDefinition,
+  OpeningInstanceGeometry,
+  OpeningType,
   ArchitecturalParameters,
 } from '../ArchitecturalEstimator/types';
 import {
@@ -958,6 +961,7 @@ export interface ArchInferenceResult {
   inferredFloorHeightM?: number;
   inferredPlinthHeightM?: number;
   excludedTitleZones: WorldBBox[];
+  excludedVoids?: ExcludedVoidPolygon[];
   wallSegments: DetectedWallSegment[];
   columnFootprints: WorldBBox[];
 }
@@ -1497,6 +1501,1567 @@ export function classifySheetViewType(
   };
 }
 
+interface OpeningHeightNotes {
+  doorHeightM: number;
+  sliderHeightM: number;
+  windowHeightM: number;
+  windowSillM: number;
+  kitchenWindowHeightM?: number;
+  kitchenWindowSillM?: number;
+  ventHeightM: number;
+}
+
+function parseLengthNoteToMeters(rawVal: number, unit?: string): number {
+  const u = (unit || '').toLowerCase();
+  if (u === 'mm' || (!u && rawVal >= 100)) return rawVal / 1000;
+  if (u === 'cm' || (!u && rawVal >= 20)) return rawVal / 100;
+  return rawVal;
+}
+
+function parseOpeningHeightNotes(
+  rawData: any,
+  box: WorldBBox | null | undefined,
+  clearWallHeightM: number
+): OpeningHeightNotes {
+  let doorHeightM = 2.1;
+  let sliderToBeamBottom = false;
+  let windowSillM: number | undefined;
+  let kitchenWindowSillM: number | undefined;
+
+  for (const t of rawData?.texts || []) {
+    if (!t?.text || !inBox(t.x, t.y, box)) continue;
+    const cleaned = stripDxfMtext(String(t.text));
+    for (const line of cleaned.split('\n')) {
+      const mDoor = line.match(/DOOR\s+HEIGHT\s*[:=]?\s*(\d{1,4}(?:\.\d+)?)\s*(MM|CM|M)?/i);
+      if (mDoor) {
+        const h = parseLengthNoteToMeters(parseFloat(mDoor[1]), mDoor[2]);
+        if (h >= 1.8 && h <= 3.5) doorHeightM = Math.round(h * 100) / 100;
+      }
+      if (/SD\.?\s*BEAM\s*BOTTOM|SLIDING\s*DOOR.*BEAM/i.test(line)) {
+        sliderToBeamBottom = true;
+      }
+      const mSill = line.match(
+        /WINDOW\s+SILL\s+(?:HEIGHT|HT\.?|LVL)?\s*[:=]?\s*(\d{1,4}(?:\.\d+)?)\s*(MM|CM|M)?/i
+      );
+      if (mSill) {
+        const sill = parseLengthNoteToMeters(parseFloat(mSill[1]), mSill[2]);
+        if (sill >= 0.1 && sill <= 2.2) {
+          if (/KITCHEN/i.test(line)) {
+            kitchenWindowSillM = Math.round(sill * 100) / 100;
+          } else {
+            windowSillM = Math.round(sill * 100) / 100;
+          }
+        }
+      }
+    }
+  }
+
+  const windowHeightM =
+    windowSillM !== undefined
+      ? Math.max(0.6, Math.round((clearWallHeightM - windowSillM) * 100) / 100)
+      : 1.2;
+  const kitchenWindowHeightM =
+    kitchenWindowSillM !== undefined
+      ? Math.max(0.5, Math.round((clearWallHeightM - kitchenWindowSillM) * 100) / 100)
+      : undefined;
+
+  return {
+    doorHeightM,
+    sliderHeightM: sliderToBeamBottom ? Math.round(clearWallHeightM * 100) / 100 : doorHeightM,
+    windowHeightM,
+    windowSillM: windowSillM ?? 0.9,
+    kitchenWindowHeightM,
+    kitchenWindowSillM,
+    ventHeightM: 0.6,
+  };
+}
+
+const OPENING_TAG_RE =
+  /^(MD\d*'?|FD\d*'?|SD\d*'?|D\d{1,2}'?|W\d{1,2}'?|KW\d*'?|V\d{1,2}'?|D'|W'|D|W|V)(?:$|[\s(:-])/i;
+
+function medianOf(nums: number[]): number {
+  if (nums.length === 0) return 0;
+  const sorted = [...nums].sort((a, b) => a - b);
+  const mid = Math.floor(sorted.length / 2);
+  return sorted.length % 2 === 1 ? sorted[mid] : 0.5 * (sorted[mid - 1] + sorted[mid]);
+}
+
+function detectGeometricOpenings(
+  rawData: any,
+  scaleToM: number,
+  box: WorldBBox | null | undefined,
+  roleByLayer: Map<string, string>,
+  fence: TitleBlockFence,
+  texts: any[],
+  clearWallHeightM: number
+): OpeningDefinition[] {
+  const scheduleSizeByMark = new Map<string, [number, number]>();
+  const schedLineRe =
+    /\b(MD\d*'?|FD\d*'?|SD\d*'?|D\d{1,2}'?|W\d{1,2}'?|KW\d*'?|V\d{1,2}'?)\b[\s:=\-–]*(.+)/i;
+  for (const t of texts) {
+    const cleaned = stripDxfMtext(String(t.text || ''));
+    for (const line of cleaned.split('\n')) {
+      const m = line.match(schedLineRe);
+      if (m) {
+        const mark = m[1].toUpperCase();
+        const dims = parseDimTokenToMeters(m[2]);
+        if (dims && dims[0] >= 0.4 && dims[0] <= 4.5 && dims[1] >= 0.4 && dims[1] <= 3.5) {
+          scheduleSizeByMark.set(mark, dims);
+        }
+      }
+    }
+  }
+
+  const notes = parseOpeningHeightNotes(rawData, box, clearWallHeightM);
+
+  interface GeomInstance {
+    kind: 'door' | 'window' | 'opening';
+    bbox: WorldBBox;
+    center: [number, number];
+    widthM: number;
+    layer: string;
+    assignedMark?: string;
+    boundTagCoord?: [number, number];
+  }
+
+  const geomInstances: GeomInstance[] = [];
+  const halfPadDoor = 0.08 / Math.max(scaleToM, 1e-5);
+  const halfPadThin = 0.055 / Math.max(scaleToM, 1e-5);
+
+  // 1a) Physical DOOR leaf lines (0.50 .. 2.40 m on door layers, excluding OPEN)
+  for (const ln of rawData?.lines || []) {
+    if (!ln?.start || !ln?.end) continue;
+    if (!inBox(ln.start[0], ln.start[1], box) && !inBox(ln.end[0], ln.end[1], box)) continue;
+    if (isSegmentExcludedByFence(ln.start[0], ln.start[1], ln.end[0], ln.end[1], fence, scaleToM)) {
+      continue;
+    }
+    const layer = ln.layer || '0';
+    if (/\bOPEN\b/i.test(layer)) continue;
+    const role = roleByLayer.get(layer) || inferLayerRole(layer, 'architectural');
+    if (role !== 'door') continue;
+    const lenM = Math.hypot(ln.end[0] - ln.start[0], ln.end[1] - ln.start[1]) * scaleToM;
+    if (lenM < 0.5 || lenM > 2.4) continue;
+    const minX = Math.min(ln.start[0], ln.end[0]);
+    const maxX = Math.max(ln.start[0], ln.end[0]);
+    const minY = Math.min(ln.start[1], ln.end[1]);
+    const maxY = Math.max(ln.start[1], ln.end[1]);
+    geomInstances.push({
+      kind: 'door',
+      bbox: {
+        min_x: minX - halfPadDoor,
+        min_y: minY - halfPadDoor,
+        max_x: maxX + halfPadDoor,
+        max_y: maxY + halfPadDoor,
+      },
+      center: [0.5 * (minX + maxX), 0.5 * (minY + maxY)],
+      widthM: Math.round(lenM * 100) / 100,
+      layer,
+    });
+  }
+
+  // 1b) Door swing ARCs (for drawings using ARC swings without leaf lines)
+  for (const ac of rawData?.arcs_circles || []) {
+    if (ac.type !== 'ARC' || !ac.center || !inBox(ac.center[0], ac.center[1], box)) continue;
+    if (isPointInExcludedZones(ac.center[0], ac.center[1], fence)) continue;
+    const rM = (ac.radius || 0) * scaleToM;
+    const layer = ac.layer || 'ARC-SWING';
+    const role = roleByLayer.get(layer) || inferLayerRole(layer, 'architectural');
+    if (rM < 0.6 || rM > 1.4 || (role !== 'door' && role !== 'wall' && role !== 'general')) {
+      continue;
+    }
+    const alreadyHasDoor = geomInstances.some(
+      (g) =>
+        g.kind === 'door' &&
+        Math.hypot(g.center[0] - ac.center[0], g.center[1] - ac.center[1]) * scaleToM <= rM + 0.45
+    );
+    if (alreadyHasDoor) continue;
+    const r = ac.radius || 0;
+    geomInstances.push({
+      kind: 'door',
+      bbox: {
+        min_x: ac.center[0] - r,
+        min_y: ac.center[1] - r,
+        max_x: ac.center[0] + r,
+        max_y: ac.center[1] + r,
+      },
+      center: [ac.center[0], ac.center[1]],
+      widthM: Math.round(rM * 100) / 100,
+      layer,
+    });
+  }
+
+  // 1c) Group parallel frame lines for WINDOW / SD / V and OPEN cased openings
+  const bundleParallelLines = (kind: 'window' | 'opening', minLenM: number) => {
+    interface FrameSeg {
+      horiz: boolean;
+      minX: number;
+      maxX: number;
+      minY: number;
+      maxY: number;
+      len: number;
+      layer: string;
+    }
+    const segs: FrameSeg[] = [];
+    for (const ln of rawData?.lines || []) {
+      if (!ln?.start || !ln?.end) continue;
+      if (!inBox(ln.start[0], ln.start[1], box) && !inBox(ln.end[0], ln.end[1], box)) continue;
+      if (isSegmentExcludedByFence(ln.start[0], ln.start[1], ln.end[0], ln.end[1], fence, scaleToM)) {
+        continue;
+      }
+      const layer = ln.layer || '0';
+      const isOpenLayer = /\bOPEN\b/i.test(layer);
+      const role = roleByLayer.get(layer) || inferLayerRole(layer, 'architectural');
+      if (kind === 'opening' && !isOpenLayer) continue;
+      if (kind === 'window' && (isOpenLayer || role !== 'window')) continue;
+      const dx = Math.abs(ln.end[0] - ln.start[0]);
+      const dy = Math.abs(ln.end[1] - ln.start[1]);
+      const len = Math.hypot(dx, dy);
+      if (len * scaleToM < minLenM) continue;
+      segs.push({
+        horiz: dy <= dx,
+        minX: Math.min(ln.start[0], ln.end[0]),
+        maxX: Math.max(ln.start[0], ln.end[0]),
+        minY: Math.min(ln.start[1], ln.end[1]),
+        maxY: Math.max(ln.start[1], ln.end[1]),
+        len,
+        layer,
+      });
+    }
+    if (segs.length === 0) return;
+
+    const parent = segs.map((_, i) => i);
+    const find = (i: number): number => {
+      while (parent[i] !== i) {
+        parent[i] = parent[parent[i]];
+        i = parent[i];
+      }
+      return i;
+    };
+    const maxTransGapWorld = 0.16 / Math.max(scaleToM, 1e-5);
+    for (let i = 0; i < segs.length; i++) {
+      const a = segs[i];
+      for (let j = i + 1; j < segs.length; j++) {
+        const b = segs[j];
+        if (a.horiz !== b.horiz) continue;
+        const ov = a.horiz
+          ? Math.min(a.maxX, b.maxX) - Math.max(a.minX, b.minX)
+          : Math.min(a.maxY, b.maxY) - Math.max(a.minY, b.minY);
+        const tGap = a.horiz
+          ? Math.max(0, Math.max(a.minY, b.minY) - Math.min(a.maxY, b.maxY))
+          : Math.max(0, Math.max(a.minX, b.minX) - Math.min(a.maxX, b.maxX));
+        if (ov >= 0.7 * Math.min(a.len, b.len) && tGap <= maxTransGapWorld) {
+          const ri = find(i);
+          const rj = find(j);
+          if (ri !== rj) parent[ri] = rj;
+        }
+      }
+    }
+
+    const groups = new Map<number, FrameSeg[]>();
+    segs.forEach((s, i) => {
+      const root = find(i);
+      const arr = groups.get(root);
+      if (arr) arr.push(s);
+      else groups.set(root, [s]);
+    });
+
+    groups.forEach((grp) => {
+      const minX = Math.min(...grp.map((s) => s.minX));
+      const maxX = Math.max(...grp.map((s) => s.maxX));
+      const minY = Math.min(...grp.map((s) => s.minY));
+      const maxY = Math.max(...grp.map((s) => s.maxY));
+      const spanM = Math.max(maxX - minX, maxY - minY) * scaleToM;
+      if (spanM < minLenM || spanM > 5.0) return;
+      geomInstances.push({
+        kind,
+        bbox: {
+          min_x: maxX - minX < halfPadThin * 2 ? minX - halfPadThin : minX,
+          min_y: maxY - minY < halfPadThin * 2 ? minY - halfPadThin : minY,
+          max_x: maxX - minX < halfPadThin * 2 ? maxX + halfPadThin : maxX,
+          max_y: maxY - minY < halfPadThin * 2 ? maxY + halfPadThin : maxY,
+        },
+        center: [0.5 * (minX + maxX), 0.5 * (minY + maxY)],
+        widthM: Math.round(spanM * 100) / 100,
+        layer: grp[0].layer,
+        assignedMark: kind === 'opening' ? 'OPEN' : undefined,
+      });
+    });
+  };
+
+  bundleParallelLines('window', 0.25);
+  bundleParallelLines('opening', 0.5);
+
+  // 2) Extract opening tags (preserving prime marks like D2')
+  interface TagToken {
+    mark: string;
+    x: number;
+    y: number;
+    layer: string;
+    kindHint: 'door' | 'window' | 'sliding_door';
+  }
+  const tags: TagToken[] = [];
+  for (const t of texts) {
+    const line0 = stripDxfMtext(String(t.text || '')).split('\n')[0].trim();
+    const m = line0.match(OPENING_TAG_RE);
+    if (!m) continue;
+    const mark = m[1].toUpperCase();
+    const kindHint: TagToken['kindHint'] = mark.startsWith('SD')
+      ? 'sliding_door'
+      : mark.startsWith('W') || mark.startsWith('KW') || mark.startsWith('V')
+      ? 'window'
+      : 'door';
+    tags.push({ mark, x: t.x, y: t.y, layer: t.layer || '0', kindHint });
+  }
+
+  // 3) Greedy 1-to-1 nearest tag-to-geometry binding
+  const candPairs: { score: number; distM: number; gi: number; ti: number }[] = [];
+  for (let gi = 0; gi < geomInstances.length; gi++) {
+    const g = geomInstances[gi];
+    if (g.kind === 'opening') continue;
+    for (let ti = 0; ti < tags.length; ti++) {
+      const tag = tags[ti];
+      const compatible =
+        (g.kind === 'door' && (tag.kindHint === 'door' || tag.kindHint === 'sliding_door')) ||
+        (g.kind === 'window' && (tag.kindHint === 'window' || tag.kindHint === 'sliding_door'));
+      if (!compatible) continue;
+      const distM = Math.hypot(tag.x - g.center[0], tag.y - g.center[1]) * scaleToM;
+      if (distM > 1.65) continue;
+      let penalty = 0;
+      if (tag.kindHint === 'sliding_door' && g.kind === 'window' && g.widthM < 1.1) penalty += 5;
+      if (tag.mark.startsWith('V') && g.widthM > 1.1) penalty += 5;
+      if (tag.mark === 'W' && g.widthM < 0.75) penalty += 3;
+      candPairs.push({ score: distM + penalty, distM, gi, ti });
+    }
+  }
+  candPairs.sort((a, b) => a.score - b.score || a.distM - b.distM);
+
+  const usedGeom = new Set<number>();
+  const usedTag = new Set<number>();
+  for (const p of candPairs) {
+    if (usedGeom.has(p.gi) || usedTag.has(p.ti)) continue;
+    usedGeom.add(p.gi);
+    usedTag.add(p.ti);
+    geomInstances[p.gi].assignedMark = tags[p.ti].mark;
+    geomInstances[p.gi].boundTagCoord = [tags[p.ti].x, tags[p.ti].y];
+  }
+
+  // 4) Cross-check numeric dimension texts (e.g. 01_Shreem_Dim) within 0.85m
+  const dimNums: { val: number; x: number; y: number }[] = [];
+  for (const t of texts) {
+    const s = stripDxfMtext(String(t.text || '')).trim();
+    if (!/^\d+(?:\.\d{1,3})?$/.test(s)) continue;
+    const val = parseFloat(s);
+    if (val >= 0.35 && val <= 4.5) dimNums.push({ val, x: t.x, y: t.y });
+  }
+  for (const g of geomInstances) {
+    let bestDim: { val: number; d: number } | null = null;
+    for (const dn of dimNums) {
+      if (Math.abs(dn.val - g.widthM) > 0.03) continue;
+      const d = Math.hypot(dn.x - g.center[0], dn.y - g.center[1]) * scaleToM;
+      if (d <= 0.85 && (!bestDim || d < bestDim.d)) bestDim = { val: dn.val, d };
+    }
+    if (bestDim) g.widthM = Math.round(bestDim.val * 100) / 100;
+  }
+
+  // 5) Inherit closest labeled mark (±30 mm) for unlabeled physical doors / windows
+  const inheritUnlabeled = (kind: 'door' | 'window', fallbackMark: string) => {
+    const widthsByMark = new Map<string, number[]>();
+    for (const g of geomInstances) {
+      if (g.kind !== kind || !g.assignedMark) continue;
+      const arr = widthsByMark.get(g.assignedMark);
+      if (arr) arr.push(g.widthM);
+      else widthsByMark.set(g.assignedMark, [g.widthM]);
+    }
+    const markStats = Array.from(widthsByMark.entries()).map(([mark, ws]) => ({
+      mark,
+      medianW: medianOf(ws),
+      count: ws.length,
+    }));
+    for (const g of geomInstances) {
+      if (g.kind !== kind || g.assignedMark) continue;
+      const matches = markStats
+        .filter((ms) => Math.abs(ms.medianW - g.widthM) <= 0.031)
+        .sort(
+          (a, b) =>
+            Math.abs(a.medianW - g.widthM) - Math.abs(b.medianW - g.widthM) || b.count - a.count
+        );
+      g.assignedMark = matches.length > 0 ? matches[0].mark : fallbackMark;
+    }
+  };
+  inheritUnlabeled('door', 'D_UNLABELED');
+  inheritUnlabeled('window', 'W_UNLABELED');
+
+  // 6) Tag-only fallback for sheets without physical door/window leaf geometry
+  const fallbackBoxHalf = 0.25 / Math.max(scaleToM, 1e-5);
+  tags.forEach((tag, ti) => {
+    if (usedTag.has(ti)) return;
+    let w = 0.9;
+    if (tag.mark.startsWith('W') || tag.mark.startsWith('KW')) {
+      w = tag.mark === 'W1' ? 1.5 : tag.mark === 'W2' ? 1.2 : 1.0;
+    } else if (tag.mark.startsWith('V')) {
+      w = 0.6;
+    } else if (tag.mark.startsWith('SD')) {
+      w = 1.8;
+    } else if (tag.mark.startsWith('MD')) {
+      w = 1.05;
+    } else if (tag.mark.startsWith('D2') || tag.mark.startsWith('D3')) {
+      w = 0.75;
+    }
+    const sched = scheduleSizeByMark.get(tag.mark);
+    if (sched) w = Math.round(sched[0] * 100) / 100;
+    geomInstances.push({
+      kind: tag.kindHint === 'window' ? 'window' : 'door',
+      bbox: {
+        min_x: tag.x - fallbackBoxHalf,
+        min_y: tag.y - fallbackBoxHalf,
+        max_x: tag.x + fallbackBoxHalf,
+        max_y: tag.y + fallbackBoxHalf,
+      },
+      center: [tag.x, tag.y],
+      widthM: w,
+      layer: tag.layer,
+      assignedMark: tag.mark,
+      boundTagCoord: [tag.x, tag.y],
+    });
+  });
+
+  // 7) Group instances by mark and resolve note-driven heights
+  const byMark = new Map<string, GeomInstance[]>();
+  for (const g of geomInstances) {
+    const mark = g.assignedMark || 'OPEN';
+    const arr = byMark.get(mark);
+    if (arr) arr.push(g);
+    else byMark.set(mark, [g]);
+  }
+
+  const orderRank = (mark: string) => {
+    if (mark === 'OPEN') return 5;
+    if (mark.startsWith('SD')) return 2;
+    if (mark.startsWith('W') || mark.startsWith('KW')) return 3;
+    if (mark.startsWith('V')) return 4;
+    return 1;
+  };
+
+  const sortedMarks = Array.from(byMark.keys()).sort(
+    (a, b) => orderRank(a) - orderRank(b) || a.localeCompare(b)
+  );
+
+  return sortedMarks.map((mark, idx) => {
+    const list = byMark.get(mark)!;
+    const first = list[0];
+    let type: OpeningType = 'door';
+    if (mark === 'OPEN' || first.kind === 'opening') type = 'opening';
+    else if (mark.startsWith('SD')) type = 'sliding_door';
+    else if (mark.startsWith('V')) type = 'ventilator';
+    else if (mark.startsWith('W') || mark.startsWith('KW')) type = 'window';
+
+    let w = Math.round(medianOf(list.map((g) => g.widthM)) * 100) / 100;
+    let h =
+      type === 'opening'
+        ? Math.round(clearWallHeightM * 100) / 100
+        : type === 'sliding_door'
+        ? notes.sliderHeightM
+        : type === 'ventilator'
+        ? notes.ventHeightM
+        : type === 'window'
+        ? notes.windowHeightM
+        : notes.doorHeightM;
+    let sillHeightM: number | undefined = type === 'window' ? notes.windowSillM : undefined;
+
+    if (
+      type === 'window' &&
+      notes.kitchenWindowHeightM !== undefined &&
+      (mark === 'W1' || mark.startsWith('KW') || w < 0.7)
+    ) {
+      h = notes.kitchenWindowHeightM;
+      sillHeightM = notes.kitchenWindowSillM;
+    }
+
+    const sched = scheduleSizeByMark.get(mark);
+    if (sched) {
+      w = Math.round(sched[0] * 100) / 100;
+      h = Math.round(sched[1] * 100) / 100;
+    }
+
+    const instances: OpeningInstanceGeometry[] = list.map((g) => ({
+      bbox: g.bbox,
+      center: g.center,
+      widthM: g.widthM,
+      tag: g.assignedMark,
+    }));
+
+    const desc =
+      type === 'opening'
+        ? `Cased Opening (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
+        : type === 'sliding_door'
+        ? `Glazed Sliding Door (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
+        : type === 'window'
+        ? `CAD Window (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
+        : type === 'ventilator'
+        ? `CAD Ventilator (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
+        : `CAD Door (${w.toFixed(2)}m × ${h.toFixed(2)}m)`;
+
+    return {
+      id: `op_${idx + 1}_${mark}`,
+      mark,
+      type,
+      widthM: w,
+      heightM: h,
+      count: list.length,
+      included: true,
+      description: desc,
+      sourceLayer: first.layer,
+      sillHeightM,
+      instances,
+    };
+  });
+}
+
+interface DcelSegInput {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  isParapetOrRailing: boolean;
+  isWallEdge: boolean;
+}
+
+interface PolygonizedFace {
+  pts: [number, number][];
+  holes?: [number, number][][];
+  areaM2: number;
+  perimM: number;
+  parapetLengthM: number;
+  bbox: WorldBBox;
+}
+
+function pointSegDistSq(px: number, py: number, x1: number, y1: number, x2: number, y2: number): number {
+  const dx = x2 - x1;
+  const dy = y2 - y1;
+  const l2 = dx * dx + dy * dy;
+  if (l2 <= 1e-12) return (px - x1) * (px - x1) + (py - y1) * (py - y1);
+  let t = ((px - x1) * dx + (py - y1) * dy) / l2;
+  t = Math.max(0, Math.min(1, t));
+  const qx = x1 + t * dx;
+  const qy = y1 + t * dy;
+  return (px - qx) * (px - qx) + (py - qy) * (py - qy);
+}
+
+function simplifyClosedPoly(pts: [number, number][]): [number, number][] {
+  if (pts.length <= 3) return pts;
+  const out: [number, number][] = [];
+  const n = pts.length;
+  for (let i = 0; i < n; i++) {
+    const prev = pts[(i - 1 + n) % n];
+    const curr = pts[i];
+    const next = pts[(i + 1) % n];
+    const dx1 = curr[0] - prev[0];
+    const dy1 = curr[1] - prev[1];
+    const dx2 = next[0] - curr[0];
+    const dy2 = next[1] - curr[1];
+    const l1 = Math.hypot(dx1, dy1);
+    const l2 = Math.hypot(dx2, dy2);
+    if (l1 < 1e-6 || l2 < 1e-6) continue;
+    const cross = Math.abs(dx1 * dy2 - dy1 * dx2) / (l1 * l2);
+    const dot = (dx1 * dx2 + dy1 * dy2) / (l1 * l2);
+    if (cross < 0.02 && dot > 0) continue; // Collinear straight continuation
+    out.push(curr);
+  }
+  return out.length >= 3 ? out : pts;
+}
+
+function extractColumnPolygons(
+  rawData: any,
+  scaleToM: number,
+  box: WorldBBox | null | undefined,
+  fence: TitleBlockFence
+): { pts: [number, number][]; cx: number; cy: number; areaM2: number; bbox: WorldBBox }[] {
+  const cols: { pts: [number, number][]; cx: number; cy: number; areaM2: number; bbox: WorldBBox }[] = [];
+  const pushPoly = (rawPts: number[][], layer?: string) => {
+    if (!rawPts || rawPts.length < 3) return;
+    if (!COLUMN_LAYER_RE.test(String(layer || ''))) return;
+    if (!rawPts.some((p) => inBox(p[0], p[1], box))) return;
+    if (isPolyExcludedByFence(rawPts, fence, scaleToM)) return;
+    const areaM2 = polyAreaWorld(rawPts) * scaleToM * scaleToM;
+    if (areaM2 < 0.03 || areaM2 > 4.0) return;
+    const pts = rawPts.map((p) => [p[0], p[1]] as [number, number]);
+    const b = bboxOfPoints(pts);
+    const cx = (b.min_x + b.max_x) * 0.5;
+    const cy = (b.min_y + b.max_y) * 0.5;
+    if (
+      cols.some(
+        (c) => Math.hypot((c.cx - cx) * scaleToM, (c.cy - cy) * scaleToM) < 0.12
+      )
+    ) {
+      return;
+    }
+    cols.push({ pts, cx, cy, areaM2, bbox: b });
+  };
+  for (const pl of rawData?.polylines || []) pushPoly(pl.points, pl.layer);
+  for (const h of rawData?.hatches || []) pushPoly(h.points, h.layer);
+  return cols;
+}
+
+function bridgeWallEndGaps(
+  wallSegs: { x1: number; y1: number; x2: number; y2: number }[],
+  scaleToM: number,
+  allBarrierSegs: DcelSegInput[]
+): DcelSegInput[] {
+  const invScale = 1 / Math.max(scaleToM, 1e-5);
+  const snapCell = 0.025 * invScale;
+  const tolSq = snapCell * snapCell;
+
+  interface IncidentSeg {
+    idx: number;
+    dx: number; // unit vector pointing AWAY from endpoint
+    dy: number;
+    lenM: number;
+  }
+  const vertMap = new Map<string, { x: number; y: number; inc: IncidentSeg[] }>();
+  const getKey = (x: number, y: number) =>
+    `${Math.round(x / snapCell)},${Math.round(y / snapCell)}`;
+
+  for (let i = 0; i < wallSegs.length; i++) {
+    const s = wallSegs[i];
+    const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+    const lenM = len * scaleToM;
+    if (lenM < 0.04) continue;
+    const ux = (s.x2 - s.x1) / len;
+    const uy = (s.y2 - s.y1) / len;
+
+    const k1 = getKey(s.x1, s.y1);
+    const v1 = vertMap.get(k1) || { x: s.x1, y: s.y1, inc: [] };
+    v1.inc.push({ idx: i, dx: ux, dy: uy, lenM });
+    vertMap.set(k1, v1);
+
+    const k2 = getKey(s.x2, s.y2);
+    const v2 = vertMap.get(k2) || { x: s.x2, y: s.y2, inc: [] };
+    v2.inc.push({ idx: i, dx: -ux, dy: -uy, lenM });
+    vertMap.set(k2, v2);
+  }
+
+  // Non-wall barriers (WINDOW, DOOR, OPEN, PARAPET, RAILING) already sealing an end-cap
+  const nonWallBarriers = allBarrierSegs.filter((b) => !b.isWallEdge);
+  const touchesNonWall = (x: number, y: number) =>
+    nonWallBarriers.some((b) => pointSegDistSq(x, y, b.x1, b.y1, b.x2, b.y2) <= tolSq);
+
+  interface TermTip {
+    x: number;
+    y: number;
+    outX: number;
+    outY: number;
+    c1?: [number, number];
+    c2?: [number, number];
+  }
+  const tips: TermTip[] = [];
+
+  // Case A: True double-line CAD wall end-caps (0.08–0.26m short segment with parallel back walls and NO perpendicular T-junction wall)
+  for (let i = 0; i < wallSegs.length; i++) {
+    const s = wallSegs[i];
+    const len = Math.hypot(s.x2 - s.x1, s.y2 - s.y1);
+    const lenM = len * scaleToM;
+    if (lenM < 0.08 || lenM > 0.27) continue;
+
+    const v1 = vertMap.get(getKey(s.x1, s.y1));
+    const v2 = vertMap.get(getKey(s.x2, s.y2));
+    if (!v1 || !v2) continue;
+
+    const tx = (s.x2 - s.x1) / len;
+    const ty = (s.y2 - s.y1) / len;
+    const nx = -ty;
+    const ny = tx;
+
+    const inc1 = v1.inc.filter((e) => e.idx !== i && e.lenM >= 0.14);
+    const inc2 = v2.inc.filter((e) => e.idx !== i && e.lenM >= 0.14);
+    if (inc1.length === 0 || inc2.length === 0) continue;
+
+    // Must not have any continuous sideways/cross wall sticking out beyond 0.25m at either cap corner
+    const hasSideways = [...inc1, ...inc2].some(
+      (e) => e.lenM > 0.26 && Math.abs(e.dx * tx + e.dy * ty) > 0.35
+    );
+    if (hasSideways) continue;
+
+    // All back segments at v1 and v2 must point into the SAME half-plane side (+n or -n)
+    const signs = [...inc1, ...inc2].map((e) => e.dx * nx + e.dy * ny);
+    const allPos = signs.every((d) => d > 0.85);
+    const allNeg = signs.every((d) => d < -0.85);
+    if (!allPos && !allNeg) continue;
+
+    // Outward direction into empty space is opposite the wall body side
+    const outX = allPos ? -nx : nx;
+    const outY = allPos ? -ny : ny;
+    const mx = (s.x1 + s.x2) * 0.5;
+    const my = (s.y1 + s.y2) * 0.5;
+    if (touchesNonWall(mx, my)) continue;
+
+    tips.push({
+      x: mx,
+      y: my,
+      outX,
+      outY,
+      c1: [s.x1, s.y1],
+      c2: [s.x2, s.y2],
+    });
+  }
+
+  // Case B: Degree-1 free wall endpoints (e.g. single-line walls or uncapped nibs)
+  for (const v of vertMap.values()) {
+    if (v.inc.length !== 1) continue;
+    const e = v.inc[0];
+    if (e.lenM < 0.25) continue;
+    if (touchesNonWall(v.x, v.y)) continue;
+    tips.push({ x: v.x, y: v.y, outX: -e.dx, outY: -e.dy });
+  }
+
+  const bridges: DcelSegInput[] = [];
+  const usedPairs = new Set<string>();
+  const pairedTips = new Set<number>();
+  const extWorld = 0.06 * invScale;
+  const minGapM = 0.45;
+  const maxGapM = 3.85;
+  const maxPerpM = 0.18;
+
+  const isGapClear = (ax: number, ay: number, bx: number, by: number): boolean => {
+    const mx = (ax + bx) * 0.5;
+    const my = (ay + by) * 0.5;
+    const midTolSq = (0.14 * invScale) ** 2;
+    return !allBarrierSegs.some((seg) => {
+      const slen = Math.hypot(seg.x2 - seg.x1, seg.y2 - seg.y1) * scaleToM;
+      if (slen < 0.2) return false;
+      return pointSegDistSq(mx, my, seg.x1, seg.y1, seg.x2, seg.y2) <= midTolSq;
+    });
+  };
+
+  for (let i = 0; i < tips.length; i++) {
+    const a = tips[i];
+    let bestJ = -1;
+    let bestScore = Infinity;
+
+    for (let j = 0; j < tips.length; j++) {
+      if (i === j) continue;
+      const b = tips[j];
+      if (a.outX * b.outX + a.outY * b.outY > -0.94) continue;
+      const vx = b.x - a.x;
+      const vy = b.y - a.y;
+      const along = (vx * a.outX + vy * a.outY) * scaleToM;
+      if (along < minGapM || along > maxGapM) continue;
+      const perp = Math.abs(vx * -a.outY + vy * a.outX) * scaleToM;
+      if (perp > maxPerpM) continue;
+      const score = along + perp * 4;
+      if (score < bestScore) {
+        bestScore = score;
+        bestJ = j;
+      }
+    }
+
+    if (bestJ < 0) continue;
+    const lo = Math.min(i, bestJ);
+    const hi = Math.max(i, bestJ);
+    const pairId = `${lo}_${hi}`;
+    if (usedPairs.has(pairId)) continue;
+
+    const b = tips[bestJ];
+    if (!isGapClear(a.x, a.y, b.x, b.y)) continue;
+
+    usedPairs.add(pairId);
+    pairedTips.add(i);
+    pairedTips.add(bestJ);
+
+    // Bridge along cap midpoint extended slightly onto both cap bodies, AND snap both cap face lines if double-line
+    const dirX = b.x - a.x;
+    const dirY = b.y - a.y;
+    const dLen = Math.hypot(dirX, dirY) || 1;
+    const ux = dirX / dLen;
+    const uy = dirY / dLen;
+    bridges.push({
+      x1: a.x - ux * extWorld,
+      y1: a.y - uy * extWorld,
+      x2: b.x + ux * extWorld,
+      y2: b.y + uy * extWorld,
+      isParapetOrRailing: false,
+      isWallEdge: false,
+    });
+  }
+
+  // Also allow an unpaired wall-end cap (up to 3.65m for Kitchen/Drawing archways) or degree-1 wall nib (up to 1.50m for Store alcoves)
+  // to close against an opposing perpendicular wall face when no intermediate barrier crosses the ray.
+  for (let i = 0; i < tips.length; i++) {
+    if (pairedTips.has(i)) continue;
+    const a = tips[i];
+    const maxRayM = a.c1 && a.c2 ? 3.65 : 1.5;
+    let bestT = Infinity;
+    for (const s of wallSegs) {
+      const sdx = s.x2 - s.x1;
+      const sdy = s.y2 - s.y1;
+      const slen = Math.hypot(sdx, sdy);
+      if (slen * scaleToM < 0.3) continue;
+      // Target wall should be roughly perpendicular to our outward ray
+      const ux = sdx / slen;
+      const uy = sdy / slen;
+      if (Math.abs(a.outX * ux + a.outY * uy) > 0.25) continue;
+      const denom = a.outX * sdy - a.outY * sdx;
+      if (Math.abs(denom) < 1e-6) continue;
+      const t = ((s.x1 - a.x) * sdy - (s.y1 - a.y) * sdx) / denom;
+      const u = ((s.x1 - a.x) * a.outY - (s.y1 - a.y) * a.outX) / denom;
+      const distM = t * scaleToM;
+      if (distM >= 0.45 && distM <= maxRayM && u >= -0.02 && u <= 1.02 && t < bestT) {
+        bestT = t;
+      }
+    }
+    if (Number.isFinite(bestT)) {
+      const tx = a.x + a.outX * bestT;
+      const ty = a.y + a.outY * bestT;
+      if (!isGapClear(a.x, a.y, tx, ty)) continue;
+      bridges.push({
+        x1: a.x - a.outX * extWorld,
+        y1: a.y - a.outY * extWorld,
+        x2: tx + a.outX * extWorld,
+        y2: ty + a.outY * extWorld,
+        isParapetOrRailing: false,
+        isWallEdge: false,
+      });
+    }
+  }
+
+  return bridges;
+}
+
+function buildDcelFaces(segments: DcelSegInput[], scaleToM: number): PolygonizedFace[] {
+  if (segments.length < 3) return [];
+  const invScale = 1 / Math.max(scaleToM, 1e-5);
+  const eps = 0.025 * invScale; // 25 mm snap tolerance
+  const epsSq = eps * eps;
+
+  // 1) Collect all segment split parameters t in (0, 1) using a uniform spatial grid
+  const splitTs: number[][] = segments.map(() => [0, 1]);
+  const cellSize = 1.2 * invScale;
+  const grid = new Map<string, number[]>();
+
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i];
+    const gx0 = Math.floor((Math.min(s.x1, s.x2) - eps) / cellSize);
+    const gx1 = Math.floor((Math.max(s.x1, s.x2) + eps) / cellSize);
+    const gy0 = Math.floor((Math.min(s.y1, s.y2) - eps) / cellSize);
+    const gy1 = Math.floor((Math.max(s.y1, s.y2) + eps) / cellSize);
+    for (let gx = gx0; gx <= gx1; gx++) {
+      for (let gy = gy0; gy <= gy1; gy++) {
+        const k = `${gx},${gy}`;
+        const arr = grid.get(k);
+        if (arr) arr.push(i);
+        else grid.set(k, [i]);
+      }
+    }
+  }
+
+  const tested = new Set<number>();
+  const nSeg = segments.length;
+
+  for (const bucket of grid.values()) {
+    for (let bi = 0; bi < bucket.length; bi++) {
+      const i = bucket[bi];
+      const a = segments[i];
+      const adx = a.x2 - a.x1;
+      const ady = a.y2 - a.y1;
+      const al2 = adx * adx + ady * ady;
+      if (al2 <= epsSq) continue;
+
+      for (let bj = bi + 1; bj < bucket.length; bj++) {
+        const j = bucket[bj];
+        const lo = i < j ? i : j;
+        const hi = i < j ? j : i;
+        const pairKey = lo * nSeg + hi;
+        if (tested.has(pairKey)) continue;
+        tested.add(pairKey);
+
+        const b = segments[j];
+        if (
+          Math.max(a.x1, a.x2) + eps < Math.min(b.x1, b.x2) ||
+          Math.max(b.x1, b.x2) + eps < Math.min(a.x1, a.x2) ||
+          Math.max(a.y1, a.y2) + eps < Math.min(b.y1, b.y2) ||
+          Math.max(b.y1, b.y2) + eps < Math.min(a.y1, a.y2)
+        ) {
+          continue;
+        }
+
+        const bdx = b.x2 - b.x1;
+        const bdy = b.y2 - b.y1;
+        const bl2 = bdx * bdx + bdy * bdy;
+        if (bl2 <= epsSq) continue;
+
+        const denom = adx * bdy - ady * bdx;
+        if (Math.abs(denom) > 1e-6 * Math.sqrt(al2 * bl2)) {
+          // Non-parallel proper/near-T intersection
+          const t = ((b.x1 - a.x1) * bdy - (b.y1 - a.y1) * bdx) / denom;
+          const u = ((b.x1 - a.x1) * ady - (b.y1 - a.y1) * adx) / denom;
+          const tolA = eps / Math.sqrt(al2);
+          const tolB = eps / Math.sqrt(bl2);
+          if (t >= -tolA && t <= 1 + tolA && u >= -tolB && u <= 1 + tolB) {
+            if (t > tolA && t < 1 - tolA) splitTs[i].push(Math.max(0, Math.min(1, t)));
+            if (u > tolB && u < 1 - tolB) splitTs[j].push(Math.max(0, Math.min(1, u)));
+          }
+        } else {
+          // Collinear overlap: project endpoints onto the other segment
+          const projOntoA = (px: number, py: number) => {
+            const t = ((px - a.x1) * adx + (py - a.y1) * ady) / al2;
+            if (t <= 0 || t >= 1) return;
+            const qx = a.x1 + t * adx;
+            const qy = a.y1 + t * ady;
+            if ((px - qx) * (px - qx) + (py - qy) * (py - qy) <= epsSq) {
+              splitTs[i].push(t);
+            }
+          };
+          const projOntoB = (px: number, py: number) => {
+            const u = ((px - b.x1) * bdx + (py - b.y1) * bdy) / bl2;
+            if (u <= 0 || u >= 1) return;
+            const qx = b.x1 + u * bdx;
+            const qy = b.y1 + u * bdy;
+            if ((px - qx) * (px - qx) + (py - qy) * (py - qy) <= epsSq) {
+              splitTs[j].push(u);
+            }
+          };
+          projOntoA(b.x1, b.y1);
+          projOntoA(b.x2, b.y2);
+          projOntoB(a.x1, a.y1);
+          projOntoB(a.x2, a.y2);
+        }
+      }
+    }
+  }
+
+  // 2) Vertex clustering within 25 mm
+  const vertsX: number[] = [];
+  const vertsY: number[] = [];
+  const vGrid = new Map<string, number[]>();
+  const getOrCreateVert = (x: number, y: number): number => {
+    const cx = Math.floor(x / eps);
+    const cy = Math.floor(y / eps);
+    for (let dx = -1; dx <= 1; dx++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        const list = vGrid.get(`${cx + dx},${cy + dy}`);
+        if (!list) continue;
+        for (const vid of list) {
+          const ddx = vertsX[vid] - x;
+          const ddy = vertsY[vid] - y;
+          if (ddx * ddx + ddy * ddy <= epsSq) return vid;
+        }
+      }
+    }
+    const id = vertsX.length;
+    vertsX.push(x);
+    vertsY.push(y);
+    const key = `${cx},${cy}`;
+    const arr = vGrid.get(key);
+    if (arr) arr.push(id);
+    else vGrid.set(key, [id]);
+    return id;
+  };
+
+  // 3) Deduplicated undirected edges -> directed half-edges
+  const edgeMap = new Map<string, { u: number; v: number; isParapet: boolean }>();
+  for (let i = 0; i < segments.length; i++) {
+    const s = segments[i];
+    const ts = splitTs[i].sort((p, q) => p - q);
+    const uniqTs: number[] = [ts[0]];
+    for (let k = 1; k < ts.length; k++) {
+      if (ts[k] - uniqTs[uniqTs.length - 1] > 1e-4) uniqTs.push(ts[k]);
+    }
+    let prevVid = getOrCreateVert(s.x1, s.y1);
+    for (let k = 1; k < uniqTs.length; k++) {
+      const t = uniqTs[k];
+      const nextVid = getOrCreateVert(
+        s.x1 + t * (s.x2 - s.x1),
+        s.y1 + t * (s.y2 - s.y1)
+      );
+      if (prevVid !== nextVid) {
+        const u = Math.min(prevVid, nextVid);
+        const v = Math.max(prevVid, nextVid);
+        const eKey = `${u}_${v}`;
+        const existing = edgeMap.get(eKey);
+        if (existing) {
+          if (s.isParapetOrRailing) existing.isParapet = true;
+        } else {
+          edgeMap.set(eKey, { u, v, isParapet: s.isParapetOrRailing });
+        }
+      }
+      prevVid = nextVid;
+    }
+  }
+
+  interface HalfEdge {
+    id: number;
+    u: number;
+    v: number;
+    twin: number;
+    angle: number;
+    isParapet: boolean;
+    next: number;
+    visited: boolean;
+  }
+  const halfEdges: HalfEdge[] = [];
+  const outgoing: number[][] = Array.from({ length: vertsX.length }, () => []);
+
+  for (const e of edgeMap.values()) {
+    const dx = vertsX[e.v] - vertsX[e.u];
+    const dy = vertsY[e.v] - vertsY[e.u];
+    const lenSq = dx * dx + dy * dy;
+    if (lenSq <= epsSq * 0.25) continue;
+
+    const idA = halfEdges.length;
+    const idB = idA + 1;
+    halfEdges.push({
+      id: idA,
+      u: e.u,
+      v: e.v,
+      twin: idB,
+      angle: Math.atan2(dy, dx),
+      isParapet: e.isParapet,
+      next: -1,
+      visited: false,
+    });
+    halfEdges.push({
+      id: idB,
+      u: e.v,
+      v: e.u,
+      twin: idA,
+      angle: Math.atan2(-dy, -dx),
+      isParapet: e.isParapet,
+      next: -1,
+      visited: false,
+    });
+    outgoing[e.u].push(idA);
+    outgoing[e.v].push(idB);
+  }
+
+  // Sort outgoing half-edges CCW around each vertex and link DCEL `next` pointers
+  const posInOutgoing = new Int32Array(halfEdges.length);
+  for (let vid = 0; vid < outgoing.length; vid++) {
+    const list = outgoing[vid];
+    if (list.length === 0) continue;
+    list.sort((a, b) => halfEdges[a].angle - halfEdges[b].angle);
+    for (let idx = 0; idx < list.length; idx++) {
+      posInOutgoing[list[idx]] = idx;
+    }
+  }
+
+  for (const he of halfEdges) {
+    const outV = outgoing[he.v];
+    if (outV.length === 0) continue;
+    const twinPos = posInOutgoing[he.twin];
+    const nextIdx = (twinPos - 1 + outV.length) % outV.length;
+    he.next = outV[nextIdx];
+  }
+
+  // 4) Walk minimal CCW bounded cycles
+  const faces: PolygonizedFace[] = [];
+  for (let startId = 0; startId < halfEdges.length; startId++) {
+    if (halfEdges[startId].visited) continue;
+    const cycle: HalfEdge[] = [];
+    let cur = startId;
+    let steps = 0;
+    let closed = true;
+    while (!halfEdges[cur].visited) {
+      halfEdges[cur].visited = true;
+      cycle.push(halfEdges[cur]);
+      cur = halfEdges[cur].next;
+      if (cur < 0 || ++steps > 6000) {
+        closed = false;
+        break;
+      }
+      if (cur === startId) break;
+    }
+    if (!closed || cur !== startId || cycle.length < 3) continue;
+
+    let signedArea = 0;
+    let perimWorld = 0;
+    let parapetWorld = 0;
+    const rawPts: [number, number][] = [];
+
+    for (const he of cycle) {
+      const x1 = vertsX[he.u];
+      const y1 = vertsY[he.u];
+      const x2 = vertsX[he.v];
+      const y2 = vertsY[he.v];
+      signedArea += x1 * y2 - x2 * y1;
+      const segLen = Math.hypot(x2 - x1, y2 - y1);
+      perimWorld += segLen;
+      if (he.isParapet) parapetWorld += segLen;
+      rawPts.push([x1, y1]);
+    }
+    signedArea *= 0.5;
+    if (signedArea <= 0) continue; // Discard unbounded outer face & island CW boundaries
+
+    const areaM2 = signedArea * scaleToM * scaleToM;
+    const perimM = perimWorld * scaleToM;
+    if (areaM2 < 0.9 || areaM2 > 1800) continue;
+    if (areaM2 / Math.max(perimM, 1e-4) < 0.14) continue; // Reject 115/230mm wall ribbon cavities
+
+    const pts = simplifyClosedPoly(rawPts);
+    const bbox = bboxOfPoints(pts);
+    const wM = (bbox.width || 0) * scaleToM;
+    const hM = (bbox.height || 0) * scaleToM;
+    if (Math.min(wM, hM) < 0.45) continue;
+
+    faces.push({
+      pts,
+      areaM2,
+      perimM,
+      parapetLengthM: parapetWorld * scaleToM,
+      bbox,
+    });
+  }
+
+  return faces;
+}
+
+function polygonizePlanarRooms(
+  rawData: any,
+  scaleToM: number,
+  box: WorldBBox | null | undefined,
+  roleByLayer: Map<string, string>,
+  fence: TitleBlockFence,
+  texts: any[],
+  openings: OpeningDefinition[]
+): { rooms: RoomDefinition[]; excludedVoids: ExcludedVoidPolygon[] } {
+  const barrierSegs: DcelSegInput[] = [];
+  const wallSegsForBridging: { x1: number; y1: number; x2: number; y2: number }[] = [];
+  const doorMidpoints: [number, number][] = [];
+  const colPolys = extractColumnPolygons(rawData, scaleToM, box, fence);
+
+  const pushSeg = (
+    x1: number,
+    y1: number,
+    x2: number,
+    y2: number,
+    isParapetOrRailing: boolean,
+    isWallEdge: boolean
+  ) => {
+    if (!inBox(x1, y1, box) && !inBox(x2, y2, box)) return;
+    const mx = (x1 + x2) * 0.5;
+    const my = (y1 + y2) * 0.5;
+    if (isPointInExcludedZones(mx, my, fence)) return;
+    if (Math.hypot(x2 - x1, y2 - y1) * scaleToM < 0.02) return;
+    barrierSegs.push({ x1, y1, x2, y2, isParapetOrRailing, isWallEdge });
+    if (isWallEdge) wallSegsForBridging.push({ x1, y1, x2, y2 });
+  };
+
+  for (const l of rawData?.lines || []) {
+    if (!l.start || !l.end) continue;
+    const lay = String(l.layer || '0');
+    const upper = lay.toUpperCase();
+    if (/(SUNK|PROJECTION|PROJECTINO|PROJ\.TEXT|PIPE|STAIR|DIM|TEXT|ANNO|TITEL|TITLE|LOGO)/i.test(upper)) {
+      continue;
+    }
+    const role = roleByLayer.get(lay) || inferLayerRole(lay, 'architectural');
+    const isWall = role === 'wall' || role === 'wall_ext' || role === 'wall_int';
+    const isPara = role === 'parapet' || role === 'railing';
+    const isOpeningBarrier =
+      role === 'window' ||
+      role === 'door' ||
+      /^(OPEN|DOOR\s*&\s*WIN\.?)$/i.test(lay.trim());
+    const isLayer0Outline =
+      lay === '0' && Math.hypot(l.end[0] - l.start[0], l.end[1] - l.start[1]) * scaleToM >= 0.45;
+    if (!isWall && !isPara && !isOpeningBarrier && !isLayer0Outline) continue;
+    pushSeg(l.start[0], l.start[1], l.end[0], l.end[1], isPara, isWall);
+    if (role === 'door') {
+      const mx = (l.start[0] + l.end[0]) * 0.5;
+      const my = (l.start[1] + l.end[1]) * 0.5;
+      if (inBox(mx, my, box) && !isPointInExcludedZones(mx, my, fence)) {
+        doorMidpoints.push([mx, my]);
+      }
+    }
+  }
+
+  for (const pl of rawData?.polylines || []) {
+    const pts = pl.points;
+    if (!pts || pts.length < 2) continue;
+    if (isPolyExcludedByFence(pts, fence, scaleToM)) continue;
+    const lay = String(pl.layer || '0');
+    const upper = lay.toUpperCase();
+    if (/(SUNK|PROJECTION|PROJECTINO|PROJ\.TEXT|PIPE|STAIR|DIM|TEXT|ANNO|TITEL|TITLE|LOGO)/i.test(upper)) {
+      continue;
+    }
+    const role = roleByLayer.get(lay) || inferLayerRole(lay, 'architectural');
+    const isWall = role === 'wall' || role === 'wall_ext' || role === 'wall_int';
+    const isPara = role === 'parapet' || role === 'railing';
+    const isCol = COLUMN_LAYER_RE.test(lay);
+    const isOpeningBarrier =
+      role === 'window' ||
+      role === 'door' ||
+      /^(OPEN|DOOR\s*&\s*WIN\.?)$/i.test(lay.trim());
+    const isLayer0Outline =
+      lay === '0' && polyLengthWorld(pts, Boolean(pl.closed)) * scaleToM >= 2.0;
+    if (!isWall && !isPara && !isCol && !isOpeningBarrier && !isLayer0Outline) continue;
+
+    const count = pl.closed ? pts.length : pts.length - 1;
+    for (let i = 0; i < count; i++) {
+      const p1 = pts[i];
+      const p2 = pts[(i + 1) % pts.length];
+      pushSeg(p1[0], p1[1], p2[0], p2[1], isPara, isWall);
+    }
+  }
+
+  // Bridge detected Stage 3 doorway / sliding-door / cased-opening spans across wall jambs
+  const extWorld = 0.06 / Math.max(scaleToM, 1e-5);
+  for (const op of openings) {
+    if (op.type !== 'door' && op.type !== 'sliding_door' && op.type !== 'opening') continue;
+    for (const inst of op.instances || []) {
+      const bw = inst.bbox.max_x - inst.bbox.min_x;
+      const bh = inst.bbox.max_y - inst.bbox.min_y;
+      const cx = inst.center[0];
+      const cy = inst.center[1];
+      // Door leaf/arc bbox is ~W×W; try both axes? Better: leave exact doorway bridging to bridgeWallEndGaps
+      // EXCEPT non-swing openings (`sliding_door` / `opening`) have elongated directional frames
+      if (op.type === 'sliding_door' || op.type === 'opening') {
+        if (bw >= bh) {
+          pushSeg(inst.bbox.min_x - extWorld, cy, inst.bbox.max_x + extWorld, cy, false, false);
+        } else {
+          pushSeg(cx, inst.bbox.min_y - extWorld, cx, inst.bbox.max_y + extWorld, false, false);
+        }
+      }
+    }
+  }
+
+  // Collinear wall-end bridging (0.55-3.85 m across doorways & cased open archways)
+  const bridges = bridgeWallEndGaps(wallSegsForBridging, scaleToM, barrierSegs);
+  for (const br of bridges) barrierSegs.push(br);
+
+  const rawFaces = buildDcelFaces(barrierSegs, scaleToM);
+  if (rawFaces.length === 0) return { rooms: [], excludedVoids: [] };
+
+  // Drop faces whose centroid lies inside an S-COL column footprint
+  const nonColFaces = rawFaces.filter((f) => {
+    const cx = (f.bbox.min_x + f.bbox.max_x) * 0.5;
+    const cy = (f.bbox.min_y + f.bbox.max_y) * 0.5;
+    return !colPolys.some((c) => pointInPoly(cx, cy, c.pts));
+  });
+
+  // Collect diagonal X-cross lines for Cutout void detection + Stair segments
+  const diagSegs: { x1: number; y1: number; x2: number; y2: number; mx: number; my: number }[] = [];
+  const stairSegCenters: [number, number][] = [];
+  for (const l of rawData?.lines || []) {
+    if (!l.start || !l.end) continue;
+    if (!inBox(l.start[0], l.start[1], box) && !inBox(l.end[0], l.end[1], box)) continue;
+    const lay = String(l.layer || '0').toUpperCase();
+    if (/STAIR/.test(lay)) {
+      stairSegCenters.push([(l.start[0] + l.end[0]) * 0.5, (l.start[1] + l.end[1]) * 0.5]);
+    }
+    if (/(DIM|TITEL|TITLE|TEXT|ANNO)/.test(lay)) continue;
+    const dx = Math.abs(l.end[0] - l.start[0]);
+    const dy = Math.abs(l.end[1] - l.start[1]);
+    const len = Math.hypot(dx, dy);
+    if (len * scaleToM >= 0.5 && dx > 0.25 * len && dy > 0.25 * len) {
+      diagSegs.push({
+        x1: l.start[0],
+        y1: l.start[1],
+        x2: l.end[0],
+        y2: l.end[1],
+        mx: (l.start[0] + l.end[0]) * 0.5,
+        my: (l.start[1] + l.end[1]) * 0.5,
+      });
+    }
+  }
+
+  // Deduplicate composite outer shells only if multiple smaller valid faces pack inside them
+  const usableFaces: PolygonizedFace[] = [];
+  const sortedByArea = [...nonColFaces].sort((a, b) => a.areaM2 - b.areaM2);
+  for (const f of sortedByArea) {
+    let childAreaSum = 0;
+    let childCount = 0;
+    for (const prev of usableFaces) {
+      if (prev.areaM2 >= f.areaM2 * 0.92) continue;
+      const pcx = (prev.bbox.min_x + prev.bbox.max_x) * 0.5;
+      const pcy = (prev.bbox.min_y + prev.bbox.max_y) * 0.5;
+      if (pointInPoly(pcx, pcy, f.pts)) {
+        childAreaSum += prev.areaM2;
+        childCount++;
+      }
+    }
+    if (childCount >= 2 && childAreaSum >= f.areaM2 * 0.55) continue;
+    usableFaces.push(f);
+  }
+
+  // Stage 4b: Separate Lift / Cutout voids from usable rooms
+  const excludedVoids: ExcludedVoidPolygon[] = [];
+  const candidateFaces: PolygonizedFace[] = [];
+  for (const f of usableFaces) {
+    const insideTexts = texts.filter((t: any) => pointInPoly(t.x, t.y, f.pts));
+    const hasLift = insideTexts.some((t: any) =>
+      /\blift\b/i.test(stripDxfMtext(String(t.text || '')))
+    );
+    const hasCutoutText = insideTexts.some((t: any) =>
+      /\bcut\s*out\b/i.test(stripDxfMtext(String(t.text || '')))
+    );
+    const insideDiags = diagSegs.filter((d) => pointInPoly(d.mx, d.my, f.pts));
+    let hasXCross = false;
+    for (let i = 0; i < insideDiags.length && !hasXCross; i++) {
+      for (let j = i + 1; j < insideDiags.length; j++) {
+        const a = insideDiags[i];
+        const b = insideDiags[j];
+        const s1 = Math.sign((a.x2 - a.x1) * (a.y2 - a.y1));
+        const s2 = Math.sign((b.x2 - b.x1) * (b.y2 - b.y1));
+        if (s1 !== 0 && s2 !== 0 && s1 !== s2) {
+          hasXCross = true;
+          break;
+        }
+      }
+    }
+
+    if (hasLift || hasCutoutText || hasXCross) {
+      excludedVoids.push({
+        label: hasLift ? 'LIFT' : 'CUTOUT',
+        kind: hasLift ? 'lift' : 'cutout',
+        areaM2: Math.round(f.areaM2 * 100) / 100,
+        boundaryPolygon: f.pts,
+        bbox: f.bbox,
+      });
+      continue;
+    }
+
+    // Stage 4c: Subtract interior S-COL columns cleanly as polygon holes
+    const interiorCols = colPolys.filter(
+      (c) => c.areaM2 < f.areaM2 * 0.45 && pointInPoly(c.cx, c.cy, f.pts)
+    );
+    if (interiorCols.length > 0) {
+      const colArea = interiorCols.reduce((a, c) => a + c.areaM2, 0);
+      f.areaM2 = Math.max(0.5, f.areaM2 - colArea);
+      f.holes = interiorCols.map((c) => c.pts);
+    }
+    candidateFaces.push(f);
+  }
+
+  // Stage 5: Spatial Label Binding
+  interface BoundRoom {
+    face: PolygonizedFace;
+    name: string;
+    finish: RoomDefinition['floorFinish'];
+    sourceLayer: string;
+    aspect: number;
+    isParapetEnclosed: boolean;
+    labeledByText: boolean;
+  }
+
+  const bound: (BoundRoom | null)[] = new Array(candidateFaces.length).fill(null);
+
+  for (let i = 0; i < candidateFaces.length; i++) {
+    const f = candidateFaces[i];
+    const wM = (f.bbox.width || 0) * scaleToM;
+    const hM = (f.bbox.height || 0) * scaleToM;
+    const aspect = Math.min(wM, hM) / Math.max(wM, hM, 1e-4);
+    const cx = (f.bbox.min_x + f.bbox.max_x) * 0.5;
+    const cy = (f.bbox.min_y + f.bbox.max_y) * 0.5;
+
+    const insideTexts = texts.filter((t: any) => pointInPoly(t.x, t.y, f.pts));
+    const roomNameHits = insideTexts
+      .map((t: any) => {
+        const cleaned = stripDxfMtext(String(t.text || ''));
+        if (!cleaned || cleaned.length < 2 || cleaned.length > 72) return null;
+        if (
+          /(schedule|note|detail|section|elevation|scale|\bdrawing\s*(?:no|number|list|title)\b|projection|parapet|railing|sunk|beam\b)/i.test(
+            cleaned
+          )
+        ) {
+          return null;
+        }
+        if (!ROOM_NAME_RE.test(cleaned)) return null;
+        const firstLine = cleaned.split('\n')[0] || cleaned;
+        const name =
+          firstLine
+            .replace(/(\d+\s*['’"”xX×*].*)/, '')
+            .replace(/[_-]+/g, ' ')
+            .trim() || firstLine;
+        const dist = Math.hypot(t.x - cx, t.y - cy);
+        return { name, layer: String(t.layer || '0'), dist };
+      })
+      .filter(Boolean) as { name: string; layer: string; dist: number }[];
+
+    let roomName = '';
+    let sourceLayer = 'WALL';
+    let labeledByText = false;
+
+    if (roomNameHits.length > 0) {
+      // Group identical labels inside one connected face (e.g. 4x H.P PARKING vs 2x FOYER), preferring highest frequency then centroid proximity
+      const grouped = new Map<string, { count: number; minDist: number; layer: string; name: string }>();
+      for (const h of roomNameHits) {
+        const key = h.name.toUpperCase();
+        const prev = grouped.get(key);
+        if (prev) {
+          prev.count++;
+          if (h.dist < prev.minDist) {
+            prev.minDist = h.dist;
+            prev.layer = h.layer;
+          }
+        } else {
+          grouped.set(key, { count: 1, minDist: h.dist, layer: h.layer, name: h.name });
+        }
+      }
+      const ranked = Array.from(grouped.values()).sort((a, b) => {
+        if (f.areaM2 >= 80) {
+          const ap = /parking|stilt|hall|living/i.test(a.name) ? 1 : 0;
+          const bp = /parking|stilt|hall|living/i.test(b.name) ? 1 : 0;
+          if (ap !== bp) return bp - ap;
+        }
+        return b.count - a.count || a.minDist - b.minDist;
+      });
+      roomName = ranked[0].name;
+      sourceLayer = ranked[0].layer;
+      labeledByText = true;
+    } else {
+      const hasUpDn = insideTexts.some((t: any) =>
+        /^(UP|DN|DOWN|STAIR(CASE)?)$/i.test(stripDxfMtext(String(t.text || '')))
+      );
+      const stairLinesInside = stairSegCenters.filter(([sx, sy]) =>
+        pointInPoly(sx, sy, f.pts)
+      ).length;
+      if ((hasUpDn || stairLinesInside >= 4) && f.areaM2 >= 4.0) {
+        roomName = 'STAIRCASE';
+        sourceLayer = 'STAIR';
+        labeledByText = true;
+      } else {
+        const shopHit = insideTexts.find((t: any) => {
+          const lay = String(t.layer || '').toUpperCase();
+          if (/(STAIR|DIM|TITEL|TITLE|DOOR)/.test(lay)) return false;
+          return /^[1-9]\d?$/.test(stripDxfMtext(String(t.text || '')));
+        });
+        if (shopHit) {
+          roomName = `SHOP ${stripDxfMtext(String(shopHit.text || ''))}`;
+          sourceLayer = String(shopHit.layer || '0');
+          labeledByText = true;
+        }
+      }
+    }
+
+    if (roomName) {
+      const parapetFrac = f.parapetLengthM / Math.max(f.perimM, 1e-4);
+      const isParapetEnclosed =
+        parapetFrac >= 0.25 || /\b(balcony|terrace|verandah|sit\s*out)\b/i.test(roomName);
+      const finish: RoomDefinition['floorFinish'] = /master\s*bed|lounge/i.test(roomName)
+        ? 'wooden'
+        : /lobby|foyer|stair|parking|porch|shop/i.test(roomName)
+        ? 'granite'
+        : isParapetEnclosed
+        ? 'concrete'
+        : 'vitrified_tile';
+      bound[i] = {
+        face: f,
+        name: roomName,
+        finish,
+        sourceLayer,
+        aspect,
+        isParapetEnclosed,
+        labeledByText,
+      };
+    }
+  }
+
+  // Typical-flat symmetry matching (±12% area & ±15% aspect ratio) for unlabeled repeats
+  const doorTolSq = (0.2 / Math.max(scaleToM, 1e-5)) ** 2;
+  const faceHasDoor = (pts: [number, number][]): boolean => {
+    if (doorMidpoints.length === 0) return true;
+    const n = pts.length;
+    for (const [dx, dy] of doorMidpoints) {
+      for (let k = 0; k < n; k++) {
+        const p1 = pts[k];
+        const p2 = pts[(k + 1) % n];
+        if (pointSegDistSq(dx, dy, p1[0], p1[1], p2[0], p2[1]) <= doorTolSq) return true;
+      }
+    }
+    return false;
+  };
+
+  const labeledRefs = bound.filter((b): b is BoundRoom => b !== null && b.labeledByText);
+  let fallbackCounter = 1;
+  for (let i = 0; i < candidateFaces.length; i++) {
+    if (bound[i]) continue;
+    const f = candidateFaces[i];
+    if (f.areaM2 < 1.15) continue;
+    const wM = (f.bbox.width || 0) * scaleToM;
+    const hM = (f.bbox.height || 0) * scaleToM;
+    const minSideM = Math.min(wM, hM);
+    const aspect = minSideM / Math.max(wM, hM, 1e-4);
+    const hasDoor = faceHasDoor(f.pts);
+
+    let bestRef: BoundRoom | null = null;
+    let bestErr = Infinity;
+    for (const ref of labeledRefs) {
+      if (/staircase/i.test(ref.name)) continue;
+      // Never match an un-parapeted interior face to a BALCONY
+      if (/\b(balcony|terrace|verandah)\b/i.test(ref.name) && f.parapetLengthM < 0.3) continue;
+      // Never match an inaccessible door-less exterior plumbing shaft to a TOILET
+      if (doorMidpoints.length > 0 && /\b(toilet|bath|wc)\b/i.test(ref.name) && !hasDoor) continue;
+      const areaErr = Math.abs(f.areaM2 - ref.face.areaM2) / Math.max(ref.face.areaM2, 0.5);
+      const aspErr = Math.abs(aspect - ref.aspect) / Math.max(ref.aspect, 0.15);
+      if (areaErr <= 0.12 && aspErr <= 0.15) {
+        const err = areaErr + aspErr * 0.5;
+        if (err < bestErr) {
+          bestErr = err;
+          bestRef = ref;
+        }
+      }
+    }
+
+    // Drop narrow exterior overhangs / chajja / inaccessible door-less plumbing shafts unless symmetry-matched
+    if (!bestRef && (minSideM <= 0.72 || f.areaM2 < 1.8 || (doorMidpoints.length > 0 && !hasDoor && f.areaM2 < 4.5))) {
+      continue;
+    }
+
+    const name = bestRef ? bestRef.name : `Enclosed Room ${fallbackCounter++}`;
+    const parapetFrac = f.parapetLengthM / Math.max(f.perimM, 1e-4);
+    const isParapetEnclosed =
+      parapetFrac >= 0.25 || /\b(balcony|terrace|verandah|sit\s*out)\b/i.test(name);
+    const finish: RoomDefinition['floorFinish'] = bestRef
+      ? bestRef.finish
+      : isParapetEnclosed
+      ? 'concrete'
+      : 'vitrified_tile';
+    bound[i] = {
+      face: f,
+      name,
+      finish,
+      sourceLayer: bestRef ? bestRef.sourceLayer : 'WALL',
+      aspect,
+      isParapetEnclosed,
+      labeledByText: Boolean(bestRef),
+    };
+  }
+
+  const rooms: RoomDefinition[] = [];
+  for (let i = 0; i < bound.length; i++) {
+    const b = bound[i];
+    if (!b) continue;
+    const f = b.face;
+    const areaM2 = Math.round(f.areaM2 * 100) / 100;
+    const perimeterM = Math.round(f.perimM * 100) / 100;
+    const widthM = Math.round(Math.abs((f.bbox.max_x - f.bbox.min_x) * scaleToM) * 100) / 100;
+    const lengthM = Math.round(Math.abs((f.bbox.max_y - f.bbox.min_y) * scaleToM) * 100) / 100;
+    const parapetLengthM =
+      f.parapetLengthM >= 0.3 ? Math.round(f.parapetLengthM * 100) / 100 : undefined;
+
+    rooms.push({
+      id: `rm_${rooms.length + 1}_${i}`,
+      name: b.name,
+      areaM2,
+      perimeterM,
+      widthM,
+      lengthM,
+      floorFinish: b.finish,
+      included: true,
+      derivationMethod: 'wall_enclosure',
+      dimensionText: b.isParapetEnclosed
+        ? `Parapet Balcony (${areaM2} m² · ${parapetLengthM ?? 0}m parapet)`
+        : `Planar Enclosure (${widthM.toFixed(2)}m × ${lengthM.toFixed(2)}m)`,
+      sourceLayer: b.sourceLayer,
+      isVerified: true,
+      bbox: f.bbox,
+      boundaryPolygon: f.pts,
+      holes: f.holes,
+      parapetLengthM,
+      isParapetEnclosed: b.isParapetEnclosed,
+    });
+  }
+
+  return { rooms, excludedVoids };
+}
+
 export function inferArchitecturalFromCad(
   rawData: any,
   box?: WorldBBox | null,
@@ -1534,6 +3099,7 @@ export function inferArchitecturalFromCad(
       inferredFloorHeightM: view.inferredFloorHeightM,
       inferredPlinthHeightM: view.inferredPlinthHeightM,
       excludedTitleZones: fence.excludedZones,
+      excludedVoids: [],
       wallSegments: [],
       columnFootprints: [],
     };
@@ -1557,364 +3123,256 @@ export function inferArchitecturalFromCad(
   let parapetWallLengthM = ribbon.parapetWallLengthM;
   const railingLengthM = ribbon.railingLengthM;
 
-  // 2) Collect closed polylines for deterministic Point-in-Polygon enclosure (excluding title-block fence)
   const texts = (rawData?.texts || []).filter(
     (t: any) => t.text && inBox(t.x, t.y, box) && !isPointInExcludedZones(t.x, t.y, fence)
   );
-  const closedRoomPolys: {
-    pts: number[][];
-    areaM2: number;
-    perimM: number;
-    layer: string;
-    bbox: WorldBBox;
-  }[] = [];
 
-  for (const pl of rawData?.polylines || []) {
-    if (!pl.points || pl.points.length < 4) continue;
-    if (!pl.points.some((p: number[]) => inBox(p[0], p[1], box))) continue;
-    if (isPolyExcludedByFence(pl.points, fence, scaleToM)) continue;
-    const plRole = roleOverrides[pl.layer || '0'] || inferLayerRole(pl.layer || '0', 'architectural');
-    if (plRole === 'annotation') continue;
-    const isClosed =
-      pl.closed ||
-      Math.hypot(
-        pl.points[0][0] - pl.points[pl.points.length - 1][0],
-        pl.points[0][1] - pl.points[pl.points.length - 1][1]
-      ) *
-        scaleToM <
-        0.25;
-    if (!isClosed) continue;
-    const areaM2 = polyAreaWorld(pl.points) * scaleToM * scaleToM;
-    if (areaM2 < 1.2 || areaM2 > 420) continue;
-    const perimM = polyLengthWorld(pl.points, true) * scaleToM;
-    const xs = pl.points.map((p: number[]) => p[0]);
-    const ys = pl.points.map((p: number[]) => p[1]);
-    closedRoomPolys.push({
-      pts: pl.points,
-      areaM2,
-      perimM,
-      layer: pl.layer || '0',
-      bbox: {
-        min_x: Math.min(...xs),
-        min_y: Math.min(...ys),
-        max_x: Math.max(...xs),
-        max_y: Math.max(...ys),
-      },
-    });
-  }
+  const hasRccFrame =
+    columnFootprints.length > 0 ||
+    layerStats.some((st) => /(S-BEAM|RCC-BEAM|BEAM|S-COL|RCC-COL)/i.test(st.name));
+  const clearWallHeightM = Math.max(
+    0.5,
+    (view.inferredFloorHeightM || 3.0) - (hasRccFrame ? 0.45 : 0)
+  );
 
-  const rooms: RoomDefinition[] = [];
-  const seenRoomCoords: [number, number][] = [];
+  // 2) Geometric Opening Detector (Doors, Windows, Vents, Sliders, Cased Openings) + General Notes Binder
+  const openings: OpeningDefinition[] = detectGeometricOpenings(
+    rawData,
+    scaleToM,
+    box,
+    roleByLayer,
+    fence,
+    texts,
+    clearWallHeightM
+  );
 
-  for (const t of texts) {
-    const cleanedText = stripDxfMtext(String(t.text || ''));
-    if (cleanedText.length < 2 || cleanedText.length > 72) continue;
-    if (!ROOM_NAME_RE.test(cleanedText)) continue;
-    if (/\b(schedule|note|detail|section|elevation|scale|drawing)\b/i.test(cleanedText)) continue;
+  // 3) Planar Half-Edge (DCEL) Room Polygonization, Void Exclusion & Spatial Label Binding
+  const dcelResult = polygonizePlanarRooms(
+    rawData,
+    scaleToM,
+    box,
+    roleByLayer,
+    fence,
+    texts,
+    openings
+  );
 
-    if (
-      seenRoomCoords.some(
-        ([rx, ry]) => Math.hypot((rx - t.x) * scaleToM, (ry - t.y) * scaleToM) < 0.95
-      )
-    ) {
-      continue;
+  const rooms: RoomDefinition[] = [...dcelResult.rooms];
+  const excludedVoids: ExcludedVoidPolygon[] = dcelResult.excludedVoids;
+
+  // Fallback for synthetic text-only / pre-drawn closed polyline plans with no enclosed wall barriers
+  if (rooms.length === 0 && excludedVoids.length === 0) {
+    const closedRoomPolys: {
+      pts: number[][];
+      areaM2: number;
+      perimM: number;
+      layer: string;
+      bbox: WorldBBox;
+    }[] = [];
+
+    for (const pl of rawData?.polylines || []) {
+      if (!pl.points || pl.points.length < 4) continue;
+      if (!pl.points.some((p: number[]) => inBox(p[0], p[1], box))) continue;
+      if (isPolyExcludedByFence(pl.points, fence, scaleToM)) continue;
+      if (/(SUNK|TITEL|TITLE|COL|ANNO|DIM|TEXT|PROJ)/i.test(String(pl.layer || ''))) continue;
+      const plRole = roleOverrides[pl.layer || '0'] || inferLayerRole(pl.layer || '0', 'architectural');
+      if (plRole === 'annotation') continue;
+      const isClosed =
+        pl.closed ||
+        Math.hypot(
+          pl.points[0][0] - pl.points[pl.points.length - 1][0],
+          pl.points[0][1] - pl.points[pl.points.length - 1][1]
+        ) *
+          scaleToM <
+          0.25;
+      if (!isClosed) continue;
+      const areaM2 = polyAreaWorld(pl.points) * scaleToM * scaleToM;
+      if (areaM2 < 1.2 || areaM2 > 420) continue;
+      const perimM = polyLengthWorld(pl.points, true) * scaleToM;
+      const xs = pl.points.map((p: number[]) => p[0]);
+      const ys = pl.points.map((p: number[]) => p[1]);
+      closedRoomPolys.push({
+        pts: pl.points,
+        areaM2,
+        perimM,
+        layer: pl.layer || '0',
+        bbox: {
+          min_x: Math.min(...xs),
+          min_y: Math.min(...ys),
+          max_x: Math.max(...xs),
+          max_y: Math.max(...ys),
+        },
+      });
     }
 
-    // Priority A: Inline dimension on the same MText/Text label, or adjacent dimension text right below/near the room name
-    let parsedDims = parseDimTokenWithLabel(cleanedText);
-    if (!parsedDims) {
-      const candidates = texts
-        .filter((other: any) => {
-          if (other === t) return false;
-          const otherText = stripDxfMtext(String(other.text || ''));
-          const otherLayer = other.layer || '0';
-          const otherRole = roleOverrides[otherLayer] || inferLayerRole(otherLayer, 'architectural');
-          if (otherRole === 'door' || otherRole === 'window') return false;
-          if (/\b(M?D\d*|FD\d*|SD\d*|K?W\d*|F?V\d*|C\d+|B\d+|door|window|vent)\b/i.test(otherText)) {
-            return false;
-          }
-          if (ROOM_NAME_RE.test(otherText)) return false;
-          const dxM = Math.abs(other.x - t.x) * scaleToM;
-          const dyM = (other.y - t.y) * scaleToM;
-          return dxM <= 2.4 && dyM >= -2.5 && dyM <= 1.2;
-        })
-        .map((other: any) => {
-          const d = parseDimTokenWithLabel(String(other.text || ''));
-          if (!d) return null;
-          const distScore =
-            Math.abs(other.x - t.x) * scaleToM * 1.3 + Math.abs(other.y - t.y) * scaleToM;
-          return { ...d, distScore };
-        })
-        .filter(Boolean) as { wM: number; hM: number; label: string; distScore: number }[];
-
-      candidates.sort((a, b) => a.distScore - b.distScore);
-      if (candidates.length > 0) {
-        parsedDims = candidates[0];
+    const seenRoomCoords: [number, number][] = [];
+    for (const t of texts) {
+      const cleanedText = stripDxfMtext(String(t.text || ''));
+      if (cleanedText.length < 2 || cleanedText.length > 72) continue;
+      if (!ROOM_NAME_RE.test(cleanedText)) continue;
+      if (/\b(schedule|note|detail|section|elevation|scale|drawing|lift|cutout)\b/i.test(cleanedText)) {
+        continue;
       }
-    }
-
-    // Priority B: Smallest closed CAD polyline that physically encloses (t.x, t.y)
-    const enclosingPoly = closedRoomPolys
-      .filter((cp) => pointInPoly(t.x, t.y, cp.pts))
-      .sort((a, b) => a.areaM2 - b.areaM2)[0];
-
-    // Priority C: Wall & Parapet Boundary Enclosure (dense radial ray-sweep against wall segments)
-    const wallEnclosure = traceWallBoundaryEnclosure(
-      t.x,
-      t.y,
-      rawData,
-      scaleToM,
-      box,
-      roleOverrides,
-      fence
-    );
-    const wallBox = wallEnclosure || raycastRoomEnclosure(t.x, t.y, rawData, scaleToM, box, fence);
-
-    let areaM2 = 0;
-    let perimeterM = 0;
-    let widthM: number | undefined;
-    let lengthM: number | undefined;
-    let derivationMethod: RoomDefinition['derivationMethod'] = 'manual';
-    let dimensionText: string | undefined;
-    let boundaryPolygon: [number, number][] | undefined =
-      wallEnclosure?.boundaryPolygon || (enclosingPoly ? (enclosingPoly.pts as [number, number][]) : undefined);
-    let parapetLengthM: number | undefined = wallEnclosure?.parapetLengthM;
-    let isParapetEnclosed: boolean | undefined = wallEnclosure?.isParapetEnclosed;
-    let roomBbox: WorldBBox | undefined = wallEnclosure?.bbox || enclosingPoly?.bbox || wallBox?.bbox;
-    let isVerified = false;
-
-    if (parsedDims) {
-      widthM = Math.round(parsedDims.wM * 100) / 100;
-      lengthM = Math.round(parsedDims.hM * 100) / 100;
-      areaM2 = Math.round(parsedDims.wM * parsedDims.hM * 100) / 100;
-      perimeterM = Math.round(2 * (parsedDims.wM + parsedDims.hM) * 100) / 100;
-      derivationMethod = 'cad_dims';
-      dimensionText = `${parsedDims.label} (${widthM.toFixed(2)}m × ${lengthM.toFixed(2)}m)`;
-      isVerified = true;
-      if (wallEnclosure && Math.abs(wallEnclosure.areaM2 - areaM2) / areaM2 < 0.18) {
-        areaM2 = wallEnclosure.areaM2;
-        perimeterM = wallEnclosure.perimeterM;
-        boundaryPolygon = wallEnclosure.boundaryPolygon;
+      if (
+        seenRoomCoords.some(
+          ([rx, ry]) => Math.hypot((rx - t.x) * scaleToM, (ry - t.y) * scaleToM) < 0.95
+        )
+      ) {
+        continue;
       }
-      if (!roomBbox) {
-        const hw = parsedDims.wM / (2 * scaleToM);
-        const hh = parsedDims.hM / (2 * scaleToM);
+
+      let parsedDims = parseDimTokenWithLabel(cleanedText);
+      if (!parsedDims) {
+        const candidates = texts
+          .filter((other: any) => {
+            if (other === t) return false;
+            const otherText = stripDxfMtext(String(other.text || ''));
+            const otherLayer = other.layer || '0';
+            const otherRole = roleOverrides[otherLayer] || inferLayerRole(otherLayer, 'architectural');
+            if (otherRole === 'door' || otherRole === 'window') return false;
+            if (/\b(M?D\d*|FD\d*|SD\d*|K?W\d*|F?V\d*|C\d+|B\d+|door|window|vent)\b/i.test(otherText)) {
+              return false;
+            }
+            if (ROOM_NAME_RE.test(otherText)) return false;
+            const dxM = Math.abs(other.x - t.x) * scaleToM;
+            const dyM = (other.y - t.y) * scaleToM;
+            return dxM <= 2.4 && dyM >= -2.5 && dyM <= 1.2;
+          })
+          .map((other: any) => {
+            const d = parseDimTokenWithLabel(String(other.text || ''));
+            if (!d) return null;
+            const distScore =
+              Math.abs(other.x - t.x) * scaleToM * 1.3 + Math.abs(other.y - t.y) * scaleToM;
+            return { ...d, distScore };
+          })
+          .filter(Boolean) as { wM: number; hM: number; label: string; distScore: number }[];
+        candidates.sort((a, b) => a.distScore - b.distScore);
+        if (candidates.length > 0) parsedDims = candidates[0];
+      }
+
+      const enclosingPoly = closedRoomPolys
+        .filter((cp) => pointInPoly(t.x, t.y, cp.pts))
+        .sort((a, b) => a.areaM2 - b.areaM2)[0];
+
+      let areaM2 = 0;
+      let perimeterM = 0;
+      let widthM: number | undefined;
+      let lengthM: number | undefined;
+      let derivationMethod: RoomDefinition['derivationMethod'] = 'manual';
+      let dimensionText: string | undefined;
+      let boundaryPolygon: [number, number][] | undefined = enclosingPoly
+        ? (enclosingPoly.pts as [number, number][])
+        : undefined;
+      let roomBbox: WorldBBox | undefined = enclosingPoly?.bbox;
+      let isVerified = false;
+
+      if (parsedDims) {
+        widthM = Math.round(parsedDims.wM * 100) / 100;
+        lengthM = Math.round(parsedDims.hM * 100) / 100;
+        areaM2 = Math.round(parsedDims.wM * parsedDims.hM * 100) / 100;
+        perimeterM = Math.round(2 * (parsedDims.wM + parsedDims.hM) * 100) / 100;
+        derivationMethod = 'cad_dims';
+        dimensionText = `${parsedDims.label} (${widthM.toFixed(2)}m × ${lengthM.toFixed(2)}m)`;
+        isVerified = true;
+        if (!roomBbox) {
+          const hw = parsedDims.wM / (2 * scaleToM);
+          const hh = parsedDims.hM / (2 * scaleToM);
+          roomBbox = { min_x: t.x - hw, min_y: t.y - hh, max_x: t.x + hw, max_y: t.y + hh };
+        }
+      } else if (enclosingPoly) {
+        areaM2 = Math.round(enclosingPoly.areaM2 * 100) / 100;
+        perimeterM = Math.round(enclosingPoly.perimM * 100) / 100;
+        widthM =
+          Math.round(Math.abs(enclosingPoly.bbox.max_x - enclosingPoly.bbox.min_x) * scaleToM * 100) /
+          100;
+        lengthM =
+          Math.round(Math.abs(enclosingPoly.bbox.max_y - enclosingPoly.bbox.min_y) * scaleToM * 100) /
+          100;
+        derivationMethod = 'cad_polygon';
+        boundaryPolygon = enclosingPoly.pts as [number, number][];
+        dimensionText = `CAD Polygon (${widthM.toFixed(2)}m × ${lengthM.toFixed(2)}m)`;
+        isVerified = true;
+      } else {
+        const low = cleanedText.toLowerCase();
+        if (/toilet|bath|wc|powder|store|pooja|puja|utility/.test(low)) {
+          widthM = 1.8;
+          lengthM = 2.4;
+        } else if (/kitchen|balcony|foyer|study|passage|corridor/.test(low)) {
+          widthM = 2.8;
+          lengthM = 3.4;
+        } else if (/living|dining|hall|lounge|conference/.test(low)) {
+          widthM = 4.2;
+          lengthM = 5.2;
+        } else {
+          widthM = 3.6;
+          lengthM = 4.0;
+        }
+        areaM2 = Math.round(widthM * lengthM * 100) / 100;
+        perimeterM = Math.round(2 * (widthM + lengthM) * 100) / 100;
+        derivationMethod = 'manual';
+        dimensionText = 'Needs CAD verification';
+        isVerified = false;
+        const hw = widthM / (2 * scaleToM);
+        const hh = lengthM / (2 * scaleToM);
         roomBbox = { min_x: t.x - hw, min_y: t.y - hh, max_x: t.x + hw, max_y: t.y + hh };
       }
-    } else if (enclosingPoly) {
-      areaM2 = Math.round(enclosingPoly.areaM2 * 100) / 100;
-      perimeterM = Math.round(enclosingPoly.perimM * 100) / 100;
-      widthM =
-        Math.round(Math.abs(enclosingPoly.bbox.max_x - enclosingPoly.bbox.min_x) * scaleToM * 100) /
-        100;
-      lengthM =
-        Math.round(Math.abs(enclosingPoly.bbox.max_y - enclosingPoly.bbox.min_y) * scaleToM * 100) /
-        100;
-      derivationMethod = 'cad_polygon';
-      boundaryPolygon = enclosingPoly.pts as [number, number][];
-      dimensionText = `CAD Polygon (${widthM.toFixed(2)}m × ${lengthM.toFixed(2)}m)`;
-      isVerified = true;
-    } else if (wallEnclosure) {
-      widthM = wallEnclosure.widthM;
-      lengthM = wallEnclosure.lengthM;
-      areaM2 = wallEnclosure.areaM2;
-      perimeterM = wallEnclosure.perimeterM;
-      derivationMethod = 'wall_enclosure';
-      boundaryPolygon = wallEnclosure.boundaryPolygon;
-      parapetLengthM = wallEnclosure.parapetLengthM;
-      isParapetEnclosed = wallEnclosure.isParapetEnclosed;
-      dimensionText = wallEnclosure.isParapetEnclosed
-        ? `Parapet Balcony (${areaM2} m² · ${parapetLengthM}m parapet)`
-        : `Wall Enclosure (${widthM.toFixed(2)}m × ${lengthM.toFixed(2)}m)`;
-      isVerified = true;
-    } else if (wallBox && 'wM' in wallBox) {
-      widthM = wallBox.wM;
-      lengthM = wallBox.hM;
-      areaM2 = Math.round(wallBox.wM * wallBox.hM * 100) / 100;
-      perimeterM = Math.round(2 * (wallBox.wM + wallBox.hM) * 100) / 100;
-      derivationMethod = 'wall_enclosure';
-      dimensionText = `Wall Enclosure (${widthM.toFixed(2)}m × ${lengthM.toFixed(2)}m)`;
-      isVerified = true;
-    } else {
-      const low = cleanedText.toLowerCase();
-      if (/toilet|bath|wc|powder|store|pooja|puja|utility/.test(low)) {
-        widthM = 1.8;
-        lengthM = 2.4;
-      } else if (/kitchen|balcony|foyer|study|passage|corridor/.test(low)) {
-        widthM = 2.8;
-        lengthM = 3.4;
-      } else if (/living|dining|hall|lounge|conference/.test(low)) {
-        widthM = 4.2;
-        lengthM = 5.2;
-      } else {
-        widthM = 3.6;
-        lengthM = 4.0;
-      }
-      areaM2 = Math.round(widthM * lengthM * 100) / 100;
-      perimeterM = Math.round(2 * (widthM + lengthM) * 100) / 100;
-      derivationMethod = 'manual';
-      dimensionText = 'Needs CAD verification';
-      isVerified = false;
-      const hw = widthM / (2 * scaleToM);
-      const hh = lengthM / (2 * scaleToM);
-      roomBbox = { min_x: t.x - hw, min_y: t.y - hh, max_x: t.x + hw, max_y: t.y + hh };
-    }
 
-    const firstLine = cleanedText.split('\n')[0] || cleanedText;
-    const cleanName =
-      firstLine
-        .replace(/(\d+\s*['’"”xX×*].*)/, '')
-        .replace(/[_-]+/g, ' ')
-        .trim() || firstLine;
-    const finish = /master\s*bed|lounge/i.test(cleanName)
-      ? 'wooden'
-      : /lobby|foyer|stair|parking|porch/i.test(cleanName)
-      ? 'granite'
-      : isParapetEnclosed || /balcony|terrace|verandah|sit\s*out/i.test(cleanName)
-      ? 'concrete'
-      : 'vitrified_tile';
+      const firstLine = cleanedText.split('\n')[0] || cleanedText;
+      const cleanName =
+        firstLine
+          .replace(/(\d+\s*['’"”xX×*].*)/, '')
+          .replace(/[_-]+/g, ' ')
+          .trim() || firstLine;
+      const finish = /master\s*bed|lounge/i.test(cleanName)
+        ? 'wooden'
+        : /lobby|foyer|stair|parking|porch/i.test(cleanName)
+        ? 'granite'
+        : /balcony|terrace|verandah|sit\s*out/i.test(cleanName)
+        ? 'concrete'
+        : 'vitrified_tile';
 
-    seenRoomCoords.push([t.x, t.y]);
-    rooms.push({
-      id: `rm_${rooms.length + 1}_${Date.now().toString(36)}`,
-      name: cleanName.length >= 2 ? cleanName : firstLine,
-      areaM2,
-      perimeterM,
-      widthM,
-      lengthM,
-      floorFinish: finish,
-      included: true,
-      derivationMethod,
-      dimensionText,
-      sourceLayer: t.layer || '0',
-      isVerified,
-      bbox: roomBbox,
-      boundaryPolygon,
-      parapetLengthM,
-      isParapetEnclosed,
-    });
-  }
-
-  // If drawing has closed room polylines on room/area layers but no room text tags
-  if (rooms.length === 0 && closedRoomPolys.length > 0) {
-    closedRoomPolys.slice(0, 16).forEach((cp, idx) => {
-      const wM = Math.round(Math.abs(cp.bbox.max_x - cp.bbox.min_x) * scaleToM * 100) / 100;
-      const hM = Math.round(Math.abs(cp.bbox.max_y - cp.bbox.min_y) * scaleToM * 100) / 100;
+      seenRoomCoords.push([t.x, t.y]);
       rooms.push({
-        id: `rm_poly_${idx + 1}`,
-        name: `Enclosed Space ${idx + 1}`,
-        areaM2: Math.round(cp.areaM2 * 100) / 100,
-        perimeterM: Math.round(cp.perimM * 100) / 100,
-        widthM: wM,
-        lengthM: hM,
-        floorFinish: 'vitrified_tile',
+        id: `rm_${rooms.length + 1}_${Date.now().toString(36)}`,
+        name: cleanName.length >= 2 ? cleanName : firstLine,
+        areaM2,
+        perimeterM,
+        widthM,
+        lengthM,
+        floorFinish: finish,
         included: true,
-        derivationMethod: 'cad_polygon',
-        dimensionText: `CAD Polygon (${wM}m × ${hM}m)`,
-        sourceLayer: cp.layer,
-        isVerified: true,
-        bbox: cp.bbox,
-        boundaryPolygon: cp.pts as [number, number][],
+        derivationMethod,
+        dimensionText,
+        sourceLayer: t.layer || '0',
+        isVerified,
+        bbox: roomBbox,
+        boundaryPolygon,
       });
-    });
-  }
+    }
 
-  // 3) Scan Door / Window / Ventilator Schedule & Tags (MD, D1..D12, W1..W12, V1..V6, FD1, SD1)
-  const scheduleSizeByMark = new Map<string, [number, number]>();
-  const schedLineRe = /\b(MD\d*|FD\d*|SD\d*|D\d{1,2}|W\d{1,2}|KW\d*|V\d{1,2})\b[\s:=\-–]*(.+)/i;
-  for (const t of texts) {
-    const cleaned = stripDxfMtext(String(t.text || ''));
-    for (const line of cleaned.split('\n')) {
-      const m = line.match(schedLineRe);
-      if (m) {
-        const mark = m[1].toUpperCase();
-        const dims = parseDimTokenToMeters(m[2]);
-        if (dims && dims[0] >= 0.4 && dims[0] <= 4.5 && dims[1] >= 0.4 && dims[1] <= 3.5) {
-          scheduleSizeByMark.set(mark, dims);
-        }
-      }
+    if (rooms.length === 0 && closedRoomPolys.length > 0) {
+      closedRoomPolys.slice(0, 16).forEach((cp, idx) => {
+        const wM = Math.round(Math.abs(cp.bbox.max_x - cp.bbox.min_x) * scaleToM * 100) / 100;
+        const hM = Math.round(Math.abs(cp.bbox.max_y - cp.bbox.min_y) * scaleToM * 100) / 100;
+        rooms.push({
+          id: `rm_poly_${idx + 1}`,
+          name: `Enclosed Space ${idx + 1}`,
+          areaM2: Math.round(cp.areaM2 * 100) / 100,
+          perimeterM: Math.round(cp.perimM * 100) / 100,
+          widthM: wM,
+          lengthM: hM,
+          floorFinish: 'vitrified_tile',
+          included: true,
+          derivationMethod: 'cad_polygon',
+          dimensionText: `CAD Polygon (${wM}m × ${hM}m)`,
+          sourceLayer: cp.layer,
+          isVerified: true,
+          bbox: cp.bbox,
+          boundaryPolygon: cp.pts as [number, number][],
+        });
+      });
     }
   }
-
-  const openingCounts = new Map<
-    string,
-    { type: 'door' | 'window' | 'ventilator'; count: number; w: number; h: number; layer: string }
-  >();
-  const tagRe = /^(MD\d*|FD\d*|SD\d*|D\d{1,2}|W\d{1,2}|KW\d*|V\d{1,2}|D|W|V)(?:\b|[\s(:-])/i;
-
-  for (const t of texts) {
-    const line0 = stripDxfMtext(String(t.text || '')).split('\n')[0].trim();
-    const tagMatch = line0.match(tagRe);
-    if (!tagMatch) continue;
-    const token = tagMatch[1].toUpperCase();
-    let type: 'door' | 'window' | 'ventilator' = 'door';
-    let w = 0.9;
-    let h = 2.1;
-    if (token.startsWith('W') || token.startsWith('KW')) {
-      type = 'window';
-      w = token === 'W1' ? 1.5 : token === 'W2' ? 1.2 : 1.0;
-      h = 1.2;
-    } else if (token.startsWith('V')) {
-      type = 'ventilator';
-      w = 0.6;
-      h = 0.6;
-    } else if (token.startsWith('MD') || token.startsWith('SD')) {
-      w = token.startsWith('SD') ? 1.8 : 1.05;
-      h = 2.1;
-    } else if (token === 'D2' || token === 'D3') {
-      w = 0.75;
-      h = 2.1;
-    }
-    const schedDims = scheduleSizeByMark.get(token);
-    if (schedDims) {
-      w = Math.round(schedDims[0] * 100) / 100;
-      h = Math.round(schedDims[1] * 100) / 100;
-    }
-    const existing = openingCounts.get(token);
-    if (existing) existing.count++;
-    else openingCounts.set(token, { type, count: 1, w, h, layer: t.layer || '0' });
-  }
-
-  if (openingCounts.size === 0) {
-    for (const ac of rawData?.arcs_circles || []) {
-      if (ac.type !== 'ARC' || !ac.center || !inBox(ac.center[0], ac.center[1], box)) continue;
-      const rM = (ac.radius || 0) * scaleToM;
-      const role = roleByLayer.get(ac.layer || '0');
-      if (rM >= 0.65 && rM <= 1.35 && (role === 'door' || role === 'wall' || role === 'general')) {
-        const roundedW = rM >= 1.0 ? 1.05 : rM >= 0.85 ? 0.9 : 0.75;
-        const mark = roundedW >= 1.0 ? 'MD' : roundedW >= 0.85 ? 'D1' : 'D2';
-        const cur = openingCounts.get(mark);
-        if (cur) cur.count++;
-        else
-          openingCounts.set(mark, {
-            type: 'door',
-            count: 1,
-            w: roundedW,
-            h: 2.1,
-            layer: ac.layer || 'ARC-SWING',
-          });
-      }
-    }
-  }
-
-  const openings: OpeningDefinition[] = Array.from(openingCounts.entries()).map(
-    ([mark, info], idx) => ({
-      id: `op_${idx + 1}_${mark}`,
-      mark,
-      type: info.type,
-      widthM: info.w,
-      heightM: info.h,
-      count: info.count,
-      included: true,
-      description:
-        info.type === 'door'
-          ? `CAD Door (${info.w.toFixed(2)}m × ${info.h.toFixed(2)}m)`
-          : info.type === 'window'
-          ? `CAD Window (${info.w.toFixed(2)}m × ${info.h.toFixed(2)}m)`
-          : `CAD Ventilator (${info.w.toFixed(2)}m × ${info.h.toFixed(2)}m)`,
-      sourceLayer: info.layer,
-    })
-  );
 
   // Derive fallback wall lengths from detected rooms/bbox only if no wall segments existed
   if (extWallLengthM === 0 && intWallLengthM === 0 && !ribbon.hadWallEntities) {
@@ -1938,10 +3396,6 @@ export function inferArchitecturalFromCad(
     ) / 10;
     if (roomParapetSum > 0) parapetWallLengthM = roomParapetSum;
   }
-
-  const hasRccFrame =
-    columnFootprints.length > 0 ||
-    layerStats.some((st) => /(S-BEAM|RCC-BEAM|BEAM|S-COL|RCC-COL)/i.test(st.name));
 
   const paramPatch: Partial<ArchitecturalParameters> = {};
   if (extWallLengthM > 0 || intWallLengthM > 0 || ribbon.hadWallEntities) {
@@ -1969,6 +3423,7 @@ export function inferArchitecturalFromCad(
     inferredFloorHeightM: view.inferredFloorHeightM,
     inferredPlinthHeightM: view.inferredPlinthHeightM,
     excludedTitleZones: fence.excludedZones,
+    excludedVoids,
     wallSegments: ribbon.wallSegments,
     columnFootprints,
   };

@@ -1,6 +1,13 @@
 export type FloorFinishType = 'vitrified_tile' | 'marble' | 'granite' | 'wooden' | 'concrete';
 export type BlockType = 'aac' | 'clay_brick' | 'concrete_block';
-export type OpeningType = 'door' | 'window' | 'ventilator';
+export type OpeningType = 'door' | 'sliding_door' | 'window' | 'ventilator' | 'opening';
+
+export interface OpeningInstanceGeometry {
+  bbox: { min_x: number; min_y: number; max_x: number; max_y: number };
+  center: [number, number];
+  widthM: number;
+  tag?: string;
+}
 
 export type RoomDerivationMethod =
   | 'cad_polygon'
@@ -24,8 +31,17 @@ export interface RoomDefinition {
   isVerified?: boolean;
   bbox?: { min_x: number; min_y: number; max_x: number; max_y: number };
   boundaryPolygon?: [number, number][]; // Exact polygon vertices in CAD world coordinates
+  holes?: [number, number][][]; // Interior cutouts (e.g. S-COL columns inside open parking bays)
   parapetLengthM?: number; // Length of boundary formed by parapet walls
   isParapetEnclosed?: boolean; // True if room is a balcony / terrace bounded by parapet
+}
+
+export interface ExcludedVoidPolygon {
+  label: string;
+  kind: 'lift' | 'cutout';
+  areaM2: number;
+  boundaryPolygon: [number, number][];
+  bbox: { min_x: number; min_y: number; max_x: number; max_y: number };
 }
 
 export interface OpeningDefinition {
@@ -39,6 +55,8 @@ export interface OpeningDefinition {
   included?: boolean; // default true
   unitRate?: number; // rate per unit (₹/no)
   sourceLayer?: string;
+  sillHeightM?: number;
+  instances?: OpeningInstanceGeometry[];
 }
 
 export interface ArchitecturalParameters {

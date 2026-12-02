@@ -35,36 +35,59 @@ export function calculateArchTakeoff(
     const count = Number(op.count) || 0;
     const unitArea = Math.round(w * h * 100) / 100;
     const totalArea = Math.round(unitArea * count * 100) / 100;
-    totalOpeningsAreaM2 += totalArea;
+    if (op.type !== 'opening') {
+      totalOpeningsAreaM2 += totalArea;
+    }
 
     if (op.type === 'door') {
       doorWidthTotalM += w * count;
       doorsCount += count;
+    } else if (op.type === 'sliding_door') {
+      doorWidthTotalM += w * count;
+      doorsCount += count;
     } else if (op.type === 'window') {
       windowsCount += count;
-    } else {
+    } else if (op.type === 'ventilator') {
       ventilatorsCount += count;
     }
 
     const defaultUnitRate =
-      op.type === 'door'
+      op.type === 'opening'
+        ? 0
+        : op.type === 'door'
         ? Math.round(unitArea * defaultDoorRateM2)
         : Math.round(unitArea * defaultWinRateM2);
     const unitRate = op.unitRate !== undefined && op.unitRate > 0 ? op.unitRate : defaultUnitRate;
     const amount = Math.round(unitRate * count);
     openingsCost += amount;
 
+    const fallbackMark =
+      op.type === 'door'
+        ? 'D'
+        : op.type === 'sliding_door'
+        ? 'SD'
+        : op.type === 'window'
+        ? 'W'
+        : op.type === 'opening'
+        ? 'OPEN'
+        : 'V';
+
+    const fallbackDesc =
+      op.type === 'door'
+        ? 'Flush / panel door with frame'
+        : op.type === 'sliding_door'
+        ? 'Glazed sliding balcony door (3-track)'
+        : op.type === 'window'
+        ? 'Glazed casement / sliding window'
+        : op.type === 'opening'
+        ? 'Cased plaster opening (no shutter)'
+        : 'Louvered ventilator';
+
     return {
       id: op.id,
-      mark: op.mark || (op.type === 'door' ? 'D' : op.type === 'window' ? 'W' : 'V'),
+      mark: op.mark || fallbackMark,
       type: op.type,
-      description:
-        op.description ||
-        (op.type === 'door'
-          ? 'Flush / panel door with frame'
-          : op.type === 'window'
-          ? 'Glazed casement / sliding window'
-          : 'Louvered ventilator'),
+      description: op.description || fallbackDesc,
       sizeLabel: `${w.toFixed(2)}m × ${h.toFixed(2)}m`,
       widthM: w,
       heightM: h,
@@ -96,9 +119,9 @@ export function calculateArchTakeoff(
   const grossIntWallArea = intWallLen * clearWallHeightM;
   const grossWallAreaM2 = grossExtWallArea + grossIntWallArea;
 
-  // Windows & ventilators sit on external walls; doors split between internal and external walls
+  // Windows, ventilators & glazed sliders sit on external walls; timber doors split between internal and external walls
   const winVentArea = openingSchedule
-    .filter((o) => o.type !== 'door')
+    .filter((o) => o.type === 'window' || o.type === 'ventilator' || o.type === 'sliding_door')
     .reduce((a, o) => a + o.totalAreaM2, 0);
   const doorArea = openingSchedule
     .filter((o) => o.type === 'door')

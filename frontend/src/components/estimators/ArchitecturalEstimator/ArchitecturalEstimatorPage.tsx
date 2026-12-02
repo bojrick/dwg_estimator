@@ -19,6 +19,7 @@ import {
 import {
   ArchitecturalParameters,
   RoomDefinition,
+  ExcludedVoidPolygon,
   OpeningDefinition,
   FloorFinishType,
   BlockType,
@@ -161,12 +162,14 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
   const [sheetViewInfo, setSheetViewInfo] = useState<SheetViewClassification | null>(null);
   const [forceFloorPlan, setForceFloorPlan] = useState<boolean>(false);
   const [wallSegments, setWallSegments] = useState<DetectedWallSegment[]>([]);
+  const [excludedVoids, setExcludedVoids] = useState<ExcludedVoidPolygon[]>([]);
   const [wallOverlayOverride, setWallOverlayOverride] = useState<boolean | null>(null);
   const showWallOverlay = wallOverlayOverride !== null ? wallOverlayOverride : step === 'scope';
 
   // Interactive CAD canvas states
   const [highlightedLayers, setHighlightedLayers] = useState<string[]>([]);
   const [highlightedMark, setHighlightedMark] = useState<string | null>(null);
+  const [hoveredOpeningMark, setHoveredOpeningMark] = useState<string | null>(null);
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
   const [isSelectingBox, setIsSelectingBox] = useState(false);
   const [pickTarget, setPickTarget] = useState<
@@ -224,6 +227,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       setRooms(res.rooms);
       setOpenings(res.openings);
       setWallSegments(res.wallSegments || []);
+      setExcludedVoids(res.excludedVoids || []);
       if (res.viewType !== 'floor_plan' && !force) {
         setParams((prev) => ({ ...DEFAULT_PARAMS, currency: prev.currency, ...res.paramPatch }));
       } else if (Object.keys(res.paramPatch).length > 0) {
@@ -286,6 +290,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       setLastScanNote(existing.lastScanNote || '');
       setSheetViewInfo(null);
       setWallSegments(existing.wallSegments || []);
+      setExcludedVoids([]);
       showToast(`Loaded estimate for ${existing.sheetName}`);
     } else if (masterRawData) {
       const nextSheet = sheets.find((s) => s.id === nextSheetId);
@@ -306,6 +311,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       setRooms(res.rooms);
       setOpenings(res.openings);
       setWallSegments(res.wallSegments || []);
+      setExcludedVoids(res.excludedVoids || []);
       setParams((prev) => ({ ...DEFAULT_PARAMS, currency: prev.currency, ...res.paramPatch }));
       setLastScanNote(res.summaryNote);
       showToast(`Scanned ${nextSheet?.name || 'sheet'}: ${res.summaryNote}`);
@@ -661,6 +667,18 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
           });
           ctx.closePath();
 
+          if (rm.holes && rm.holes.length > 0) {
+            for (const hole of rm.holes) {
+              if (hole.length < 3) continue;
+              hole.forEach(([hx, hy], idx) => {
+                const [sx, sy] = worldToScreen(hx, hy);
+                if (idx === 0) ctx.moveTo(sx, sy);
+                else ctx.lineTo(sx, sy);
+              });
+              ctx.closePath();
+            }
+          }
+
           if (!isInc) {
             ctx.strokeStyle = 'rgba(113, 113, 122, 0.45)';
             ctx.setLineDash([4, 4]);
@@ -668,25 +686,25 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
             ctx.stroke();
           } else if (isSel) {
             ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
-            ctx.fill();
+            ctx.fill('evenodd');
             ctx.strokeStyle = '#fbbf24';
             ctx.lineWidth = 2;
             ctx.stroke();
           } else if (rm.isParapetEnclosed) {
             ctx.fillStyle = 'rgba(14, 165, 233, 0.12)';
-            ctx.fill();
+            ctx.fill('evenodd');
             ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
             ctx.lineWidth = 1.4;
             ctx.stroke();
           } else if (rm.isVerified) {
             ctx.fillStyle = 'rgba(16, 185, 129, 0.10)';
-            ctx.fill();
+            ctx.fill('evenodd');
             ctx.strokeStyle = 'rgba(52, 211, 153, 0.70)';
             ctx.lineWidth = 1.3;
             ctx.stroke();
           } else {
             ctx.fillStyle = 'rgba(245, 158, 11, 0.08)';
-            ctx.fill();
+            ctx.fill('evenodd');
             ctx.strokeStyle = 'rgba(251, 191, 36, 0.60)';
             ctx.setLineDash([5, 3]);
             ctx.lineWidth = 1.2;
@@ -734,6 +752,52 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
         ctx.restore();
       }
 
+      if (excludedVoids.length > 0) {
+        ctx.save();
+        ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+        for (const v of excludedVoids) {
+          if (!v.boundaryPolygon || v.boundaryPolygon.length < 3) continue;
+          ctx.beginPath();
+          v.boundaryPolygon.forEach(([wx, wy], idx) => {
+            const [sx, sy] = worldToScreen(wx, wy);
+            if (idx === 0) ctx.moveTo(sx, sy);
+            else ctx.lineTo(sx, sy);
+          });
+          ctx.closePath();
+          ctx.fillStyle = 'rgba(15, 23, 42, 0.26)';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(244, 63, 94, 0.55)';
+          ctx.setLineDash([4, 4]);
+          ctx.lineWidth = 1.1;
+          ctx.stroke();
+
+          const [x1, y1] = worldToScreen(v.bbox.min_x, v.bbox.max_y);
+          const [x2, y2] = worldToScreen(v.bbox.max_x, v.bbox.min_y);
+          const vw = Math.abs(x2 - x1);
+          const vh = Math.abs(y2 - y1);
+          if (vw >= 26 && vh >= 18) {
+            ctx.strokeStyle = 'rgba(244, 63, 94, 0.28)';
+            ctx.setLineDash([3, 3]);
+            ctx.beginPath();
+            ctx.moveTo(x1, y1);
+            ctx.lineTo(x2, y2);
+            ctx.moveTo(x1, y2);
+            ctx.lineTo(x2, y1);
+            ctx.stroke();
+
+            const tag = `VOID · ${v.label}`;
+            const tw = ctx.measureText(tag).width + 8;
+            const cx = (x1 + x2) * 0.5;
+            const cy = (y1 + y2) * 0.5;
+            ctx.fillStyle = 'rgba(9, 9, 11, 0.84)';
+            ctx.fillRect(cx - tw * 0.5, cy - 7, tw, 13);
+            ctx.fillStyle = 'rgba(251, 113, 133, 0.9)';
+            ctx.fillText(tag, cx - tw * 0.5 + 4, cy + 3);
+          }
+        }
+        ctx.restore();
+      }
+
       // Draw quiet horizontal datum lines on vertical section views (no floor-tile fill)
       if (
         sheetViewInfo?.viewType === 'vertical_section' &&
@@ -767,8 +831,94 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
         }
         ctx.restore();
       }
+
+      // Draw quiet outlines + active geometric frame highlights for openings
+      const activeOpeningMark =
+        hoveredOpeningMark ||
+        (openings.some((o) => o.mark === highlightedMark) ? highlightedMark : null);
+      const showAllOpeningOutlines = step === 'elements' && elementSubTab === 'openings';
+      if (showAllOpeningOutlines || activeOpeningMark) {
+        ctx.save();
+        ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+        for (const op of openings) {
+          if (op.included === false || !op.instances?.length) continue;
+          const isTarget = activeOpeningMark === op.mark;
+          if (!isTarget && !showAllOpeningOutlines) continue;
+
+          const strokeCol =
+            op.type === 'door'
+              ? '#fbbf24'
+              : op.type === 'sliding_door'
+              ? '#34d399'
+              : op.type === 'opening'
+              ? '#c084fc'
+              : '#38bdf8';
+          const fillCol =
+            op.type === 'door'
+              ? 'rgba(251, 191, 36, 0.26)'
+              : op.type === 'sliding_door'
+              ? 'rgba(52, 211, 153, 0.26)'
+              : op.type === 'opening'
+              ? 'rgba(192, 132, 252, 0.22)'
+              : 'rgba(56, 189, 248, 0.28)';
+
+          for (const inst of op.instances) {
+            const [sx1, sy1] = worldToScreen(inst.bbox.min_x, inst.bbox.max_y);
+            const [sx2, sy2] = worldToScreen(inst.bbox.max_x, inst.bbox.min_y);
+            let rx = Math.min(sx1, sx2);
+            let ry = Math.min(sy1, sy2);
+            let rw = Math.abs(sx2 - sx1);
+            let rh = Math.abs(sy2 - sy1);
+            if (isTarget) {
+              if (rw < 7) {
+                rx -= (7 - rw) * 0.5;
+                rw = 7;
+              }
+              if (rh < 7) {
+                ry -= (7 - rh) * 0.5;
+                rh = 7;
+              }
+              ctx.fillStyle = fillCol;
+              ctx.fillRect(rx, ry, rw, rh);
+              ctx.strokeStyle = strokeCol;
+              ctx.lineWidth = 2;
+              ctx.setLineDash(op.type === 'opening' ? [4, 3] : []);
+              ctx.strokeRect(rx, ry, rw, rh);
+
+              if (Math.max(rw, rh) >= 18) {
+                const pill = `${op.mark} · ${inst.widthM.toFixed(2)}m`;
+                const pw = ctx.measureText(pill).width + 8;
+                ctx.fillStyle = 'rgba(9, 9, 11, 0.88)';
+                ctx.fillRect(rx, ry - 15, pw, 14);
+                ctx.fillStyle = strokeCol;
+                ctx.fillText(pill, rx + 4, ry - 4);
+              }
+            } else {
+              ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
+              ctx.lineWidth = 1;
+              ctx.setLineDash([]);
+              ctx.strokeRect(rx, ry, Math.max(rw, 2), Math.max(rh, 2));
+            }
+          }
+        }
+        ctx.restore();
+      }
     },
-    [rooms, selectedRoomId, sheetViewInfo, forceFloorPlan, activeRaw, showWallOverlay, wallSegments]
+    [
+      rooms,
+      excludedVoids,
+      selectedRoomId,
+      sheetViewInfo,
+      forceFloorPlan,
+      activeRaw,
+      showWallOverlay,
+      wallSegments,
+      openings,
+      highlightedMark,
+      hoveredOpeningMark,
+      step,
+      elementSubTab,
+    ]
   );
 
   // Clicking on the CAD canvas selects or unselects a room, or traces wall boundary
@@ -811,7 +961,9 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
 
       const hit = rooms.find((r) => {
         if (r.boundaryPolygon && r.boundaryPolygon.length >= 3) {
-          return pointInPoly(wx, wy, r.boundaryPolygon);
+          if (!pointInPoly(wx, wy, r.boundaryPolygon)) return false;
+          if (r.holes?.some((h) => pointInPoly(wx, wy, h))) return false;
+          return true;
         }
         return (
           r.bbox &&
@@ -1620,15 +1772,21 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                   </div>
                   {openings.map((op) => {
                     const isInc = op.included !== false;
+                    const isActive = highlightedMark === op.mark;
                     return (
                       <div
                         key={op.id}
+                        onMouseEnter={() => setHoveredOpeningMark(op.mark)}
+                        onMouseLeave={() => setHoveredOpeningMark((prev) => (prev === op.mark ? null : prev))}
                         onClick={() => {
-                          setHighlightedMark((prev) => (prev === op.mark ? null : op.mark));
-                          if (op.sourceLayer) setHighlightedLayers([op.sourceLayer]);
+                          const next = highlightedMark === op.mark ? null : op.mark;
+                          setHighlightedMark(next);
+                          setHighlightedLayers(next && op.sourceLayer ? [op.sourceLayer] : []);
                         }}
                         className={`p-2.5 rounded-xl border transition-colors cursor-pointer ${!isInc
                           ? 'bg-zinc-950/50 border-white/[0.04] opacity-55'
+                          : isActive
+                          ? 'bg-zinc-900 border-sky-400/60'
                           : 'bg-zinc-900/60 hover:bg-zinc-900 border-white/[0.08]'
                           }`}
                       >
@@ -1680,8 +1838,10 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                               className="w-full bg-zinc-950 text-zinc-100 px-2 py-1.5 sm:py-1 rounded border border-white/[0.08]"
                             >
                               <option value="door">Door</option>
+                              <option value="sliding_door">Sliding door (glazed)</option>
                               <option value="window">Window</option>
                               <option value="ventilator">Ventilator</option>
+                              <option value="opening">Cased opening</option>
                             </select>
                           </div>
                           <div>

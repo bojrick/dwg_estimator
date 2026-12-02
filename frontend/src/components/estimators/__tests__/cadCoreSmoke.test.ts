@@ -286,4 +286,172 @@ describe('CAD Core Pure Logic Smoke Tests', () => {
     expect(res.paramPatch.parapetWallLengthM).toBeCloseTo(2.5, 2);
     expect(res.paramPatch.railingLengthM).toBeCloseTo(3.05, 2);
   });
+
+  test('[Issue #4] binds General Notes heights, parallel W/W1/V/SD/OPEN geometry, prime marks & unlabeled doors', () => {
+    const raw = {
+      scale_to_m: 1.0,
+      bbox_raw: { min_x: 0, min_y: 0, max_x: 24, max_y: 12, width: 24, height: 12 },
+      texts: [
+        // Fenced title block & general notes
+        { text: 'GENERAL NOTES :-', x: 18.5, y: 6.0, layer: 'TEXT', height: 0.15 },
+        { text: 'ALL DOOR HEIGHT 2140MM  &  (SD. BEAM BOTTOM)', x: 18.5, y: 5.5, layer: 'TEXT', height: 0.12 },
+        { text: 'WINDOW SILL HEIGHT 760 MM.', x: 18.5, y: 5.0, layer: 'TEXT', height: 0.12 },
+        { text: 'KITCHEN WINDOW SILL HEIGHT 1220 MM.', x: 18.5, y: 4.5, layer: 'TEXT', height: 0.12 },
+        // Plan opening marks
+        { text: 'W', x: 2.0, y: 0.8, layer: 'TEXT', height: 0.12 },
+        { text: 'W1', x: 5.22, y: 0.8, layer: 'TEXT', height: 0.12 },
+        { text: 'V', x: 7.225, y: 0.8, layer: 'TEXT', height: 0.12 },
+        { text: 'V', x: 7.225, y: 2.0, layer: 'TEXT', height: 0.12 },
+        { text: 'SD', x: 10.915, y: 0.8, layer: 'TEXT', height: 0.12 },
+        { text: 'OPEN', x: 14.525, y: 0.8, layer: 'TEXT', height: 0.12 },
+        { text: 'D1', x: 2.0, y: 5.2, layer: 'TEXT', height: 0.12 },
+        { text: "D2'", x: 6.0, y: 5.2, layer: 'TEXT', height: 0.12 },
+      ],
+      lines: [
+        // Fenced TITEL BLOCK border
+        { layer: 'TITEL BLOCK', start: [18.0, 1.0], end: [23.5, 1.0] },
+        { layer: 'TITEL BLOCK', start: [23.5, 1.0], end: [23.5, 7.0] },
+        { layer: 'TITEL BLOCK', start: [23.5, 7.0], end: [18.0, 7.0] },
+        { layer: 'TITEL BLOCK', start: [18.0, 7.0], end: [18.0, 1.0] },
+        // W: 1.50m (x 1.25..2.75, y 1.00..1.12)
+        { layer: 'WINDOW', start: [1.25, 1.0], end: [2.75, 1.0] },
+        { layer: 'WINDOW', start: [1.25, 1.12], end: [2.75, 1.12] },
+        // W1: 0.44m kitchen window (x 5.00..5.44, y 1.00..1.12)
+        { layer: 'WINDOW', start: [5.0, 1.0], end: [5.44, 1.0] },
+        { layer: 'WINDOW', start: [5.0, 1.12], end: [5.44, 1.12] },
+        // Adjacent V pairs separated by 0.80m (> 0.16m gap) so they do not merge
+        { layer: 'WINDOW', start: [7.0, 1.0], end: [7.45, 1.0] },
+        { layer: 'WINDOW', start: [7.0, 1.1], end: [7.45, 1.1] },
+        { layer: 'WINDOW', start: [7.0, 1.9], end: [7.45, 1.9] },
+        { layer: 'WINDOW', start: [7.0, 2.0], end: [7.45, 2.0] },
+        // SD: 1.83m sliding door (x 10.00..11.83, y 1.00..1.10)
+        { layer: 'WINDOW', start: [10.0, 1.0], end: [11.83, 1.0] },
+        { layer: 'WINDOW', start: [10.0, 1.1], end: [11.83, 1.1] },
+        // OPEN: 3.05m cased opening (x 13.00..16.05, y 1.00..1.12)
+        { layer: 'OPEN', start: [13.0, 1.0], end: [16.05, 1.0] },
+        { layer: 'OPEN', start: [13.0, 1.12], end: [16.05, 1.12] },
+        // D1 labeled (0.90m)
+        { layer: 'DOOR', start: [2.0, 5.0], end: [2.0, 5.9] },
+        // Unlabeled 0.90m door -> inherits D1
+        { layer: 'DOOR', start: [4.0, 5.0], end: [4.0, 5.9] },
+        // D2' labeled (0.79m)
+        { layer: 'DOOR', start: [6.0, 5.0], end: [6.0, 5.79] },
+      ],
+      polylines: [],
+      arcs_circles: [],
+      hatches: [],
+      inserts: [],
+    };
+
+    const res = inferArchitecturalFromCad(raw);
+    const byMark = new Map(res.openings.map((o) => [o.mark, o]));
+
+    expect(byMark.get('W')?.widthM).toBeCloseTo(1.5, 2);
+    expect(byMark.get('W')?.heightM).toBeCloseTo(2.24, 2);
+    expect(byMark.get('W')?.instances?.length).toBe(1);
+
+    expect(byMark.get('W1')?.widthM).toBeCloseTo(0.44, 2);
+    expect(byMark.get('W1')?.heightM).toBeCloseTo(1.78, 2);
+
+    expect(byMark.get('V')?.count).toBe(2);
+    expect(byMark.get('V')?.heightM).toBeCloseTo(0.6, 2);
+
+    expect(byMark.get('SD')?.type).toBe('sliding_door');
+    expect(byMark.get('SD')?.widthM).toBeCloseTo(1.83, 2);
+    expect(byMark.get('SD')?.heightM).toBeCloseTo(3.0, 2);
+
+    expect(byMark.get('OPEN')?.type).toBe('opening');
+    expect(byMark.get('OPEN')?.widthM).toBeCloseTo(3.05, 2);
+    expect(byMark.get('OPEN')?.heightM).toBeCloseTo(3.0, 2);
+
+    expect(byMark.get('D1')?.count).toBe(2);
+    expect(byMark.get("D2'")?.count).toBe(1);
+    expect(byMark.get("D2'")?.widthM).toBeCloseTo(0.79, 2);
+  });
+
+  test('[Issue #5] DCEL polygonizer handles L-rooms, 3.05m bridges, column holes, symmetry repeats, SHOP 1 & LIFT/CUTOUT voids', () => {
+    const raw = {
+      scale_to_m: 1.0,
+      bbox_raw: { min_x: 0, min_y: 0, max_x: 30, max_y: 20, width: 30, height: 20 },
+      texts: [
+        { text: 'BEDROOM', x: 2.0, y: 2.0, layer: 'ROOM TEXT' },
+        // Symmetry repeat at x=6..10, y=0..3 has NO text label!
+        { text: 'DRAWING ROOM', x: 14.0, y: 2.0, layer: 'ROOM TEXT' },
+        { text: 'LIFT', x: 21.0, y: 1.5, layer: 'ROOM TEXT' },
+        // X-crossed cutout at x=20..22, y=3..5 with NO text label
+        // SHOP 1 at x=24..28, y=0..4
+        { text: '1', x: 26.0, y: 2.0, layer: 'S - COP COL' },
+        // Open H.P PARKING with 2 repeated labels + 1 interior column
+        { text: 'H.P PARKING', x: 4.0, y: 10.0, layer: 'ROOM TEXT' },
+        { text: 'H.P PARKING', x: 12.0, y: 10.0, layer: 'ROOM TEXT' },
+      ],
+      lines: [
+        // Labeled BEDROOM 4x3 = 12 m² (x:0..4, y:0..3)
+        { layer: 'WALL', start: [0, 0], end: [4, 0] },
+        { layer: 'WALL', start: [4, 0], end: [4, 3] },
+        { layer: 'WALL', start: [4, 3], end: [0, 3] },
+        { layer: 'WALL', start: [0, 3], end: [0, 0] },
+        // Unlabeled symmetry BEDROOM 4x3 = 12 m² (x:6..10, y:0..3)
+        { layer: 'WALL', start: [6, 0], end: [10, 0] },
+        { layer: 'WALL', start: [10, 0], end: [10, 3] },
+        { layer: 'WALL', start: [10, 3], end: [6, 3] },
+        { layer: 'WALL', start: [6, 3], end: [6, 0] },
+        // DRAWING ROOM 5x4 with a 3.05 m OPEN gap along bottom (x:13..16.05 open)
+        { layer: 'WALL', start: [12, 0], end: [13, 0] },
+        { layer: 'OPEN', start: [13, 0], end: [16.05, 0] },
+        { layer: 'WALL', start: [16.05, 0], end: [17, 0] },
+        { layer: 'WALL', start: [17, 0], end: [17, 4] },
+        { layer: 'WALL', start: [17, 4], end: [12, 4] },
+        { layer: 'WALL', start: [12, 4], end: [12, 0] },
+        // LIFT box (x:20..22, y:0..3)
+        { layer: 'WALL', start: [20, 0], end: [22, 0] },
+        { layer: 'WALL', start: [22, 0], end: [22, 3] },
+        { layer: 'WALL', start: [22, 3], end: [20, 3] },
+        { layer: 'WALL', start: [20, 3], end: [20, 0] },
+        // Diagonal X-crossed CUTOUT box (x:20..22, y:3..5)
+        { layer: 'WALL', start: [22, 3], end: [22, 5] },
+        { layer: 'WALL', start: [22, 5], end: [20, 5] },
+        { layer: 'WALL', start: [20, 5], end: [20, 3] },
+        { layer: 'PROJECTION', start: [20, 3], end: [22, 5] },
+        { layer: 'PROJECTION', start: [20, 5], end: [22, 3] },
+        // SHOP 1 box sealed by DOOR & WIN. shutter (x:24..28, y:0..4)
+        { layer: 'WALL', start: [24, 0], end: [28, 0] },
+        { layer: 'DOOR & WIN.', start: [28, 0], end: [28, 4] },
+        { layer: 'WALL', start: [28, 4], end: [24, 4] },
+        { layer: 'WALL', start: [24, 4], end: [24, 0] },
+        // Open H.P PARKING perimeter (x:2..16, y:8..14 -> 84 m²)
+        { layer: 'WALL', start: [2, 8], end: [16, 8] },
+        { layer: 'WALL', start: [16, 8], end: [16, 14] },
+        { layer: 'WALL', start: [16, 14], end: [2, 14] },
+        { layer: 'WALL', start: [2, 14], end: [2, 8] },
+      ],
+      polylines: [
+        // Interior S-COL 0.5x0.5 = 0.25 m² inside H.P PARKING -> net area 83.75 m²
+        {
+          layer: 'S-COL',
+          closed: true,
+          points: [[8, 10], [8.5, 10], [8.5, 10.5], [8, 10.5]],
+        },
+      ],
+      arcs_circles: [],
+      hatches: [],
+      inserts: [],
+    };
+
+    const res = inferArchitecturalFromCad(raw);
+    const bedrooms = res.rooms.filter((r) => r.name === 'BEDROOM');
+    const drawings = res.rooms.filter((r) => r.name === 'DRAWING ROOM');
+    const shops = res.rooms.filter((r) => r.name === 'SHOP 1');
+    const parkings = res.rooms.filter((r) => r.name === 'H.P PARKING');
+
+    expect(bedrooms.length).toBe(2);
+    expect(drawings.length).toBe(1);
+    expect(drawings[0].areaM2).toBeCloseTo(20, 1);
+    expect(shops.length).toBe(1);
+    expect(parkings.length).toBe(1);
+    expect(parkings[0].holes?.length).toBe(1);
+    expect(parkings[0].areaM2).toBeCloseTo(83.75, 1);
+    expect(res.excludedVoids?.some((v) => v.kind === 'lift')).toBe(true);
+    expect(res.excludedVoids?.some((v) => v.kind === 'cutout')).toBe(true);
+  });
 });

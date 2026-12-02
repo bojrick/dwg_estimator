@@ -136,13 +136,16 @@ async function main() {
     const view1Path = path.join(args.out, '01_sheet3_flat_core.png');
     await captureView(view1Path);
 
-    // View 2: Sheet #3 (Typical Floor) — Doors & Windows click-highlight close-up
+    // View 2: Sheet #3 (Typical Floor) — Doors & Windows click-highlight close-up (select W)
     const openingsTab = page.locator('button', { hasText: /^Doors\s*&\s*windows/i }).first();
     await openingsTab.click();
     await page.waitForTimeout(450);
-    const openingRow = page.locator('div.cursor-pointer').filter({ has: page.locator('input[value="W"], input[value="D1"]') }).first();
-    if (await openingRow.count()) {
-      const rbox = await openingRow.boundingBox();
+    const wRow = page.locator('div.cursor-pointer').filter({ has: page.locator('input[value="W"]') }).first();
+    const targetOpeningRow = (await wRow.count())
+      ? wRow
+      : page.locator('div.cursor-pointer').filter({ has: page.locator('input[value="D1"]') }).first();
+    if (await targetOpeningRow.count()) {
+      const rbox = await targetOpeningRow.boundingBox();
       if (rbox) {
         // Click outer padding edge so inner grid stopPropagation doesn't swallow the row highlight click
         await page.mouse.click(rbox.x + 4, rbox.y + 4);

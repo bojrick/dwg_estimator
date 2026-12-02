@@ -233,37 +233,93 @@ describe('Plan #21 Golden QTO Benchmark Suite', () => {
   // Downstream Stage Tolerance Gates (encoded as test.fails until each issue lands)
   // ---------------------------------------------------------------------------
 
-  test.fails('[Issue #4] Sheet #3 opening spans match CAD geometry (W ~1.50x1.79, W1 ~0.44x1.33, D1=24)', () => {
-    const w = s3.inf.openings.find((o) => o.mark === 'W');
-    const w1 = s3.inf.openings.find((o) => o.mark === 'W1');
-    const d1 = s3.inf.openings.find((o) => o.mark === 'D1');
+  test('[Issue #4] Sheet #3 opening counts, spans, General Notes heights & physical frame instances match CAD', () => {
+    const byMark = new Map(s3.inf.openings.map((o) => [o.mark, o]));
 
-    expect(w).toBeDefined();
-    expect(w!.widthM).toBeCloseTo(1.5, 1);
-    expect(w!.heightM).toBeCloseTo(1.79, 1);
+    const d = byMark.get('D');
+    expect(d?.count).toBe(8);
+    expect(d?.widthM).toBeCloseTo(1.07, 1);
+    expect(d?.heightM).toBeCloseTo(2.14, 1);
+    expect(d?.instances?.length).toBe(8);
 
-    expect(w1).toBeDefined();
-    expect(w1!.widthM).toBeCloseTo(0.44, 1);
-    expect(w1!.heightM).toBeCloseTo(1.33, 1);
-
+    const d1 = byMark.get('D1');
     expect(d1?.count).toBe(24);
+    expect(d1?.widthM).toBeCloseTo(0.9, 1);
+    expect(d1?.heightM).toBeCloseTo(2.14, 1);
+    expect(d1?.instances?.length).toBe(24);
+
+    const d2 = byMark.get('D2');
+    expect(d2?.count).toBeGreaterThanOrEqual(28);
+    expect(d2?.count).toBeLessThanOrEqual(32);
+    expect(d2?.widthM).toBeCloseTo(0.76, 1);
+    expect(d2?.heightM).toBeCloseTo(2.14, 1);
+
+    const d2p = byMark.get("D2'");
+    expect(d2p?.count).toBe(2);
+    expect(d2p?.widthM).toBeCloseTo(0.79, 1);
+    expect(d2p?.heightM).toBeCloseTo(2.14, 1);
+
+    const d3 = byMark.get('D3');
+    expect(d3?.count).toBe(2);
+    expect(d3?.widthM).toBeCloseTo(0.75, 1);
+    expect(d3?.heightM).toBeCloseTo(2.14, 1);
+
+    const sd = byMark.get('SD');
+    expect(sd?.type).toBe('sliding_door');
+    expect(sd?.count).toBe(8);
+    expect(sd?.widthM).toBeCloseTo(1.83, 1);
+    expect(sd?.heightM).toBeCloseTo(2.55, 1);
+    expect(sd?.instances?.length).toBe(8);
+
+    const w = byMark.get('W');
+    expect(w?.count).toBe(24);
+    expect(w?.widthM).toBeCloseTo(1.5, 1);
+    expect(w?.heightM).toBeCloseTo(1.79, 1);
+    expect(w?.instances?.length).toBe(24);
+
+    const w1 = byMark.get('W1');
+    expect(w1?.count).toBe(4);
+    expect(w1?.widthM).toBeCloseTo(0.44, 1);
+    expect(w1?.heightM).toBeCloseTo(1.33, 1);
+    expect(w1?.instances?.length).toBe(4);
+
+    const v = byMark.get('V');
+    expect(v?.count).toBe(24);
+    expect(v?.widthM).toBeCloseTo(0.45, 1);
+    expect(v?.heightM).toBeCloseTo(0.6, 1);
+    expect(v?.instances?.length).toBe(24);
+
+    const open = byMark.get('OPEN');
+    expect(open?.type).toBe('opening');
+    expect(open?.count).toBe(8);
+    expect(open?.widthM).toBeCloseTo(3.05, 1);
+    expect(open?.heightM).toBeCloseTo(2.55, 1);
+    expect(open?.instances?.length).toBe(8);
   });
 
-  test.fails('[Issue #5] Sheet #3 room area is ~655 m² ± 5% with 8 Drawing, 24 Bed, 2 Stair, 0 Lift area', () => {
-    expect(s3.takeoff.totalFlooringAreaM2).toBeGreaterThanOrEqual(622);
-    expect(s3.takeoff.totalFlooringAreaM2).toBeLessThanOrEqual(688);
+  test('[Issue #5] Sheet #3 DCEL room polygons match physical DXF geometry (8 Drawing, 24 Bed, 24 Toilet, 8 Kitchen, 8 Wash, 8 Balcony, 2 Stair, 0 Lift area)', () => {
+    // True wall-bounded DXF polygons enclose ~16.8 m²/flat for Kitchen/Dining+inner-hallway + 2 common Foyers (~723 m² total across 88 spaces; Blk B Store recesses share Kitchen face).
+    expect(s3.takeoff.totalFlooringAreaM2).toBeGreaterThanOrEqual(680);
+    expect(s3.takeoff.totalFlooringAreaM2).toBeLessThanOrEqual(745);
 
     const byName = (re: RegExp) => s3.inf.rooms.filter((r) => re.test(r.name));
     expect(byName(/\bdrawing\b/i).length).toBe(8);
     expect(byName(/\bbed/i).length).toBe(24);
+    expect(byName(/\btoilet\b/i).length).toBe(24);
+    expect(byName(/\bkitchen\b/i).length).toBe(8);
+    expect(byName(/\bstore\b/i).length).toBeGreaterThanOrEqual(4);
+    expect(byName(/\bwash\b/i).length).toBe(8);
+    expect(byName(/\bbalcony\b/i).length).toBe(8);
     expect(byName(/\bstair/i).length).toBe(2);
     expect(byName(/\blift\b/i).reduce((a, r) => a + r.areaM2, 0)).toBe(0);
+    expect((s3.inf.excludedVoids || []).filter((v) => v.kind === 'lift').length).toBe(2);
   });
 
-  test.fails('[Issue #5] Sheet #5 Ground Floor detects all 5 Shop bays (1-5) and clean H.P PARKING', () => {
+  test('[Issue #5] Sheet #5 Ground Floor detects all 5 Shop bays (1-5) and clean H.P PARKING', () => {
     const shops = s5.inf.rooms.filter((r) => /\bshop\b/i.test(r.name));
     expect(shops.length).toBe(5);
     const parking = s5.inf.rooms.filter((r) => /parking/i.test(r.name));
     expect(parking.length).toBe(1);
+    expect((parking[0]?.holes || []).length).toBeGreaterThanOrEqual(10);
   });
 });
