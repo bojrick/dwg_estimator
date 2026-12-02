@@ -180,6 +180,56 @@ def _expand_lwpolyline_points(entity) -> Tuple[List[List[float]], bool]:
     return out_pts, is_closed
 
 
+_DATUM_RE = re.compile(r"(?:^|[\s:(])([+-]\s*\d+\.\d{1,3})\s*(?:M|MT|MTR)?(?:\b|$)", re.I)
+_DATUM_LABEL_RE = re.compile(r"\b(SLAB\s*LVL|PLINTH\s*LVL|BEAM\s*BOTTOM|TERRACE\s*LVL|PARAPET\s*LVL|ROAD\s*LVL)\b", re.I)
+_DETAIL_TITLE_RE = re.compile(r"\b(SCHEDULE|DETAIL|KHUNT|LINEOUT|CENTERLINE|FOOTING|FOUNDATION|REINFORCEMENT)\b", re.I)
+
+
+def _classify_sheet_view_type(
+    category: str,
+    main_title: str,
+    in_texts: List[Dict[str, Any]],
+    in_polylines: List[Dict[str, Any]],
+    scale_to_m: float,
+    room_keywords_found: int,
+) -> str:
+    """Classify a CAD sheet into floor_plan, vertical_section, facade_elevation, or detail_schedule."""
+    tu_main = (main_title or "").upper()
+    if category == "section" or "SECTION" in tu_main:
+        return "vertical_section"
+    if category == "elevation" or "ELEVATION" in tu_main:
+        return "facade_elevation"
+
+    unique_datum_ys = set()
+    for t in in_texts:
+        txt = t.get("text", "")
+        if _DATUM_RE.search(txt) or _DATUM_LABEL_RE.search(txt):
+            unique_datum_ys.add(round(float(t["y"]) * scale_to_m, 1))
+
+    slab_bands = 0
+    for pl in in_polylines:
+        pts = pl.get("points") or []
+        if len(pts) < 4:
+            continue
+        if "SLAB" in str(pl.get("layer", "")).upper():
+            slab_bands += 1
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        w_m = (max(xs) - min(xs)) * scale_to_m
+        h_m = (max(ys) - min(ys)) * scale_to_m
+        if w_m >= 4.0 and 0.0 < h_m <= 0.6 and (w_m / max(h_m, 1e-4)) >= 8.0:
+            slab_bands += 1
+
+    if len(unique_datum_ys) >= 3 and slab_bands >= 3 and room_keywords_found < 3:
+        return "vertical_section"
+    if len(unique_datum_ys) >= 4 and slab_bands < 3 and room_keywords_found < 3:
+        return "facade_elevation"
+    if category == "structural_plan" or _DETAIL_TITLE_RE.search(tu_main):
+        return "detail_schedule"
+    return "floor_plan"
+
+
 def _detect_drawing_sheets(
     raw_polylines: List[Dict[str, Any]],
     raw_texts: List[Dict[str, Any]],
@@ -336,6 +386,14 @@ def _detect_drawing_sheets(
             category = "other"
             sort_order = 5
 
+        in_polylines = [
+            pl for pl in raw_polylines
+            if pl.get("points") and all(x1 <= p[0] <= x2 and y1 <= p[1] <= y2 for p in pl["points"])
+        ]
+        view_type = _classify_sheet_view_type(
+            category, main_title, in_texts, in_polylines, scale_to_m, room_keywords_found
+        )
+
         display_name = f"{main_title} ({block_label})" if block_label and block_label not in main_title else main_title
         sheets.append({
             "id": f"sheet_{idx + 1}",
@@ -343,6 +401,7 @@ def _detect_drawing_sheets(
             "title": main_title,
             "subtitle": block_label or "",
             "category": category,
+            "view_type": view_type,
             "sort_order": sort_order,
             "layer": lyr,
             "title_block_texts": title_block_candidates[:12],

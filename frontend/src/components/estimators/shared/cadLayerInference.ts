@@ -31,9 +31,286 @@ export interface LayerStat {
   inferredRole: string;
 }
 
+export interface TitleBlockFence {
+  excludedZones: WorldBBox[];
+  sheetFrameBoxes: WorldBBox[];
+}
+
+export type SheetViewType =
+  | 'floor_plan'
+  | 'vertical_section'
+  | 'facade_elevation'
+  | 'detail_schedule';
+
+export interface SectionDatum {
+  label: string;
+  elevationM: number;
+  y: number;
+}
+
+export interface SheetViewClassification {
+  viewType: SheetViewType;
+  reason: string;
+  sectionDatums: SectionDatum[];
+  inferredFloorHeightM?: number;
+  inferredPlinthHeightM?: number;
+}
+
+const ANNOTATION_LAYER_RE =
+  /(GRID|AXIS|DIM|TEXT|ANNO|TITLE|TITEL|BORDER|FRAME|SHEET|DEFPOINTS|HATCH)/i;
+
+const TITLE_NOTES_META_RE =
+  /(GENERAL\s*NOTES|\bNOTES?\b|PROJECT|SCALE|DRG\.?\s*NO|DRAWING\s*NO|ARCHITECT|COMMENCEMENT|AMBIGUITY|ALL\s+DIMENSIONS|REFER\s+STRUCTURAL|FINISHED\s+FLOOR|CONSULTANT)/i;
+
 function inBox(x: number, y: number, box?: WorldBBox | null): boolean {
   if (!box) return true;
   return x >= box.min_x && x <= box.max_x && y >= box.min_y && y <= box.max_y;
+}
+
+function getEffectiveSheetBox(rawData: any, box?: WorldBBox | null): WorldBBox | null {
+  const b = box || rawData?.active_sheet?.bbox || rawData?.bbox_raw || rawData?.bbox_full;
+  if (!b) return null;
+  const min_x = Math.min(b.min_x, b.max_x);
+  const max_x = Math.max(b.min_x, b.max_x);
+  const min_y = Math.min(b.min_y, b.max_y);
+  const max_y = Math.max(b.min_y, b.max_y);
+  if (max_x - min_x <= 0 || max_y - min_y <= 0) return null;
+  return { min_x, min_y, max_x, max_y, width: max_x - min_x, height: max_y - min_y };
+}
+
+function bboxOfPoints(pts: number[][]): WorldBBox {
+  let min_x = Infinity;
+  let min_y = Infinity;
+  let max_x = -Infinity;
+  let max_y = -Infinity;
+  for (const p of pts) {
+    if (p[0] < min_x) min_x = p[0];
+    if (p[0] > max_x) max_x = p[0];
+    if (p[1] < min_y) min_y = p[1];
+    if (p[1] > max_y) max_y = p[1];
+  }
+  return { min_x, min_y, max_x, max_y, width: max_x - min_x, height: max_y - min_y };
+}
+
+function isRectPolyline(pts: number[][], scaleToM: number, closed?: boolean): boolean {
+  if (!pts || pts.length < 4) return false;
+  const isClosed =
+    Boolean(closed) ||
+    Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) *
+      scaleToM <
+      0.25;
+  if (!isClosed) return false;
+  const b = bboxOfPoints(pts);
+  const w = b.width || 0;
+  const h = b.height || 0;
+  if (w <= 0 || h <= 0) return false;
+  const tolX = Math.max(w * 0.02, 0.05 / Math.max(scaleToM, 1e-5));
+  const tolY = Math.max(h * 0.02, 0.05 / Math.max(scaleToM, 1e-5));
+  return pts.every(
+    (p) =>
+      Math.min(Math.abs(p[0] - b.min_x), Math.abs(p[0] - b.max_x)) <= tolX ||
+      Math.min(Math.abs(p[1] - b.min_y), Math.abs(p[1] - b.max_y)) <= tolY
+  );
+}
+
+/**
+ * Layer-agnostic geometric detector for outer sheet borders and peripheral
+ * title-block / General Notes boxes along sheet margins.
+ */
+export function detectTitleBlockZones(rawData: any, box?: WorldBBox | null): TitleBlockFence {
+  const sb = getEffectiveSheetBox(rawData, box);
+  if (!sb) return { excludedZones: [], sheetFrameBoxes: [] };
+  const scaleToM = Number(rawData?.scale_to_m) || 1.0;
+  const sbW = sb.width || sb.max_x - sb.min_x;
+  const sbH = sb.height || sb.max_y - sb.min_y;
+  const padTol = Math.max(0.5 / Math.max(scaleToM, 1e-5), Math.max(sbW, sbH) * 0.03);
+
+  const sheetFrameBoxes: WorldBBox[] = [];
+  type EdgeSide = 'bottom' | 'top' | 'left' | 'right';
+  interface PeriphCandidate {
+    bbox: WorldBBox;
+    side: EdgeSide;
+    layer: string;
+    hasMeta: boolean;
+    hasRoomOnly: boolean;
+  }
+  const candidates: PeriphCandidate[] = [];
+  const allTexts: any[] = rawData?.texts || [];
+
+  for (const pl of rawData?.polylines || []) {
+    const pts = pl.points;
+    if (!isRectPolyline(pts, scaleToM, pl.closed)) continue;
+    if (!pts.some((p: number[]) => inBox(p[0], p[1], sb))) continue;
+    const pb = bboxOfPoints(pts);
+    const pw = pb.width || 0;
+    const ph = pb.height || 0;
+
+    // Outer sheet border frame
+    if (pw >= sbW * 0.85 && ph >= sbH * 0.85) {
+      sheetFrameBoxes.push(pb);
+      continue;
+    }
+
+    let side: EdgeSide | null = null;
+    if (Math.abs(pb.min_y - sb.min_y) <= padTol && ph <= sbH * 0.25 && pw >= sbW * 0.05) {
+      side = 'bottom';
+    } else if (Math.abs(pb.max_y - sb.max_y) <= padTol && ph <= sbH * 0.25 && pw >= sbW * 0.05) {
+      side = 'top';
+    } else if (Math.abs(pb.min_x - sb.min_x) <= padTol && pw <= sbW * 0.28 && ph >= sbH * 0.05) {
+      side = 'left';
+    } else if (Math.abs(pb.max_x - sb.max_x) <= padTol && pw <= sbW * 0.28 && ph >= sbH * 0.05) {
+      side = 'right';
+    }
+    if (!side) continue;
+
+    const insideTexts = allTexts.filter(
+      (t) => typeof t?.x === 'number' && typeof t?.y === 'number' && inBox(t.x, t.y, pb)
+    );
+    let numberedNotes = 0;
+    let metaHits = 0;
+    let roomHits = 0;
+    for (const t of insideTexts) {
+      const txt = stripDxfMtext(String(t.text || ''));
+      if (!txt) continue;
+      if (/^\s*\d{1,2}\.\s+[A-Z]/i.test(txt)) numberedNotes++;
+      if (TITLE_NOTES_META_RE.test(txt)) metaHits++;
+      if (/\b(bedroom|bed\s*room|toilet|bath|kitchen|living|drawing|store|wash)\b/i.test(txt)) {
+        roomHits++;
+      }
+    }
+    const isTitleLayer = /TITLE|TITEL|BORDER|FRAME|SHEET/i.test(String(pl.layer || ''));
+    const hasMeta = isTitleLayer || metaHits >= 1 || numberedNotes >= 2;
+    const hasRoomOnly = !hasMeta && roomHits >= 2;
+    if (!hasRoomOnly) {
+      candidates.push({ bbox: pb, side, layer: String(pl.layer || '0'), hasMeta, hasRoomOnly });
+    }
+  }
+
+  // Group edge-tiled peripheral strips of >=2 adjacent cells with matching thickness
+  const fencedSet = new Set<number>();
+  candidates.forEach((c, idx) => {
+    if (c.hasMeta) fencedSet.add(idx);
+  });
+
+  for (const side of ['bottom', 'top', 'left', 'right'] as EdgeSide[]) {
+    const idxs = candidates
+      .map((c, i) => ({ c, i }))
+      .filter((item) => item.c.side === side);
+    if (idxs.length < 2) continue;
+    const horizontal = side === 'bottom' || side === 'top';
+    const edgeSpan = horizontal ? sbW : sbH;
+    // Cluster by matching strip thickness (height for bottom/top, width for left/right)
+    for (let a = 0; a < idxs.length; a++) {
+      const thickA = horizontal ? idxs[a].c.bbox.height! : idxs[a].c.bbox.width!;
+      const group = idxs.filter(({ c }) => {
+        const thickB = horizontal ? c.bbox.height! : c.bbox.width!;
+        return Math.abs(thickA - thickB) / Math.max(thickA, thickB, 1e-6) <= 0.15;
+      });
+      if (group.length < 2) continue;
+      const totalSpan = group.reduce(
+        (acc, { c }) => acc + (horizontal ? c.bbox.width! : c.bbox.height!),
+        0
+      );
+      if (totalSpan >= edgeSpan * 0.4) {
+        for (const g of group) fencedSet.add(g.i);
+      }
+    }
+  }
+
+  const excludedZones: WorldBBox[] = [];
+  fencedSet.forEach((idx) => {
+    const b = candidates[idx].bbox;
+    // Deduplicate identical boxes
+    const dup = excludedZones.some(
+      (z) =>
+        Math.abs(z.min_x - b.min_x) < 1e-3 &&
+        Math.abs(z.min_y - b.min_y) < 1e-3 &&
+        Math.abs(z.max_x - b.max_x) < 1e-3 &&
+        Math.abs(z.max_y - b.max_y) < 1e-3
+    );
+    if (!dup) excludedZones.push(b);
+  });
+
+  return { excludedZones, sheetFrameBoxes };
+}
+
+function isPointInExcludedZones(x: number, y: number, fence: TitleBlockFence, pad = 0): boolean {
+  for (const z of fence.excludedZones) {
+    if (x >= z.min_x - pad && x <= z.max_x + pad && y >= z.min_y - pad && y <= z.max_y + pad) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPointOnFrameBorder(
+  x: number,
+  y: number,
+  frame: WorldBBox,
+  tol: number
+): boolean {
+  const withinX = x >= frame.min_x - tol && x <= frame.max_x + tol;
+  const withinY = y >= frame.min_y - tol && y <= frame.max_y + tol;
+  if (!withinX || !withinY) return false;
+  return (
+    Math.abs(x - frame.min_x) <= tol ||
+    Math.abs(x - frame.max_x) <= tol ||
+    Math.abs(y - frame.min_y) <= tol ||
+    Math.abs(y - frame.max_y) <= tol
+  );
+}
+
+function isSegmentExcludedByFence(
+  x1: number,
+  y1: number,
+  x2: number,
+  y2: number,
+  fence: TitleBlockFence,
+  scaleToM: number
+): boolean {
+  if (fence.excludedZones.length === 0 && fence.sheetFrameBoxes.length === 0) return false;
+  const pad = 0.05 / Math.max(scaleToM, 1e-5);
+  const mx = (x1 + x2) * 0.5;
+  const my = (y1 + y2) * 0.5;
+  if (
+    isPointInExcludedZones(mx, my, fence, pad) ||
+    (isPointInExcludedZones(x1, y1, fence, pad) && isPointInExcludedZones(x2, y2, fence, pad))
+  ) {
+    return true;
+  }
+  const frameTol = 0.15 / Math.max(scaleToM, 1e-5);
+  for (const f of fence.sheetFrameBoxes) {
+    if (isPointOnFrameBorder(x1, y1, f, frameTol) && isPointOnFrameBorder(x2, y2, f, frameTol)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function isPolyExcludedByFence(
+  pts: number[][],
+  fence: TitleBlockFence,
+  scaleToM: number
+): boolean {
+  if (!pts || pts.length === 0) return false;
+  if (fence.excludedZones.length === 0 && fence.sheetFrameBoxes.length === 0) return false;
+  const pad = 0.05 / Math.max(scaleToM, 1e-5);
+  if (pts.every((p) => isPointInExcludedZones(p[0], p[1], fence, pad))) {
+    return true;
+  }
+  const pb = bboxOfPoints(pts);
+  const frameTol = 0.25 / Math.max(scaleToM, 1e-5);
+  for (const f of fence.sheetFrameBoxes) {
+    if (
+      Math.abs(pb.min_x - f.min_x) <= frameTol &&
+      Math.abs(pb.max_x - f.max_x) <= frameTol &&
+      Math.abs(pb.min_y - f.min_y) <= frameTol &&
+      Math.abs(pb.max_y - f.max_y) <= frameTol
+    ) {
+      return true;
+    }
+  }
+  return false;
 }
 
 function polyLengthWorld(pts: number[][], closed?: boolean): number {
@@ -63,10 +340,12 @@ export function analyzeCadLayers(
   rawData: any,
   discipline: 'architectural' | 'electrical' | 'plumbing' | 'fire',
   box?: WorldBBox | null,
-  roleOverrides: Record<string, string> = {}
+  roleOverrides: Record<string, string> = {},
+  precomputedFence?: TitleBlockFence
 ): LayerStat[] {
   if (!rawData) return [];
   const scaleToM = Number(rawData.scale_to_m) || 1.0;
+  const fence = precomputedFence ?? detectTitleBlockZones(rawData, box);
   const map = new Map<string, LayerStat>();
 
   const ensure = (lname?: string, color?: string): LayerStat => {
@@ -90,6 +369,9 @@ export function analyzeCadLayers(
 
   for (const ln of rawData.lines || []) {
     if (!inBox(ln.start[0], ln.start[1], box) && !inBox(ln.end[0], ln.end[1], box)) continue;
+    if (isSegmentExcludedByFence(ln.start[0], ln.start[1], ln.end[0], ln.end[1], fence, scaleToM)) {
+      continue;
+    }
     const st = ensure(ln.layer, ln.color);
     st.entityCount++;
     st.lineLengthM += Math.hypot(ln.end[0] - ln.start[0], ln.end[1] - ln.start[1]) * scaleToM;
@@ -98,6 +380,7 @@ export function analyzeCadLayers(
   for (const pl of rawData.polylines || []) {
     if (!pl.points || pl.points.length < 2) continue;
     if (!pl.points.some((p: number[]) => inBox(p[0], p[1], box))) continue;
+    if (isPolyExcludedByFence(pl.points, fence, scaleToM)) continue;
     const st = ensure(pl.layer, pl.color);
     st.entityCount++;
     st.lineLengthM += polyLengthWorld(pl.points, pl.closed) * scaleToM;
@@ -117,6 +400,7 @@ export function analyzeCadLayers(
 
   for (const ac of rawData.arcs_circles || []) {
     if (!ac.center || !inBox(ac.center[0], ac.center[1], box)) continue;
+    if (isPointInExcludedZones(ac.center[0], ac.center[1], fence)) continue;
     const st = ensure(ac.layer, ac.color);
     st.entityCount++;
     st.circleArcCount++;
@@ -124,6 +408,7 @@ export function analyzeCadLayers(
 
   for (const t of rawData.texts || []) {
     if (!inBox(t.x, t.y, box)) continue;
+    if (isPointInExcludedZones(t.x, t.y, fence)) continue;
     const st = ensure(t.layer, t.color);
     st.entityCount++;
     st.textCount++;
@@ -144,10 +429,11 @@ export function inferLayerRole(
   discipline: 'architectural' | 'electrical' | 'plumbing' | 'fire'
 ): string {
   const s = layerName.toUpperCase();
-  if (/(GRID|AXIS|DIM|TEXT|ANNO|TITLE|BORDER|FRAME|DEFPOINTS|HATCH)/.test(s)) return 'annotation';
+  if (ANNOTATION_LAYER_RE.test(s)) return 'annotation';
 
   if (discipline === 'architectural') {
-    if (/(PARAPET|PRPT|BALCONY.*WALL|TERRACE.*WALL|RAILING)/.test(s)) return 'parapet';
+    if (/(RAILING|GLASS.*RAIL|SS.*RAIL|HANDRAIL|BALUSTRADE)/.test(s)) return 'railing';
+    if (/(PARAPET|PRPT|PERA.*WALL|BALCONY.*WALL|TERRACE.*WALL)/.test(s)) return 'parapet';
     if (/(EXT.*WALL|OUTER.*WALL|230|200.*WALL)/.test(s)) return 'ext_wall';
     if (/(INT.*WALL|PART|115|100.*WALL)/.test(s)) return 'int_wall';
     if (/(WALL|BRICK|MASON|BLK|BLOCK|AAC)/.test(s)) return 'wall';
@@ -330,7 +616,8 @@ export function traceWallBoundaryEnclosure(
   rawData: any,
   scaleToM: number,
   box?: WorldBBox | null,
-  roleOverrides: Record<string, string> = {}
+  roleOverrides: Record<string, string> = {},
+  precomputedFence?: TitleBlockFence
 ): WallBoundaryEnclosure | null {
   interface WallSeg {
     x1: number;
@@ -340,20 +627,23 @@ export function traceWallBoundaryEnclosure(
     isParapet: boolean;
     layer: string;
   }
+  const fence = precomputedFence ?? detectTitleBlockZones(rawData, box);
   const segments: WallSeg[] = [];
 
   const addSeg = (x1: number, y1: number, x2: number, y2: number, layer: string = '0') => {
     if (!inBox(x1, y1, box) && !inBox(x2, y2, box)) return;
+    if (isSegmentExcludedByFence(x1, y1, x2, y2, fence, scaleToM)) return;
     const lenM = Math.hypot(x2 - x1, y2 - y1) * scaleToM;
     if (lenM < 0.2) return;
     const s = layer.toUpperCase();
-    if (/(GRID|AXIS|DIM|TEXT|ANNO|TITLE|BORDER|FRAME|DEFPOINTS|HATCH)/i.test(s)) return;
+    if (ANNOTATION_LAYER_RE.test(s)) return;
     const role = roleOverrides[layer] || inferLayerRole(layer, 'architectural');
     if (role === 'annotation') return;
     const isParapet =
       role === 'parapet' ||
+      role === 'railing' ||
       /(PARAPET|PRPT|BALCONY.*WALL|TERRACE.*WALL|RAILING)/i.test(s) ||
-      /(PARAPET|PRPT|BALCONY|TERRACE)/i.test(role);
+      /(PARAPET|PRPT|BALCONY|TERRACE|RAILING)/i.test(role);
     segments.push({ x1, y1, x2, y2, isParapet, layer });
   };
 
@@ -558,8 +848,10 @@ function raycastRoomEnclosure(
   ty: number,
   rawData: any,
   scaleToM: number,
-  box?: WorldBBox | null
+  box?: WorldBBox | null,
+  precomputedFence?: TitleBlockFence
 ): { wM: number; hM: number; bbox: WorldBBox } | null {
+  const fence = precomputedFence ?? detectTitleBlockZones(rawData, box);
   const maxSearchWorld = 16.0 / scaleToM;
   const minSearchWorld = 0.35 / scaleToM;
   const doorGapTolWorld = 0.55 / scaleToM;
@@ -570,7 +862,8 @@ function raycastRoomEnclosure(
   let yTop: number | null = null;
 
   const testSeg = (x1: number, y1: number, x2: number, y2: number, layer?: string) => {
-    if (layer && /(GRID|AXIS|DIM|TEXT|ANNO|TITLE|HATCH)/i.test(layer)) return;
+    if (layer && ANNOTATION_LAYER_RE.test(layer)) return;
+    if (isSegmentExcludedByFence(x1, y1, x2, y2, fence, scaleToM)) return;
     const dx = Math.abs(x2 - x1);
     const dy = Math.abs(y2 - y1);
     const lenM = Math.hypot(dx, dy) * scaleToM;
@@ -643,48 +936,631 @@ function raycastRoomEnclosure(
 // ============================================================================
 // 1. ARCHITECTURAL LAYER & GEOMETRY INFERENCE
 // ============================================================================
+export interface DetectedWallSegment {
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  lengthM: number;
+  thicknessMm: number;
+  kind: 'ext_wall' | 'int_wall' | 'parapet' | 'railing';
+  layer: string;
+}
+
 export interface ArchInferenceResult {
   rooms: RoomDefinition[];
   openings: OpeningDefinition[];
   paramPatch: Partial<ArchitecturalParameters>;
   summaryNote: string;
+  viewType: SheetViewType;
+  viewReason: string;
+  sectionDatums: SectionDatum[];
+  inferredFloorHeightM?: number;
+  inferredPlinthHeightM?: number;
+  excludedTitleZones: WorldBBox[];
+  wallSegments: DetectedWallSegment[];
+  columnFootprints: WorldBBox[];
+}
+
+const COLUMN_LAYER_RE = /(?:^|[^A-Z])(S-COL|RCC-COL|COL|COLUMN|PILLAR)(?:$|[^A-Z])/i;
+
+function extractColumnFootprints(
+  rawData: any,
+  scaleToM: number,
+  box: WorldBBox | null | undefined,
+  fence: TitleBlockFence
+): WorldBBox[] {
+  const rawBoxes: WorldBBox[] = [];
+  const padWorld = 0.01 / Math.max(scaleToM, 1e-5);
+  const pushPts = (pts: number[][], layer?: string) => {
+    if (!pts || pts.length < 3) return;
+    if (!COLUMN_LAYER_RE.test(String(layer || ''))) return;
+    if (!pts.some((p) => inBox(p[0], p[1], box))) return;
+    if (isPolyExcludedByFence(pts, fence, scaleToM)) return;
+    const areaM2 = polyAreaWorld(pts) * scaleToM * scaleToM;
+    if (areaM2 < 0.03 || areaM2 > 4.0) return;
+    const b = bboxOfPoints(pts);
+    rawBoxes.push({
+      min_x: b.min_x - padWorld,
+      min_y: b.min_y - padWorld,
+      max_x: b.max_x + padWorld,
+      max_y: b.max_y + padWorld,
+    });
+  };
+  for (const pl of rawData?.polylines || []) pushPts(pl.points, pl.layer);
+  for (const h of rawData?.hatches || []) pushPts(h.points, h.layer);
+
+  // Deduplicate hatch + polyline footprints for the same column
+  const dedupTol = 0.04 / Math.max(scaleToM, 1e-5);
+  const out: WorldBBox[] = [];
+  for (const b of rawBoxes) {
+    const dup = out.some(
+      (o) =>
+        Math.abs(o.min_x - b.min_x) <= dedupTol &&
+        Math.abs(o.min_y - b.min_y) <= dedupTol &&
+        Math.abs(o.max_x - b.max_x) <= dedupTol &&
+        Math.abs(o.max_y - b.max_y) <= dedupTol
+    );
+    if (!dup) out.push(b);
+  }
+  return out;
+}
+
+function pointInAnyBox(x: number, y: number, boxes: WorldBBox[], pad = 0): boolean {
+  for (const b of boxes) {
+    if (x >= b.min_x - pad && x <= b.max_x + pad && y >= b.min_y - pad && y <= b.max_y + pad) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function snapNominalWallThicknessM(avgMm: number): number {
+  if (avgMm <= 105) return 0.1;
+  if (avgMm <= 130) return 0.115;
+  if (avgMm <= 165) return 0.15;
+  if (avgMm <= 215) return 0.2;
+  return 0.23;
+}
+
+function pairParallelWallRibbons(
+  rawData: any,
+  scaleToM: number,
+  box: WorldBBox | null | undefined,
+  roleByLayer: Map<string, string>,
+  fence: TitleBlockFence,
+  colBoxes: WorldBBox[]
+): {
+  extWallLengthM: number;
+  intWallLengthM: number;
+  parapetWallLengthM: number;
+  railingLengthM: number;
+  measuredExtThicknessM?: number;
+  measuredIntThicknessM?: number;
+  wallSegments: DetectedWallSegment[];
+  hadWallEntities: boolean;
+} {
+  interface RawSeg {
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    layer: string;
+    role: string;
+    degBucket: number;
+  }
+
+  const wallSegs: RawSeg[] = [];
+  const barrierSegs: RawSeg[] = [];
+  let hadWallEntities = false;
+
+  const pushSeg = (x1: number, y1: number, x2: number, y2: number, layer = '0') => {
+    if (!inBox(x1, y1, box) && !inBox(x2, y2, box)) return;
+    if (isSegmentExcludedByFence(x1, y1, x2, y2, fence, scaleToM)) return;
+    const role = roleByLayer.get(layer) || inferLayerRole(layer, 'architectural');
+    const isWall = role === 'wall' || role === 'ext_wall' || role === 'int_wall';
+    const isBarrier = role === 'parapet' || role === 'railing';
+    if (!isWall && !isBarrier) return;
+    if (isWall) hadWallEntities = true;
+
+    const dx = x2 - x1;
+    const dy = y2 - y1;
+    const lenM = Math.hypot(dx, dy) * scaleToM;
+    if (lenM <= 0.26) return; // Skip 110–230 mm end-caps
+
+    const deg = ((Math.atan2(dy, dx) * 180) / Math.PI + 180) % 180;
+    const degBucket = Math.round(deg) % 180;
+    const item: RawSeg = { x1, y1, x2, y2, layer, role, degBucket };
+    if (isWall) wallSegs.push(item);
+    else barrierSegs.push(item);
+  };
+
+  for (const ln of rawData?.lines || []) {
+    pushSeg(ln.start[0], ln.start[1], ln.end[0], ln.end[1], ln.layer || '0');
+  }
+  for (const pl of rawData?.polylines || []) {
+    const pts = pl.points;
+    if (!pts || pts.length < 2) continue;
+    for (let i = 0; i < pts.length - 1; i++) {
+      pushSeg(pts[i][0], pts[i][1], pts[i + 1][0], pts[i + 1][1], pl.layer || '0');
+    }
+    if (pl.closed && pts.length >= 3) {
+      pushSeg(pts[pts.length - 1][0], pts[pts.length - 1][1], pts[0][0], pts[0][1], pl.layer || '0');
+    }
+  }
+
+  interface SubRibbon {
+    ta: number;
+    tb: number;
+    nMid: number;
+    thicknessMm: number;
+    kind: DetectedWallSegment['kind'];
+    layer: string;
+    ux: number;
+    uy: number;
+    nx: number;
+    ny: number;
+  }
+
+  const emittedSubs: SubRibbon[] = [];
+  const minRibbonWorld = 0.07 / Math.max(scaleToM, 1e-5);
+  const maxRibbonWorld = 0.36 / Math.max(scaleToM, 1e-5);
+  const dedupWallWorld = 0.005 / Math.max(scaleToM, 1e-5);
+  const dedupBarrierWorld = 0.003 / Math.max(scaleToM, 1e-5);
+  const colNearPadWorld = 0.25 / Math.max(scaleToM, 1e-5);
+  const barrierClusterWorld = 0.25 / Math.max(scaleToM, 1e-5);
+
+  const sweepBucket = (segs: RawSeg[], mode: 'wall' | 'barrier') => {
+    const byAngle = new Map<number, RawSeg[]>();
+    for (const s of segs) {
+      const arr = byAngle.get(s.degBucket);
+      if (arr) arr.push(s);
+      else byAngle.set(s.degBucket, [s]);
+    }
+
+    byAngle.forEach((group, deg) => {
+      const rad = (deg * Math.PI) / 180;
+      const ux = Math.cos(rad);
+      const uy = Math.sin(rad);
+      const nx = -uy;
+      const ny = ux;
+
+      const proj = group.map((s) => {
+        const t1 = s.x1 * ux + s.y1 * uy;
+        const t2 = s.x2 * ux + s.y2 * uy;
+        const n = 0.5 * ((s.x1 + s.x2) * nx + (s.y1 + s.y2) * ny);
+        return {
+          tMin: Math.min(t1, t2),
+          tMax: Math.max(t1, t2),
+          n,
+          layer: s.layer,
+          role: s.role,
+        };
+      });
+
+      const breakVals = proj.flatMap((p) => [p.tMin, p.tMax]);
+      const colSpanTol = 0.4 / Math.max(scaleToM, 1e-5);
+      for (const cb of colBoxes) {
+        const ts = [
+          cb.min_x * ux + cb.min_y * uy,
+          cb.max_x * ux + cb.min_y * uy,
+          cb.min_x * ux + cb.max_y * uy,
+          cb.max_x * ux + cb.max_y * uy,
+        ];
+        const ns = [
+          cb.min_x * nx + cb.min_y * ny,
+          cb.max_x * nx + cb.min_y * ny,
+          cb.min_x * nx + cb.max_y * ny,
+          cb.max_x * nx + cb.max_y * ny,
+        ];
+        const ctMin = Math.min(...ts);
+        const ctMax = Math.max(...ts);
+        const cnMin = Math.min(...ns) - colSpanTol;
+        const cnMax = Math.max(...ns) + colSpanTol;
+        if (proj.some((p) => p.tMin < ctMax && p.tMax > ctMin && p.n >= cnMin && p.n <= cnMax)) {
+          breakVals.push(ctMin, ctMax);
+        }
+      }
+      const breaks = Array.from(new Set(breakVals)).sort((a, b) => a - b);
+      for (let k = 0; k < breaks.length - 1; k++) {
+        const ta = breaks[k];
+        const tb = breaks[k + 1];
+        const spanM = (tb - ta) * scaleToM;
+        if (spanM < 0.02) continue;
+        const tMid = 0.5 * (ta + tb);
+        const active = proj
+          .filter((p) => p.tMin <= tMid && p.tMax >= tMid)
+          .sort((a, b) => a.n - b.n);
+        if (active.length === 0) continue;
+
+        const dedupTol = mode === 'wall' ? dedupWallWorld : dedupBarrierWorld;
+        const dedup: typeof active = [];
+        for (const item of active) {
+          if (dedup.length === 0 || Math.abs(item.n - dedup[dedup.length - 1].n) > dedupTol) {
+            dedup.push(item);
+          }
+        }
+
+        if (mode === 'wall') {
+          let i = 0;
+          while (i < dedup.length) {
+            const next = i + 1 < dedup.length ? dedup[i + 1] : null;
+            const sep = next ? next.n - dedup[i].n : Infinity;
+            if (next && sep >= minRibbonWorld && sep <= maxRibbonWorld) {
+              const nMid = 0.5 * (dedup[i].n + next.n);
+              const wx = tMid * ux + nMid * nx;
+              const wy = tMid * uy + nMid * ny;
+              if (!pointInAnyBox(wx, wy, colBoxes)) {
+                const thkMm = Math.round(sep * scaleToM * 1000);
+                const r1 = dedup[i].role;
+                const r2 = next.role;
+                let kind: 'ext_wall' | 'int_wall' = thkMm <= 165 ? 'int_wall' : 'ext_wall';
+                if (r1 === 'ext_wall' && r2 === 'ext_wall') kind = 'ext_wall';
+                else if (r1 === 'int_wall' && r2 === 'int_wall') kind = 'int_wall';
+                emittedSubs.push({
+                  ta,
+                  tb,
+                  nMid,
+                  thicknessMm: thkMm,
+                  kind,
+                  layer: dedup[i].layer,
+                  ux,
+                  uy,
+                  nx,
+                  ny,
+                });
+              }
+              i += 2;
+            } else {
+              const nMid = dedup[i].n;
+              const wx = tMid * ux + nMid * nx;
+              const wy = tMid * uy + nMid * ny;
+              if (!pointInAnyBox(wx, wy, colBoxes, colNearPadWorld)) {
+                const kind: 'ext_wall' | 'int_wall' =
+                  dedup[i].role === 'ext_wall' ? 'ext_wall' : 'int_wall';
+                emittedSubs.push({
+                  ta,
+                  tb,
+                  nMid,
+                  thicknessMm: kind === 'ext_wall' ? 230 : 115,
+                  kind,
+                  layer: dedup[i].layer,
+                  ux,
+                  uy,
+                  nx,
+                  ny,
+                });
+              }
+              i += 1;
+            }
+          }
+        } else {
+          let i = 0;
+          while (i < dedup.length) {
+            let j = i;
+            while (j + 1 < dedup.length && dedup[j + 1].n - dedup[i].n <= barrierClusterWorld) {
+              j++;
+            }
+            const cluster = dedup.slice(i, j + 1);
+            const nMid = 0.5 * (dedup[i].n + dedup[j].n);
+            const wx = tMid * ux + nMid * nx;
+            const wy = tMid * uy + nMid * ny;
+            if (!pointInAnyBox(wx, wy, colBoxes)) {
+              const hasRailingRole = cluster.some((c) => c.role === 'railing');
+              const kind: 'parapet' | 'railing' =
+                hasRailingRole || cluster.length >= 3 ? 'railing' : 'parapet';
+              const spanThickMm =
+                cluster.length >= 2
+                  ? Math.max(75, Math.round((dedup[j].n - dedup[i].n) * scaleToM * 1000))
+                  : 115;
+              emittedSubs.push({
+                ta,
+                tb,
+                nMid,
+                thicknessMm: kind === 'railing' ? 25 : spanThickMm,
+                kind,
+                layer: dedup[i].layer,
+                ux,
+                uy,
+                nx,
+                ny,
+              });
+            }
+            i = j + 1;
+          }
+        }
+      }
+    });
+  };
+
+  sweepBucket(wallSegs, 'wall');
+  sweepBucket(barrierSegs, 'barrier');
+
+  // Merge adjacent collinear sub-ribbons into clean centerline segments
+  const mergeKey = (s: SubRibbon) =>
+    `${s.kind}|${s.layer}|${Math.round(s.ux * 1000)},${Math.round(s.uy * 1000)}|${Math.round(s.nMid * scaleToM * 200)}|${s.thicknessMm}`;
+  const grouped = new Map<string, SubRibbon[]>();
+  for (const sub of emittedSubs) {
+    const k = mergeKey(sub);
+    const arr = grouped.get(k);
+    if (arr) arr.push(sub);
+    else grouped.set(k, [sub]);
+  }
+
+  const wallSegments: DetectedWallSegment[] = [];
+  const gapTolWorld = 0.02 / Math.max(scaleToM, 1e-5);
+  grouped.forEach((arr) => {
+    arr.sort((a, b) => a.ta - b.ta);
+    let cur = { ...arr[0] };
+    const flush = () => {
+      const lenM = Math.round((cur.tb - cur.ta) * scaleToM * 1000) / 1000;
+      if (lenM <= 0.02) return;
+      wallSegments.push({
+        x1: Math.round((cur.ta * cur.ux + cur.nMid * cur.nx) * 10000) / 10000,
+        y1: Math.round((cur.ta * cur.uy + cur.nMid * cur.ny) * 10000) / 10000,
+        x2: Math.round((cur.tb * cur.ux + cur.nMid * cur.nx) * 10000) / 10000,
+        y2: Math.round((cur.tb * cur.uy + cur.nMid * cur.ny) * 10000) / 10000,
+        lengthM: lenM,
+        thicknessMm: cur.thicknessMm,
+        kind: cur.kind,
+        layer: cur.layer,
+      });
+    };
+    for (let i = 1; i < arr.length; i++) {
+      if (arr[i].ta <= cur.tb + gapTolWorld) {
+        cur.tb = Math.max(cur.tb, arr[i].tb);
+      } else {
+        flush();
+        cur = { ...arr[i] };
+      }
+    }
+    flush();
+  });
+
+  let extLen = 0;
+  let extThkSum = 0;
+  let intLen = 0;
+  let intThkSum = 0;
+  let parapetLen = 0;
+  let railingLen = 0;
+
+  for (const s of wallSegments) {
+    if (s.kind === 'ext_wall') {
+      extLen += s.lengthM;
+      extThkSum += s.lengthM * s.thicknessMm;
+    } else if (s.kind === 'int_wall') {
+      intLen += s.lengthM;
+      intThkSum += s.lengthM * s.thicknessMm;
+    } else if (s.kind === 'parapet') {
+      parapetLen += s.lengthM;
+    } else if (s.kind === 'railing') {
+      railingLen += s.lengthM;
+    }
+  }
+
+  return {
+    extWallLengthM: Math.round(extLen * 10) / 10,
+    intWallLengthM: Math.round(intLen * 10) / 10,
+    parapetWallLengthM: Math.round(parapetLen * 100) / 100,
+    railingLengthM: Math.round(railingLen * 100) / 100,
+    measuredExtThicknessM: extLen > 0 ? snapNominalWallThicknessM(extThkSum / extLen) : undefined,
+    measuredIntThicknessM: intLen > 0 ? snapNominalWallThicknessM(intThkSum / intLen) : undefined,
+    wallSegments,
+    hadWallEntities,
+  };
 }
 
 const ROOM_NAME_RE =
   /\b(living|dining|drawing|hall|lounge|foyer|lobby|verandah|sit\s*out|bedroom|master\s*bed|guest\s*bed|kids\s*bed|children\s*bed|bed\s*room|m\.?\s*bed|kitchen|utility|wash|store|pantry|pooja|puja|mandir|study|office|cabin|conference|reception|toilet|bath|w\.?c\.?|powder|dress|balcony|deck|terrace|corridor|passage|stair|lift|parking|porch|garage|servant|maid)\b/i;
 
+const DATUM_ELEV_RE = /(?:^|[\s:(])([+-]\s*\d+\.\d{1,3})\s*(?:m|mt|mtr|m\.|mt\.)\b/i;
+const DATUM_LVL_RE = /\bLVL\.?\s*([+-]?\s*\d+\.\d{1,3})\b/i;
+const SLAB_BAND_LABEL_RE = /\b(SLAB\s*LVL|PLINTH\s*LVL|BEAM\s*BOTTOM|TERRACE\s*LVL|PARAPET\s*LVL|ROAD\s*LVL)\b/i;
+const DETAIL_SHEET_RE =
+  /\b(SCHEDULE|DETAIL|KHUNT|LINEOUT|CENTERLINE|FOOTING|FOUNDATION|REINFORCEMENT|COLUMN\s+.*PLAN)\b/i;
+
+/**
+ * Classifies a CAD sheet into floor_plan, vertical_section, facade_elevation, or detail_schedule
+ * using both sheet metadata and purely geometric datum/slab-band evidence.
+ */
+export function classifySheetViewType(
+  rawData: any,
+  box?: WorldBBox | null,
+  precomputedFence?: TitleBlockFence
+): SheetViewClassification {
+  const scaleToM = Number(rawData?.scale_to_m) || 1.0;
+  const fence = precomputedFence ?? detectTitleBlockZones(rawData, box);
+  const sheet = rawData?.active_sheet || (Array.isArray(rawData?.sheets) && rawData.sheets.length === 1 ? rawData.sheets[0] : null);
+  const sheetTitle = `${sheet?.title || ''} ${sheet?.name || ''}`.trim();
+  const sheetCategory = String(sheet?.category || '').toLowerCase();
+  const explicitViewType = sheet?.view_type as SheetViewType | undefined;
+
+  const textsInScope = (rawData?.texts || []).filter(
+    (t: any) =>
+      t?.text &&
+      typeof t.x === 'number' &&
+      typeof t.y === 'number' &&
+      inBox(t.x, t.y, box) &&
+      !isPointInExcludedZones(t.x, t.y, fence)
+  );
+
+  // Extract elevation datums (e.g. "+3.80 MT.", "+6.80 MT.") and associate closest level text on same Y band
+  const rawDatums: { elev: number; y: number; text: string }[] = [];
+  const labelTexts: { y: number; text: string }[] = [];
+  let roomTextCount = 0;
+
+  for (const t of textsInScope) {
+    const cleaned = stripDxfMtext(String(t.text || ''));
+    if (!cleaned) continue;
+    const mElev = cleaned.match(DATUM_ELEV_RE) || cleaned.match(DATUM_LVL_RE);
+    if (mElev) {
+      const val = parseFloat(mElev[1].replace(/\s+/g, ''));
+      if (Number.isFinite(val) && val >= -10 && val <= 120) {
+        rawDatums.push({ elev: Math.round(val * 100) / 100, y: t.y, text: cleaned });
+      }
+    }
+    if (SLAB_BAND_LABEL_RE.test(cleaned) || /\bFLOOR\b/i.test(cleaned)) {
+      labelTexts.push({ y: t.y, text: cleaned });
+    }
+    if (
+      cleaned.length >= 2 &&
+      cleaned.length <= 48 &&
+      ROOM_NAME_RE.test(cleaned) &&
+      !/\b(schedule|note|detail|section|elevation|scale|drawing|slab|lvl|parapet)\b/i.test(cleaned)
+    ) {
+      roomTextCount++;
+    }
+  }
+
+  const datumByElev = new Map<number, SectionDatum>();
+  for (const d of rawDatums) {
+    if (datumByElev.has(d.elev)) continue;
+    const nearbyLabel = labelTexts.find((lt) => Math.abs(lt.y - d.y) * scaleToM <= 0.65);
+    datumByElev.set(d.elev, {
+      label: nearbyLabel ? `${nearbyLabel.text} (${d.elev >= 0 ? '+' : ''}${d.elev.toFixed(2)} m)` : `${d.elev >= 0 ? '+' : ''}${d.elev.toFixed(2)} m`,
+      elevationM: d.elev,
+      y: d.y,
+    });
+  }
+  const sectionDatums = Array.from(datumByElev.values()).sort((a, b) => a.elevationM - b.elevationM);
+  const uniqueDatumYs = new Set(sectionDatums.map((d) => Math.round(d.y * scaleToM * 2) / 2));
+
+  // Count horizontal SLAB cut bands
+  let slabBands = 0;
+  for (const pl of rawData?.polylines || []) {
+    if (!pl?.points || pl.points.length < 4) continue;
+    if (!pl.points.some((p: number[]) => inBox(p[0], p[1], box))) continue;
+    if (isPolyExcludedByFence(pl.points, fence, scaleToM)) continue;
+    if (/SLAB/i.test(String(pl.layer || ''))) {
+      slabBands++;
+      continue;
+    }
+    const b = bboxOfPoints(pl.points);
+    const wM = (b.width || 0) * scaleToM;
+    const hM = (b.height || 0) * scaleToM;
+    if (wM >= 4.0 && hM > 0 && hM <= 0.6 && wM / Math.max(hM, 1e-4) >= 8) {
+      slabBands++;
+    }
+  }
+
+  // Derive plinth & typical storey height from sorted positive datums
+  const positiveDatums = sectionDatums.filter((d) => d.elevationM >= 2.0);
+  const inferredPlinthHeightM =
+    positiveDatums.find((d) => d.elevationM >= 2.4 && d.elevationM <= 6.0)?.elevationM;
+  const storeyDeltas: number[] = [];
+  for (let i = 1; i < positiveDatums.length; i++) {
+    const diff = Math.round((positiveDatums[i].elevationM - positiveDatums[i - 1].elevationM) * 100) / 100;
+    if (diff >= 2.4 && diff <= 4.5) storeyDeltas.push(diff);
+  }
+  storeyDeltas.sort((a, b) => a - b);
+  const inferredFloorHeightM =
+    storeyDeltas.length > 0 ? storeyDeltas[Math.floor(storeyDeltas.length / 2)] : undefined;
+
+  let viewType: SheetViewType = 'floor_plan';
+  let reason = 'Architectural floor plan view';
+
+  if (
+    explicitViewType === 'vertical_section' ||
+    sheetCategory === 'section' ||
+    /\bSECTION\b/i.test(sheetTitle)
+  ) {
+    viewType = 'vertical_section';
+    reason = `Section view (${sectionDatums.length} elevation datums, ${slabBands} slab cut bands)`;
+  } else if (
+    explicitViewType === 'facade_elevation' ||
+    sheetCategory === 'elevation' ||
+    /\bELEVATION\b/i.test(sheetTitle)
+  ) {
+    viewType = 'facade_elevation';
+    reason = `Facade elevation view (${sectionDatums.length} elevation datums)`;
+  } else if (uniqueDatumYs.size >= 3 && slabBands >= 3 && roomTextCount < 3) {
+    viewType = 'vertical_section';
+    reason = `Geometric section view (${uniqueDatumYs.size} stacked datums + ${slabBands} slab bands)`;
+  } else if (uniqueDatumYs.size >= 4 && slabBands < 3 && roomTextCount < 3) {
+    viewType = 'facade_elevation';
+    reason = `Geometric elevation view (${uniqueDatumYs.size} stacked datums)`;
+  } else if (
+    explicitViewType === 'detail_schedule' ||
+    sheetCategory === 'structural_plan' ||
+    DETAIL_SHEET_RE.test(sheetTitle)
+  ) {
+    viewType = 'detail_schedule';
+    reason = `Detail or structural layout sheet (${sheetTitle || 'schedule'})`;
+  }
+
+  return {
+    viewType,
+    reason,
+    sectionDatums,
+    inferredFloorHeightM,
+    inferredPlinthHeightM,
+  };
+}
+
 export function inferArchitecturalFromCad(
   rawData: any,
   box?: WorldBBox | null,
-  roleOverrides: Record<string, string> = {}
+  roleOverrides: Record<string, string> = {},
+  options?: { forceFloorPlan?: boolean }
 ): ArchInferenceResult {
   const scaleToM = Number(rawData?.scale_to_m) || 1.0;
-  const layerStats = analyzeCadLayers(rawData, 'architectural', box, roleOverrides);
+  const fence = detectTitleBlockZones(rawData, box);
+  const view = classifySheetViewType(rawData, box, fence);
+
+  if (view.viewType !== 'floor_plan' && !options?.forceFloorPlan) {
+    const heightSummary =
+      view.viewType === 'vertical_section' && (view.inferredPlinthHeightM || view.inferredFloorHeightM)
+        ? ` (${[
+            view.inferredPlinthHeightM ? `Plinth ${view.inferredPlinthHeightM.toFixed(2)}m` : null,
+            view.inferredFloorHeightM ? `Storey ${view.inferredFloorHeightM.toFixed(2)}m` : null,
+          ]
+            .filter(Boolean)
+            .join(' · ')})`
+        : '';
+    return {
+      rooms: [],
+      openings: [],
+      paramPatch: {
+        extWallLengthM: 0,
+        intWallLengthM: 0,
+        parapetWallLengthM: 0,
+        railingLengthM: 0,
+        ...(view.inferredFloorHeightM ? { floorHeightM: view.inferredFloorHeightM } : {}),
+      },
+      summaryNote: `${view.reason}${heightSummary} — floor/wall QTO disabled`,
+      viewType: view.viewType,
+      viewReason: view.reason,
+      sectionDatums: view.sectionDatums,
+      inferredFloorHeightM: view.inferredFloorHeightM,
+      inferredPlinthHeightM: view.inferredPlinthHeightM,
+      excludedTitleZones: fence.excludedZones,
+      wallSegments: [],
+      columnFootprints: [],
+    };
+  }
+
+  const layerStats = analyzeCadLayers(rawData, 'architectural', box, roleOverrides, fence);
   const roleByLayer = new Map(layerStats.map((l) => [l.name, l.inferredRole]));
 
-  // 1) Infer external vs internal vs parapet wall lengths (accounting for double-line CAD walls: divide by 2)
-  let extLineM = 0;
-  let intLineM = 0;
-  let parapetLineM = 0;
-  let genericWallLineM = 0;
-  for (const st of layerStats) {
-    if (st.inferredRole === 'ext_wall') extLineM += st.lineLengthM;
-    else if (st.inferredRole === 'int_wall') intLineM += st.lineLengthM;
-    else if (st.inferredRole === 'parapet') parapetLineM += st.lineLengthM;
-    else if (st.inferredRole === 'wall') genericWallLineM += st.lineLengthM;
-  }
+  // 1) Parallel-ribbon wall pairing, measured thickness split, column deduction & railing vs parapet split
+  const columnFootprints = extractColumnFootprints(rawData, scaleToM, box, fence);
+  const ribbon = pairParallelWallRibbons(
+    rawData,
+    scaleToM,
+    box,
+    roleByLayer,
+    fence,
+    columnFootprints
+  );
+  let extWallLengthM = ribbon.extWallLengthM;
+  let intWallLengthM = ribbon.intWallLengthM;
+  let parapetWallLengthM = ribbon.parapetWallLengthM;
+  const railingLengthM = ribbon.railingLengthM;
 
-  let extWallLengthM = Math.round((extLineM / 2) * 10) / 10;
-  let intWallLengthM = Math.round((intLineM / 2) * 10) / 10;
-  let parapetWallLengthM = Math.round((parapetLineM > 0 ? parapetLineM / 2 : 0) * 10) / 10;
-  if (genericWallLineM > 0) {
-    const centerLen = genericWallLineM / 2;
-    extWallLengthM = Math.round((extWallLengthM + centerLen * 0.45) * 10) / 10;
-    intWallLengthM = Math.round((intWallLengthM + centerLen * 0.55) * 10) / 10;
-  }
-
-  // 2) Collect closed polylines for deterministic Point-in-Polygon enclosure
-  const texts = (rawData?.texts || []).filter((t: any) => t.text && inBox(t.x, t.y, box));
+  // 2) Collect closed polylines for deterministic Point-in-Polygon enclosure (excluding title-block fence)
+  const texts = (rawData?.texts || []).filter(
+    (t: any) => t.text && inBox(t.x, t.y, box) && !isPointInExcludedZones(t.x, t.y, fence)
+  );
   const closedRoomPolys: {
     pts: number[][];
     areaM2: number;
@@ -696,6 +1572,9 @@ export function inferArchitecturalFromCad(
   for (const pl of rawData?.polylines || []) {
     if (!pl.points || pl.points.length < 4) continue;
     if (!pl.points.some((p: number[]) => inBox(p[0], p[1], box))) continue;
+    if (isPolyExcludedByFence(pl.points, fence, scaleToM)) continue;
+    const plRole = roleOverrides[pl.layer || '0'] || inferLayerRole(pl.layer || '0', 'architectural');
+    if (plRole === 'annotation') continue;
     const isClosed =
       pl.closed ||
       Math.hypot(
@@ -780,8 +1659,16 @@ export function inferArchitecturalFromCad(
       .sort((a, b) => a.areaM2 - b.areaM2)[0];
 
     // Priority C: Wall & Parapet Boundary Enclosure (dense radial ray-sweep against wall segments)
-    const wallEnclosure = traceWallBoundaryEnclosure(t.x, t.y, rawData, scaleToM, box, roleOverrides);
-    const wallBox = wallEnclosure || raycastRoomEnclosure(t.x, t.y, rawData, scaleToM, box);
+    const wallEnclosure = traceWallBoundaryEnclosure(
+      t.x,
+      t.y,
+      rawData,
+      scaleToM,
+      box,
+      roleOverrides,
+      fence
+    );
+    const wallBox = wallEnclosure || raycastRoomEnclosure(t.x, t.y, rawData, scaleToM, box, fence);
 
     let areaM2 = 0;
     let perimeterM = 0;
@@ -1029,8 +1916,8 @@ export function inferArchitecturalFromCad(
     })
   );
 
-  // Derive fallback wall lengths from detected rooms/bbox if wall layers weren't named
-  if (extWallLengthM === 0 && intWallLengthM === 0) {
+  // Derive fallback wall lengths from detected rooms/bbox only if no wall segments existed
+  if (extWallLengthM === 0 && intWallLengthM === 0 && !ribbon.hadWallEntities) {
     const b = box || rawData?.bbox_raw;
     if (b) {
       const bwM = Math.abs(b.max_x - b.min_x) * scaleToM;
@@ -1045,23 +1932,45 @@ export function inferArchitecturalFromCad(
     }
   }
 
-  if (parapetWallLengthM === 0) {
+  if (parapetWallLengthM === 0 && railingLengthM === 0) {
     const roomParapetSum = Math.round(
       rooms.reduce((a, r) => a + (r.parapetLengthM || 0), 0) * 10
     ) / 10;
     if (roomParapetSum > 0) parapetWallLengthM = roomParapetSum;
   }
 
+  const hasRccFrame =
+    columnFootprints.length > 0 ||
+    layerStats.some((st) => /(S-BEAM|RCC-BEAM|BEAM|S-COL|RCC-COL)/i.test(st.name));
+
   const paramPatch: Partial<ArchitecturalParameters> = {};
-  if (extWallLengthM > 0) paramPatch.extWallLengthM = extWallLengthM;
-  if (intWallLengthM > 0) paramPatch.intWallLengthM = intWallLengthM;
-  if (parapetWallLengthM > 0) paramPatch.parapetWallLengthM = parapetWallLengthM;
+  if (extWallLengthM > 0 || intWallLengthM > 0 || ribbon.hadWallEntities) {
+    paramPatch.extWallLengthM = extWallLengthM;
+    paramPatch.intWallLengthM = intWallLengthM;
+  }
+  if (ribbon.measuredExtThicknessM) paramPatch.extWallThicknessM = ribbon.measuredExtThicknessM;
+  if (ribbon.measuredIntThicknessM) paramPatch.intWallThicknessM = ribbon.measuredIntThicknessM;
+  if (parapetWallLengthM > 0 || railingLengthM > 0) {
+    paramPatch.parapetWallLengthM = parapetWallLengthM;
+    paramPatch.railingLengthM = railingLengthM;
+  }
+  if (hasRccFrame) {
+    paramPatch.beamDepthM = 0.45;
+  }
 
   return {
     rooms,
     openings,
     paramPatch,
-    summaryNote: `Inferred ${rooms.length} room(s), ${openings.reduce((a, o) => a + o.count, 0)} opening(s), Ext Wall ${extWallLengthM}m, Int Wall ${intWallLengthM}m${parapetWallLengthM > 0 ? `, Parapet ${parapetWallLengthM}m` : ''}`,
+    summaryNote: `Inferred ${rooms.length} room(s), ${openings.reduce((a, o) => a + o.count, 0)} opening(s), Ext Wall ${extWallLengthM}m, Int Wall ${intWallLengthM}m${parapetWallLengthM > 0 ? `, Parapet ${parapetWallLengthM}m` : ''}${railingLengthM > 0 ? `, Railing ${railingLengthM}m` : ''}`,
+    viewType: view.viewType,
+    viewReason: view.reason,
+    sectionDatums: view.sectionDatums,
+    inferredFloorHeightM: view.inferredFloorHeightM,
+    inferredPlinthHeightM: view.inferredPlinthHeightM,
+    excludedTitleZones: fence.excludedZones,
+    wallSegments: ribbon.wallSegments,
+    columnFootprints,
   };
 }
 

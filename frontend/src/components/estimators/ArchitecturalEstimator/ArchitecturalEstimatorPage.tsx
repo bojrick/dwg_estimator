@@ -35,6 +35,8 @@ import {
   inferArchitecturalFromCad,
   pointInPoly,
   traceWallBoundaryEnclosure,
+  SheetViewClassification,
+  DetectedWallSegment,
 } from '../shared/cadLayerInference';
 import { EstimatorWorkstationShell } from '../shared/EstimatorWorkstationShell';
 
@@ -52,6 +54,7 @@ type ArchStep = 'scope' | 'elements' | 'specs' | 'takeoff';
 
 const DEFAULT_PARAMS: ArchitecturalParameters = {
   floorHeightM: 3.0,
+  beamDepthM: 0.45,
   extWallLengthM: 40.0,
   intWallLengthM: 25.0,
   extWallThicknessM: 0.23,
@@ -59,6 +62,9 @@ const DEFAULT_PARAMS: ArchitecturalParameters = {
   parapetWallHeightM: 1.0,
   parapetWallThicknessM: 0.115,
   parapetWallLengthM: 0,
+  railingLengthM: 0,
+  railingHeightM: 1.15,
+  railingRatePerM: 3200,
   blockType: 'aac',
   blockLengthMm: 600,
   blockHeightMm: 200,
@@ -81,6 +87,7 @@ const ARCH_ROLE_OPTIONS: { value: string; label: string }[] = [
   { value: 'int_wall', label: 'Internal wall' },
   { value: 'wall', label: 'Wall (auto split)' },
   { value: 'parapet', label: 'Parapet / balcony wall' },
+  { value: 'railing', label: 'Glass / SS railing' },
   { value: 'door', label: 'Door / swing' },
   { value: 'window', label: 'Window / glazing' },
   { value: 'room', label: 'Room boundary' },
@@ -151,6 +158,11 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
   );
   const [notes, setNotes] = useState<string>(() => initialSheetRecord?.notes || '');
   const [lastScanNote, setLastScanNote] = useState<string>('');
+  const [sheetViewInfo, setSheetViewInfo] = useState<SheetViewClassification | null>(null);
+  const [forceFloorPlan, setForceFloorPlan] = useState<boolean>(false);
+  const [wallSegments, setWallSegments] = useState<DetectedWallSegment[]>([]);
+  const [wallOverlayOverride, setWallOverlayOverride] = useState<boolean | null>(null);
+  const showWallOverlay = wallOverlayOverride !== null ? wallOverlayOverride : step === 'scope';
 
   // Interactive CAD canvas states
   const [highlightedLayers, setHighlightedLayers] = useState<string[]>([]);
@@ -191,31 +203,44 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       targetRaw: any,
       boxOverride?: WorldBBox | null,
       overridesOverride?: Record<string, string>,
-      silent?: boolean
+      silent?: boolean,
+      forceOverride?: boolean
     ) => {
       if (!targetRaw) return;
+      const force = forceOverride !== undefined ? forceOverride : forceFloorPlan;
       const res = inferArchitecturalFromCad(
         targetRaw,
         boxOverride !== undefined ? boxOverride : scanBox,
-        overridesOverride || roleOverrides
+        overridesOverride || roleOverrides,
+        { forceFloorPlan: force }
       );
+      setSheetViewInfo({
+        viewType: res.viewType,
+        reason: res.viewReason,
+        sectionDatums: res.sectionDatums,
+        inferredFloorHeightM: res.inferredFloorHeightM,
+        inferredPlinthHeightM: res.inferredPlinthHeightM,
+      });
       setRooms(res.rooms);
       setOpenings(res.openings);
-      if (Object.keys(res.paramPatch).length > 0) {
+      setWallSegments(res.wallSegments || []);
+      if (res.viewType !== 'floor_plan' && !force) {
+        setParams((prev) => ({ ...DEFAULT_PARAMS, currency: prev.currency, ...res.paramPatch }));
+      } else if (Object.keys(res.paramPatch).length > 0) {
         setParams((prev) => ({ ...prev, ...res.paramPatch }));
       }
       setLastScanNote(res.summaryNote);
       if (!silent) showToast(res.summaryNote);
     },
-    [scanBox, roleOverrides, showToast]
+    [scanBox, roleOverrides, forceFloorPlan, showToast]
   );
 
   // Auto-infer on initial mount if current sheet has no saved rooms/openings
   useEffect(() => {
-    if (!hasSavedForInitialSheet && activeRaw && rooms.length === 0 && openings.length === 0) {
-      runCadInference(activeRaw, scanBox, roleOverrides, true);
+    if (!hasSavedForInitialSheet && activeRaw && !sheetViewInfo && rooms.length === 0 && openings.length === 0) {
+      runCadInference(activeRaw, scanBox, roleOverrides, true, false);
     }
-  }, [hasSavedForInitialSheet, activeRaw]); // eslint-disable-line react-hooks/exhaustive-deps
+  }, [hasSavedForInitialSheet, activeRaw, sheetViewInfo]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const summary = useMemo(
     () => calculateArchTakeoff(params, rooms, openings),
@@ -235,8 +260,10 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       scanBox,
       summary,
       notes,
+      wallSegments,
+      lastScanNote,
     }),
-    [activeSheetId, activeSheetName, params, rooms, openings, roleOverrides, scanBox, summary, notes]
+    [activeSheetId, activeSheetName, params, rooms, openings, roleOverrides, scanBox, summary, notes, wallSegments, lastScanNote]
   );
 
   const handleSelectSheet = (nextSheetId: string) => {
@@ -246,6 +273,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
     setActiveSheetId(nextSheetId);
     setSelectedRoomId(null);
     setHighlightedMark(null);
+    setForceFloorPlan(false);
 
     const existing = updatedMap[nextSheetId];
     if (existing && (existing.rooms.length > 0 || existing.openings.length > 0)) {
@@ -255,6 +283,9 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       setRoleOverrides(existing.roleOverrides || {});
       setScanBox(existing.scanBox || null);
       setNotes(existing.notes || '');
+      setLastScanNote(existing.lastScanNote || '');
+      setSheetViewInfo(null);
+      setWallSegments(existing.wallSegments || []);
       showToast(`Loaded estimate for ${existing.sheetName}`);
     } else if (masterRawData) {
       const nextSheet = sheets.find((s) => s.id === nextSheetId);
@@ -264,9 +295,17 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
           : cropRawDataToSheet(masterRawData, nextSheet);
       setScanBox(null);
       setNotes('');
-      const res = inferArchitecturalFromCad(nextRaw, null, roleOverrides);
+      const res = inferArchitecturalFromCad(nextRaw, null, roleOverrides, { forceFloorPlan: false });
+      setSheetViewInfo({
+        viewType: res.viewType,
+        reason: res.viewReason,
+        sectionDatums: res.sectionDatums,
+        inferredFloorHeightM: res.inferredFloorHeightM,
+        inferredPlinthHeightM: res.inferredPlinthHeightM,
+      });
       setRooms(res.rooms);
       setOpenings(res.openings);
+      setWallSegments(res.wallSegments || []);
       setParams((prev) => ({ ...DEFAULT_PARAMS, currency: prev.currency, ...res.paramPatch }));
       setLastScanNote(res.summaryNote);
       showToast(`Scanned ${nextSheet?.name || 'sheet'}: ${res.summaryNote}`);
@@ -521,6 +560,15 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
         String(params.flooringRatePerM2),
         String(Math.round(summary.totalFlooringAreaM2 * params.flooringRatePerM2)),
       ]);
+      if (summary.railingLengthM > 0) {
+        rows.push([
+          'Glass / SS balustrade railing',
+          summary.railingLengthM.toFixed(2),
+          'm',
+          String(params.railingRatePerM ?? 3200),
+          String(summary.railingCost),
+        ]);
+      }
       rows.push([]);
       rows.push(['Door & Window Schedule', 'Type', 'Size', 'Count', 'Total Area (m2)', 'Unit Rate', 'Amount']);
       for (const op of summary.openingSchedule) {
@@ -559,12 +607,46 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
     URL.revokeObjectURL(url);
   };
 
-  // Visual room overlay on CAD canvas + click-to-select/unselect
+  // Visual room + wall/railing overlay on CAD canvas + click-to-select/unselect
   const renderRoomOverlay = useCallback(
     (
       ctx: CanvasRenderingContext2D,
-      worldToScreen: (wx: number, wy: number) => [number, number]
+      worldToScreen: (wx: number, wy: number) => [number, number],
+      zoom = 1
     ) => {
+      if (showWallOverlay && wallSegments.length > 0) {
+        const scaleToM = Number(activeRaw?.scale_to_m) || 1.0;
+        const pxPerM = zoom / Math.max(scaleToM, 1e-5);
+        ctx.save();
+        ctx.lineCap = 'butt';
+        for (const seg of wallSegments) {
+          const [sx1, sy1] = worldToScreen(seg.x1, seg.y1);
+          const [sx2, sy2] = worldToScreen(seg.x2, seg.y2);
+          ctx.beginPath();
+          ctx.moveTo(sx1, sy1);
+          ctx.lineTo(sx2, sy2);
+          if (seg.kind === 'railing') {
+            ctx.strokeStyle = 'rgba(52, 211, 153, 0.95)';
+            ctx.setLineDash([6, 4]);
+            ctx.lineWidth = 2.4;
+          } else if (seg.kind === 'parapet') {
+            ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
+            ctx.setLineDash([]);
+            ctx.lineWidth = Math.max(2.2, Math.min(8, (seg.thicknessMm / 1000) * pxPerM));
+          } else if (seg.kind === 'ext_wall') {
+            ctx.strokeStyle = 'rgba(249, 115, 22, 0.9)';
+            ctx.setLineDash([]);
+            ctx.lineWidth = Math.max(2.5, Math.min(11, (seg.thicknessMm / 1000) * pxPerM));
+          } else {
+            ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
+            ctx.setLineDash([]);
+            ctx.lineWidth = Math.max(2, Math.min(9, (seg.thicknessMm / 1000) * pxPerM));
+          }
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
       for (const rm of rooms) {
         const isSel = selectedRoomId === rm.id;
         const isInc = rm.included !== false;
@@ -651,8 +733,42 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
         }
         ctx.restore();
       }
+
+      // Draw quiet horizontal datum lines on vertical section views (no floor-tile fill)
+      if (
+        sheetViewInfo?.viewType === 'vertical_section' &&
+        !forceFloorPlan &&
+        sheetViewInfo.sectionDatums.length > 0 &&
+        activeRaw?.bbox_raw
+      ) {
+        const b = activeRaw.bbox_raw;
+        const xStart = Math.min(b.min_x, b.max_x);
+        const xEnd = Math.max(b.min_x, b.max_x);
+        ctx.save();
+        ctx.font = '11px ui-monospace, SFMono-Regular, Menlo, monospace';
+        for (const d of sheetViewInfo.sectionDatums) {
+          const [sx1, sy] = worldToScreen(xStart, d.y);
+          const [sx2] = worldToScreen(xEnd, d.y);
+          ctx.strokeStyle = 'rgba(56, 189, 248, 0.55)';
+          ctx.setLineDash([6, 4]);
+          ctx.lineWidth = 1;
+          ctx.beginPath();
+          ctx.moveTo(sx1, sy);
+          ctx.lineTo(sx2, sy);
+          ctx.stroke();
+
+          const tag = `${d.elevationM >= 0 ? '+' : ''}${d.elevationM.toFixed(2)} m`;
+          const tw = ctx.measureText(tag).width + 10;
+          const lx = Math.max(sx1 + 6, sx2 - tw - 8);
+          ctx.fillStyle = 'rgba(9, 9, 11, 0.85)';
+          ctx.fillRect(lx, sy - 16, tw, 15);
+          ctx.fillStyle = 'rgba(125, 211, 252, 0.92)';
+          ctx.fillText(tag, lx + 5, sy - 4);
+        }
+        ctx.restore();
+      }
     },
-    [rooms, selectedRoomId]
+    [rooms, selectedRoomId, sheetViewInfo, forceFloorPlan, activeRaw, showWallOverlay, wallSegments]
   );
 
   // Clicking on the CAD canvas selects or unselects a room, or traces wall boundary
@@ -939,8 +1055,8 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                     <button
                       onClick={() => setIsSelectingBox((v) => !v)}
                       className={`inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs border transition-colors ${isSelectingBox
-                          ? 'bg-amber-400/15 text-amber-300 border-amber-400/40'
-                          : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border-white/[0.08]'
+                        ? 'bg-amber-400/15 text-amber-300 border-amber-400/40'
+                        : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-200 border-white/[0.08]'
                         }`}
                     >
                       <Crop className="w-3.5 h-3.5" />
@@ -959,6 +1075,15 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                       </button>
                     )}
                     <button
+                      onClick={() => setWallOverlayOverride(!showWallOverlay)}
+                      className={`inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs border transition-colors ${showWallOverlay
+                        ? 'bg-zinc-800 text-zinc-100 border-amber-400/50'
+                        : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border-white/[0.08]'
+                        }`}
+                    >
+                      <span>Walls & railings</span>
+                    </button>
+                    <button
                       onClick={() => runCadInference(activeRaw, scanBox, roleOverrides, false)}
                       className="inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-amber-400 hover:bg-amber-300 text-zinc-950 transition-colors"
                     >
@@ -968,12 +1093,93 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                   </div>
                 </div>
 
+                {showWallOverlay && wallSegments.length > 0 && (
+                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-300 tabular-nums pt-0.5">
+                    <span className="inline-flex items-center gap-1.5">
+                      <span className="w-2.5 h-1 rounded-full bg-amber-400" />
+                      Infill {Math.round((params.intWallThicknessM || 0.115) * 1000)}mm ({params.intWallLengthM.toFixed(1)}m)
+                    </span>
+                    {params.extWallLengthM > 0 && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2.5 h-1 rounded-full bg-orange-500" />
+                        Ext {Math.round((params.extWallThicknessM || 0.23) * 1000)}mm ({params.extWallLengthM.toFixed(1)}m)
+                      </span>
+                    )}
+                    {(params.parapetWallLengthM ?? 0) > 0 && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2.5 h-1 rounded-full bg-sky-400" />
+                        Parapet ({(params.parapetWallLengthM ?? 0).toFixed(1)}m)
+                      </span>
+                    )}
+                    {(params.railingLengthM ?? 0) > 0 && (
+                      <span className="inline-flex items-center gap-1.5">
+                        <span className="w-2.5 h-0.5 border-t-2 border-dashed border-emerald-400" />
+                        Glass railing ({(params.railingLengthM ?? 0).toFixed(1)}m)
+                      </span>
+                    )}
+                  </div>
+                )}
+
                 {lastScanNote && (
                   <div className="text-[11px] text-zinc-300 bg-zinc-950/80 border border-white/[0.06] rounded-lg px-3 py-2 tabular-nums">
                     {lastScanNote}
                   </div>
                 )}
               </div>
+
+              {sheetViewInfo && sheetViewInfo.viewType !== 'floor_plan' && !forceFloorPlan && (
+                <div className="p-3.5 rounded-xl bg-zinc-900/70 border border-white/[0.08] space-y-2.5 text-xs">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-xs font-medium text-zinc-100">
+                        {sheetViewInfo.viewType === 'vertical_section'
+                          ? 'Section view — datum extraction only'
+                          : sheetViewInfo.viewType === 'facade_elevation'
+                            ? 'Elevation view — floor QTO disabled'
+                            : 'Detail or schedule sheet — floor QTO disabled'}
+                      </div>
+                      <p className="text-[11px] text-zinc-400">{sheetViewInfo.reason}</p>
+                      {sheetViewInfo.viewType === 'vertical_section' &&
+                        (sheetViewInfo.inferredPlinthHeightM || sheetViewInfo.inferredFloorHeightM) && (
+                          <div className="text-[11px] text-zinc-200 font-mono tabular-nums pt-0.5">
+                            {[
+                              sheetViewInfo.inferredPlinthHeightM
+                                ? `Plinth ${sheetViewInfo.inferredPlinthHeightM.toFixed(2)} m`
+                                : null,
+                              sheetViewInfo.inferredFloorHeightM
+                                ? `Typical storey ${sheetViewInfo.inferredFloorHeightM.toFixed(2)} m`
+                                : null,
+                            ]
+                              .filter(Boolean)
+                              .join(' · ')}
+                          </div>
+                        )}
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForceFloorPlan(true);
+                        runCadInference(activeRaw, scanBox, roleOverrides, false, true);
+                      }}
+                      className="shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] text-zinc-300 hover:text-white bg-zinc-950 border border-white/[0.08] hover:border-white/20 transition-colors"
+                    >
+                      Force floor-plan scan
+                    </button>
+                  </div>
+                  {sheetViewInfo.sectionDatums.length > 0 && (
+                    <div className="flex flex-wrap gap-1.5 pt-1">
+                      {sheetViewInfo.sectionDatums.slice(0, 10).map((d, i) => (
+                        <span
+                          key={`${d.elevationM}_${i}`}
+                          className="px-2 py-0.5 rounded bg-zinc-950 border border-white/[0.06] text-[11px] font-mono text-zinc-300 tabular-nums"
+                        >
+                          {d.label}
+                        </span>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              )}
 
               {/* CAD Layer Classification Table */}
               <div className="rounded-xl border border-white/[0.08] bg-zinc-900/40 overflow-hidden">
@@ -1047,13 +1253,44 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
 
           {step === 'elements' && (
             <>
+              {sheetViewInfo && sheetViewInfo.viewType !== 'floor_plan' && !forceFloorPlan && (
+                <div className="p-3.5 rounded-xl bg-zinc-900/70 border border-white/[0.08] space-y-2 text-xs">
+                  <div className="flex items-start justify-between gap-3">
+                    <div className="space-y-1 min-w-0">
+                      <div className="text-xs font-medium text-zinc-100">
+                        {sheetViewInfo.viewType === 'vertical_section'
+                          ? 'Section view — floor and wall QTO disabled'
+                          : sheetViewInfo.viewType === 'facade_elevation'
+                            ? 'Elevation view — floor and wall QTO disabled'
+                            : 'Detail or schedule sheet — floor and wall QTO disabled'}
+                      </div>
+                      <p className="text-[11px] text-zinc-400">
+                        {sheetViewInfo.reason}
+                        {sheetViewInfo.inferredFloorHeightM
+                          ? ` · Storey ${sheetViewInfo.inferredFloorHeightM.toFixed(2)} m`
+                          : ''}
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setForceFloorPlan(true);
+                        runCadInference(activeRaw, scanBox, roleOverrides, false, true);
+                      }}
+                      className="shrink-0 px-2.5 py-1.5 rounded-lg text-[11px] text-zinc-300 hover:text-white bg-zinc-950 border border-white/[0.08] hover:border-white/20 transition-colors"
+                    >
+                      Force floor-plan scan
+                    </button>
+                  </div>
+                </div>
+              )}
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <div className="inline-flex rounded-lg p-0.5 bg-zinc-900 border border-white/[0.08]">
                   <button
                     onClick={() => setElementSubTab('rooms')}
                     className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors tabular-nums ${elementSubTab === 'rooms'
-                        ? 'bg-zinc-800 text-zinc-100'
-                        : 'text-zinc-400 hover:text-zinc-200'
+                      ? 'bg-zinc-800 text-zinc-100'
+                      : 'text-zinc-400 hover:text-zinc-200'
                       }`}
                   >
                     Rooms ({activeRoomsCount}/{rooms.length})
@@ -1061,8 +1298,8 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                   <button
                     onClick={() => setElementSubTab('openings')}
                     className={`px-3 py-1.5 rounded-md text-xs font-medium transition-colors tabular-nums ${elementSubTab === 'openings'
-                        ? 'bg-zinc-800 text-zinc-100'
-                        : 'text-zinc-400 hover:text-zinc-200'
+                      ? 'bg-zinc-800 text-zinc-100'
+                      : 'text-zinc-400 hover:text-zinc-200'
                       }`}
                   >
                     Doors & windows ({summary.doorsCount + summary.windowsCount + summary.ventilatorsCount})
@@ -1183,10 +1420,10 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                           }
                         }}
                         className={`p-3 rounded-xl border space-y-2 transition-colors cursor-pointer ${!isInc
-                            ? 'bg-zinc-950/50 border-white/[0.04] opacity-55'
-                            : isSel
-                              ? 'bg-amber-400/10 border-amber-400/40'
-                              : 'bg-zinc-900/60 hover:bg-zinc-900 border-white/[0.08]'
+                          ? 'bg-zinc-950/50 border-white/[0.04] opacity-55'
+                          : isSel
+                            ? 'bg-amber-400/10 border-amber-400/40'
+                            : 'bg-zinc-900/60 hover:bg-zinc-900 border-white/[0.08]'
                           }`}
                       >
                         <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
@@ -1232,8 +1469,8 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                             )}
                             <span
                               className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${rm.isVerified
-                                  ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                                  : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                                : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
                                 }`}
                             >
                               {rm.dimensionText || (rm.isVerified ? 'Verified' : 'Verify on CAD')}
@@ -1391,8 +1628,8 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                           if (op.sourceLayer) setHighlightedLayers([op.sourceLayer]);
                         }}
                         className={`p-2.5 rounded-xl border transition-colors cursor-pointer ${!isInc
-                            ? 'bg-zinc-950/50 border-white/[0.04] opacity-55'
-                            : 'bg-zinc-900/60 hover:bg-zinc-900 border-white/[0.08]'
+                          ? 'bg-zinc-950/50 border-white/[0.04] opacity-55'
+                          : 'bg-zinc-900/60 hover:bg-zinc-900 border-white/[0.08]'
                           }`}
                       >
                         <div
@@ -1541,6 +1778,21 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                     />
                   </label>
                   <label className="space-y-1">
+                    <span className="text-zinc-400">
+                      Beam depth (m) · Clear {summary.clearWallHeightM.toFixed(2)} m
+                    </span>
+                    <input
+                      type="number"
+                      step="0.05"
+                      min="0"
+                      value={params.beamDepthM ?? 0.45}
+                      onChange={(e) =>
+                        updateParam('beamDepthM', Math.max(0, Number(e.target.value) || 0))
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
                     <span className="text-zinc-400">Block / brick type</span>
                     <select
                       value={params.blockType}
@@ -1681,6 +1933,19 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                       className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
                     />
                   </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Glass / SS railing length (m)</span>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={params.railingLengthM ?? 0}
+                      onChange={(e) =>
+                        updateParam('railingLengthM', Math.max(0, Number(e.target.value) || 0))
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
                 </div>
               </div>
 
@@ -1763,6 +2028,17 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                       className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
                     />
                   </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Glass / SS railing / m</span>
+                    <input
+                      type="number"
+                      value={params.railingRatePerM ?? 3200}
+                      onChange={(e) =>
+                        updateParam('railingRatePerM', Number(e.target.value) || 0)
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
                 </div>
               </div>
             </div>
@@ -1776,8 +2052,8 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                   <button
                     onClick={() => setTakeoffSubTab('boq')}
                     className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors ${takeoffSubTab === 'boq'
-                        ? 'bg-zinc-800 text-zinc-100'
-                        : 'text-zinc-400 hover:text-zinc-200'
+                      ? 'bg-zinc-800 text-zinc-100'
+                      : 'text-zinc-400 hover:text-zinc-200'
                       }`}
                   >
                     Sheet BOQ & openings
@@ -1785,8 +2061,8 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                   <button
                     onClick={() => setTakeoffSubTab('orders')}
                     className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors inline-flex items-center gap-1 ${takeoffSubTab === 'orders'
-                        ? 'bg-zinc-800 text-zinc-100'
-                        : 'text-zinc-400 hover:text-zinc-200'
+                      ? 'bg-zinc-800 text-zinc-100'
+                      : 'text-zinc-400 hover:text-zinc-200'
                       }`}
                   >
                     <PackageCheck className="w-3.5 h-3.5" />
@@ -1795,8 +2071,8 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                   <button
                     onClick={() => setTakeoffSubTab('combined')}
                     className={`px-2.5 py-1.5 rounded-md text-xs font-medium transition-colors inline-flex items-center gap-1 ${takeoffSubTab === 'combined'
-                        ? 'bg-amber-400 text-zinc-950'
-                        : 'text-zinc-400 hover:text-zinc-200'
+                      ? 'bg-amber-400 text-zinc-950'
+                      : 'text-zinc-400 hover:text-zinc-200'
                       }`}
                   >
                     <FileSpreadsheet className="w-3.5 h-3.5" />
@@ -1898,6 +2174,20 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                               ).toLocaleString()}
                             </td>
                           </tr>
+                          {summary.railingLengthM > 0 && (
+                            <tr>
+                              <td className="py-2 px-3 text-zinc-200">
+                                Glass / SS balustrade railing ({params.railingHeightM || 1.15}m ht)
+                              </td>
+                              <td className="py-2 px-2 text-right text-zinc-300">
+                                {summary.railingLengthM.toFixed(2)} m
+                              </td>
+                              <td className="py-2 px-3 text-right text-zinc-100">
+                                {params.currency}
+                                {summary.railingCost.toLocaleString()}
+                              </td>
+                            </tr>
+                          )}
                         </tbody>
                       </table>
                     </div>

@@ -1,0 +1,269 @@
+import { describe, expect, test } from 'vitest';
+import { inferArchitecturalFromCad, analyzeCadLayers } from '../shared/cadLayerInference';
+import { calculateArchTakeoff } from '../ArchitecturalEstimator/archMath';
+import type { ArchitecturalParameters } from '../ArchitecturalEstimator/types';
+import { loadCadFixture } from './fixtures/loadFixture';
+
+const DEFAULT_ARCH_PARAMS: ArchitecturalParameters = {
+  floorHeightM: 3.0,
+  extWallLengthM: 40.0,
+  intWallLengthM: 25.0,
+  extWallThicknessM: 0.23,
+  intWallThicknessM: 0.115,
+  parapetWallHeightM: 1.0,
+  parapetWallThicknessM: 0.115,
+  parapetWallLengthM: 0,
+  blockType: 'aac',
+  blockLengthMm: 600,
+  blockHeightMm: 200,
+  blockWidthMm: 150,
+  mortarJointMm: 10,
+  wastagePct: 5,
+  internalPlasterThicknessMm: 12,
+  externalPlasterThicknessMm: 18,
+  masonryRatePerM3: 4500,
+  plasterRatePerM2: 180,
+  paintRatePerM2: 140,
+  flooringRatePerM2: 750,
+  doorRatePerM2: 4200,
+  windowRatePerM2: 3600,
+  currency: '₹',
+};
+
+const sheet3Raw = loadCadFixture('plan21_sheet3_typical_floor.json.gz');
+const sheet5Raw = loadCadFixture('plan21_sheet5_ground_floor.json.gz');
+const sheet6Raw = loadCadFixture('plan21_sheet6_section_bb.json.gz');
+
+function runTakeoff(raw: any) {
+  const inf = inferArchitecturalFromCad(raw, null, {});
+  const params: ArchitecturalParameters = {
+    ...DEFAULT_ARCH_PARAMS,
+    ...inf.paramPatch,
+  };
+  const takeoff = calculateArchTakeoff(params, inf.rooms, inf.openings);
+  const layers = analyzeCadLayers(raw, 'architectural', null, {});
+  return { inf, params, takeoff, layers };
+}
+
+// Evaluate each sheet once so the suite completes quickly while keeping assertions isolated.
+const s3 = runTakeoff(sheet3Raw);
+const s5 = runTakeoff(sheet5Raw);
+const s6 = runTakeoff(sheet6Raw);
+
+describe('Plan #21 Golden QTO Benchmark Suite', () => {
+  test('sanitized Plan #21 fixtures load cleanly with expected geometry and zero PII', () => {
+    expect(sheet3Raw.active_sheet?.id).toBe('sheet_14');
+    expect(sheet5Raw.active_sheet?.id).toBe('sheet_19');
+    expect(sheet6Raw.active_sheet?.id).toBe('sheet_3');
+
+    const sheet3Cols = (sheet3Raw.polylines || []).filter(
+      (p: any) => String(p.layer || '').toUpperCase() === 'S-COL'
+    );
+    const sheet5Cols = (sheet5Raw.polylines || []).filter(
+      (p: any) => String(p.layer || '').toUpperCase() === 'S-COL'
+    );
+    const sheet6Slabs = (sheet6Raw.polylines || []).filter(
+      (p: any) => String(p.layer || '').toUpperCase() === 'SLAB'
+    );
+
+    expect(sheet3Cols.length).toBe(74);
+    expect(sheet5Cols.length).toBe(75);
+    expect(sheet6Slabs.length).toBeGreaterThan(50);
+
+    for (const raw of [sheet3Raw, sheet5Raw, sheet6Raw]) {
+      const joined = (raw.texts || []).map((t: any) => String(t.text || '')).join('\n').toLowerCase();
+      expect(joined).not.toContain('rakesh');
+      expect(joined).not.toContain('prajapati');
+      expect(joined).not.toContain('9275056078');
+      expect(joined).not.toContain('mansa');
+    }
+  });
+
+  test('prints Plan #21 True CAD vs PlanVault delta scorecard', () => {
+    const wOpening = s3.inf.openings.find((o) => o.mark === 'W');
+    const w1Opening = s3.inf.openings.find((o) => o.mark === 'W1');
+    const d1Opening = s3.inf.openings.find((o) => o.mark === 'D1');
+
+    const fmtDelta = (actual: number, target: number) => {
+      if (target === 0) return actual === 0 ? '0%' : `+${actual.toFixed(1)} (fake)`;
+      const pct = ((actual - target) / target) * 100;
+      return `${pct >= 0 ? '+' : ''}${pct.toFixed(1)}%`;
+    };
+
+    const rows = [
+      {
+        Component: 'Sheet #3 Rooms Count',
+        TrueCAD: '86',
+        PlanVault: String(s3.inf.rooms.length),
+        Delta: fmtDelta(s3.inf.rooms.length, 86),
+        Gate: 'Issue #5',
+      },
+      {
+        Component: 'Sheet #3 Floor Area (m²)',
+        TrueCAD: '~655.0',
+        PlanVault: s3.takeoff.totalFlooringAreaM2.toFixed(1),
+        Delta: fmtDelta(s3.takeoff.totalFlooringAreaM2, 655),
+        Gate: 'Issue #5 (±5%)',
+      },
+      {
+        Component: 'Sheet #3 Ext Wall 230mm (m)',
+        TrueCAD: '0.0',
+        PlanVault: s3.params.extWallLengthM.toFixed(1),
+        Delta: fmtDelta(s3.params.extWallLengthM, 0),
+        Gate: 'Issue #3 (0 m)',
+      },
+      {
+        Component: 'Sheet #3 Int Wall 115mm (m)',
+        TrueCAD: '~394.0',
+        PlanVault: s3.params.intWallLengthM.toFixed(1),
+        Delta: fmtDelta(s3.params.intWallLengthM, 394),
+        Gate: 'Issue #3',
+      },
+      {
+        Component: 'Sheet #3 Masonry Vol (m³)',
+        TrueCAD: '~105.0',
+        PlanVault: s3.takeoff.totalMasonryVolumeM3.toFixed(2),
+        Delta: fmtDelta(s3.takeoff.totalMasonryVolumeM3, 105),
+        Gate: 'Issue #3 (±10%)',
+      },
+      {
+        Component: 'Sheet #3 Parapet / Glass (m)',
+        TrueCAD: '17.8 / 24.38',
+        PlanVault: `${(s3.params.parapetWallLengthM ?? 0).toFixed(2)} / ${(s3.params.railingLengthM ?? 0).toFixed(2)}`,
+        Delta: fmtDelta(s3.params.parapetWallLengthM ?? 0, 17.8),
+        Gate: 'Issue #3',
+      },
+      {
+        Component: 'Sheet #3 Opening W (m)',
+        TrueCAD: '1.50 × 1.79',
+        PlanVault: wOpening ? `${wOpening.widthM.toFixed(2)} × ${wOpening.heightM.toFixed(2)}` : 'missing',
+        Delta: wOpening ? fmtDelta(wOpening.widthM * wOpening.heightM, 1.5 * 1.79) : '-100%',
+        Gate: 'Issue #4',
+      },
+      {
+        Component: 'Sheet #3 Opening W1 (m)',
+        TrueCAD: '0.44 × 1.33',
+        PlanVault: w1Opening ? `${w1Opening.widthM.toFixed(2)} × ${w1Opening.heightM.toFixed(2)}` : 'missing',
+        Delta: w1Opening ? fmtDelta(w1Opening.widthM * w1Opening.heightM, 0.44 * 1.33) : '-100%',
+        Gate: 'Issue #4',
+      },
+      {
+        Component: 'Sheet #3 Opening D1 Count',
+        TrueCAD: '24',
+        PlanVault: String(d1Opening?.count ?? 0),
+        Delta: fmtDelta(d1Opening?.count ?? 0, 24),
+        Gate: 'Issue #4',
+      },
+      {
+        Component: 'Sheet #5 Ground Rooms',
+        TrueCAD: '6 (Parking + 5 Shops)',
+        PlanVault: String(s5.inf.rooms.length),
+        Delta: fmtDelta(s5.inf.rooms.length, 6),
+        Gate: 'Issue #5',
+      },
+      {
+        Component: 'Sheet #6 Section-BB Floor (m²)',
+        TrueCAD: '0.0',
+        PlanVault: s6.takeoff.totalFlooringAreaM2.toFixed(1),
+        Delta: fmtDelta(s6.takeoff.totalFlooringAreaM2, 0),
+        Gate: 'Issue #2 (0 m²)',
+      },
+    ];
+
+    console.log('\n=== Plan #21 Golden QTO Scorecard (True CAD vs PlanVault) ===');
+    console.table(rows);
+
+    expect(Number.isFinite(s3.takeoff.totalFlooringAreaM2)).toBe(true);
+    expect(Number.isFinite(s3.takeoff.totalMasonryVolumeM3)).toBe(true);
+    expect(Number.isFinite(s5.takeoff.totalFlooringAreaM2)).toBe(true);
+    expect(Number.isFinite(s6.takeoff.totalFlooringAreaM2)).toBe(true);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Stage 1 Gates (Issue #2 — promoted from test.fails to active test)
+  // ---------------------------------------------------------------------------
+
+  test('[Issue #2] Sheet #6 (Section - BB) classifies as vertical_section with 0 rooms & 0 m² floor area', () => {
+    expect(s6.inf.viewType).toBe('vertical_section');
+    expect(s6.inf.sectionDatums.length).toBeGreaterThanOrEqual(3);
+    expect(s6.inf.inferredFloorHeightM).toBeCloseTo(3.0, 1);
+    expect(s6.inf.rooms.length).toBe(0);
+    expect(s6.takeoff.totalFlooringAreaM2).toBe(0);
+    expect(s6.takeoff.totalMasonryVolumeM3).toBe(0);
+  });
+
+  test('[Issue #2] Sheet #3 excludes TITEL BLOCK notes & border lines from rooms and wall lengths', () => {
+    const titelBlockLayer = s3.layers.find((l) => l.name === 'TITEL BLOCK');
+    if (titelBlockLayer) {
+      expect(titelBlockLayer.inferredRole).toBe('annotation');
+    }
+    expect(s3.inf.excludedTitleZones.length).toBeGreaterThanOrEqual(1);
+    // No ~120 m² General Notes box highlighted as fake rooms
+    const fakeNoteRooms = s3.inf.rooms.filter((r) => r.areaM2 > 100 && r.areaM2 < 140);
+    expect(fakeNoteRooms.length).toBe(0);
+    // Excluding ~265m of TITEL BLOCK border/grid lines drops total measured wall length well below 692m
+    expect(s3.params.extWallLengthM + s3.params.intWallLengthM).toBeLessThan(460);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Stage 2-3 Gates (Issue #3 — promoted from test.fails to active test)
+  // ---------------------------------------------------------------------------
+
+  test('[Issue #3] Sheet #3 masonry volume is ~105 m³ ± 10% with 0 m of 230 mm exterior wall & 394 m ± 5% infill wall', () => {
+    expect(s3.params.extWallLengthM).toBe(0);
+    expect(s3.params.intWallLengthM).toBeGreaterThanOrEqual(374.3);
+    expect(s3.params.intWallLengthM).toBeLessThanOrEqual(413.7);
+    expect(s3.takeoff.clearWallHeightM).toBeCloseTo(2.55, 2);
+    expect(s3.takeoff.totalMasonryVolumeM3).toBeGreaterThanOrEqual(94.5);
+    expect(s3.takeoff.totalMasonryVolumeM3).toBeLessThanOrEqual(115.5);
+  });
+
+  test('[Issue #3] Sheet #3 separates parapet (~17.8 m ± 5%) from glass railing (~24.38 m ± 5%)', () => {
+    expect(s3.params.parapetWallLengthM).toBeGreaterThanOrEqual(16.9);
+    expect(s3.params.parapetWallLengthM).toBeLessThanOrEqual(18.7);
+    expect(s3.params.railingLengthM).toBeGreaterThanOrEqual(23.16);
+    expect(s3.params.railingLengthM).toBeLessThanOrEqual(25.6);
+    const glassLayer = s3.layers.find((l) => l.name === 'GLASS RAILING');
+    expect(glassLayer?.inferredRole).toBe('railing');
+    expect(s3.inf.wallSegments.some((s) => s.kind === 'railing')).toBe(true);
+    expect(s3.inf.wallSegments.some((s) => s.kind === 'parapet')).toBe(true);
+  });
+
+  // ---------------------------------------------------------------------------
+  // Downstream Stage Tolerance Gates (encoded as test.fails until each issue lands)
+  // ---------------------------------------------------------------------------
+
+  test.fails('[Issue #4] Sheet #3 opening spans match CAD geometry (W ~1.50x1.79, W1 ~0.44x1.33, D1=24)', () => {
+    const w = s3.inf.openings.find((o) => o.mark === 'W');
+    const w1 = s3.inf.openings.find((o) => o.mark === 'W1');
+    const d1 = s3.inf.openings.find((o) => o.mark === 'D1');
+
+    expect(w).toBeDefined();
+    expect(w!.widthM).toBeCloseTo(1.5, 1);
+    expect(w!.heightM).toBeCloseTo(1.79, 1);
+
+    expect(w1).toBeDefined();
+    expect(w1!.widthM).toBeCloseTo(0.44, 1);
+    expect(w1!.heightM).toBeCloseTo(1.33, 1);
+
+    expect(d1?.count).toBe(24);
+  });
+
+  test.fails('[Issue #5] Sheet #3 room area is ~655 m² ± 5% with 8 Drawing, 24 Bed, 2 Stair, 0 Lift area', () => {
+    expect(s3.takeoff.totalFlooringAreaM2).toBeGreaterThanOrEqual(622);
+    expect(s3.takeoff.totalFlooringAreaM2).toBeLessThanOrEqual(688);
+
+    const byName = (re: RegExp) => s3.inf.rooms.filter((r) => re.test(r.name));
+    expect(byName(/\bdrawing\b/i).length).toBe(8);
+    expect(byName(/\bbed/i).length).toBe(24);
+    expect(byName(/\bstair/i).length).toBe(2);
+    expect(byName(/\blift\b/i).reduce((a, r) => a + r.areaM2, 0)).toBe(0);
+  });
+
+  test.fails('[Issue #5] Sheet #5 Ground Floor detects all 5 Shop bays (1-5) and clean H.P PARKING', () => {
+    const shops = s5.inf.rooms.filter((r) => /\bshop\b/i.test(r.name));
+    expect(shops.length).toBe(5);
+    const parking = s5.inf.rooms.filter((r) => /parking/i.test(r.name));
+    expect(parking.length).toBe(1);
+  });
+});

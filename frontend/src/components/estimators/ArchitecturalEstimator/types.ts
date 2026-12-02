@@ -43,6 +43,7 @@ export interface OpeningDefinition {
 
 export interface ArchitecturalParameters {
   floorHeightM: number;
+  beamDepthM?: number;
   extWallLengthM: number;
   intWallLengthM: number;
   extWallThicknessM: number;
@@ -65,6 +66,9 @@ export interface ArchitecturalParameters {
   parapetWallThicknessM?: number; // e.g. 0.115m (4.5")
   parapetWallLengthM?: number; // total parapet length across sheet
   parapetMasonryRatePerM3?: number;
+  railingLengthM?: number; // total glass/SS railing length (m)
+  railingHeightM?: number; // e.g. 1.15m glass balustrade
+  railingRatePerM?: number;
   currency: string;
 }
 
@@ -85,7 +89,7 @@ export interface OpeningScheduleRow {
 
 export interface MaterialOrderQuantity {
   id: string;
-  category: 'masonry' | 'cement' | 'sand' | 'flooring' | 'paint' | 'openings';
+  category: 'masonry' | 'cement' | 'sand' | 'flooring' | 'paint' | 'openings' | 'railing';
   item: string;
   netQuantity: number;
   netUnit: string;
@@ -96,6 +100,7 @@ export interface MaterialOrderQuantity {
 }
 
 export interface ArchTakeoffSummary {
+  clearWallHeightM: number;
   grossWallAreaM2: number;
   totalOpeningsAreaM2: number;
   netExtWallAreaM2: number;
@@ -104,6 +109,8 @@ export interface ArchTakeoffSummary {
   intMasonryVolumeM3: number;
   parapetMasonryVolumeM3?: number;
   parapetWallLengthM?: number;
+  railingLengthM: number;
+  railingCost: number;
   totalMasonryVolumeM3: number;
   singleBlockVolumeM3: number;
   totalBlocksRequired: number;
@@ -132,6 +139,17 @@ export interface SheetEstimateRecord {
   scanBox?: { min_x: number; min_y: number; max_x: number; max_y: number } | null;
   summary: ArchTakeoffSummary;
   notes?: string;
+  wallSegments?: {
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    lengthM: number;
+    thicknessMm: number;
+    kind: 'ext_wall' | 'int_wall' | 'parapet' | 'railing';
+    layer: string;
+  }[];
+  lastScanNote?: string;
 }
 
 export interface EstimateVersion {
