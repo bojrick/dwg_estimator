@@ -6,6 +6,7 @@ import type {
 } from './types';
 import { detectMemberGeometry } from './cadGeometryEngine.ts';
 import { expandGroupedMemberMarks } from './cadTableParser.ts';
+import { extractRccColumns } from '../estimators/shared/cadLayerInference';
 
 export interface DiscoveredTag {
   mark: string;
@@ -198,10 +199,13 @@ export function scanStructuralTagsWithVerification(
     activeLegendTable?: ExtractedCadTable;
     lines?: any[];
     polylines?: any[];
+    hatches?: any[];
     scaleToM?: number;
   }
 ): DiscoveredTag[] {
-  if (!texts || texts.length === 0) return [];
+  const hasGeomColSource =
+    scope === 'column' && Boolean(options?.polylines?.length || options?.hatches?.length);
+  if ((!texts || texts.length === 0) && !hasGeomColSource) return [];
 
   const tagPattern = options?.customPrefix?.trim()
     ? new RegExp(`\\b(${options.customPrefix.trim()}-?\\d{1,4}[A-Z]?(?:-\\d{1,4})?)\\b`, 'i')
@@ -470,6 +474,73 @@ export function scanStructuralTagsWithVerification(
       avgHeight: Math.round(avgH * 100) / 100,
       detectedGeometry: detectedGeom,
     });
+  }
+
+  // Geometric S-COL fallback when column tags (C1, C2) are absent on CAD layout
+  if (
+    scope === 'column' &&
+    results.length === 0 &&
+    (options?.polylines?.length || options?.hatches?.length)
+  ) {
+    const geomBox = options?.bbox
+      ? {
+          min_x: options.bbox.min_x,
+          min_y: options.bbox.min_y,
+          max_x: options.bbox.max_x,
+          max_y: options.bbox.max_y,
+          width: options.bbox.max_x - options.bbox.min_x,
+          height: options.bbox.max_y - options.bbox.min_y,
+        }
+      : null;
+    const cols = extractRccColumns(
+      { polylines: options.polylines || [], hatches: options.hatches || [] },
+      options.scaleToM || 1.0,
+      geomBox,
+      { excludedZones: [], sheetFrameBoxes: [] }
+    );
+    const groups = new Map<
+      string,
+      {
+        mark: string;
+        widthMm: number;
+        depthMm: number;
+        coords: [number, number][];
+        layers: Set<string>;
+      }
+    >();
+    for (const c of cols) {
+      const wMm = Math.round(c.widthMm / 10) * 10;
+      const dMm = Math.round(c.depthMm / 10) * 10;
+      const key = c.isLShaped ? 'L-SHAPE' : `${wMm}x${dMm}`;
+      const mark = c.isLShaped ? 'COL L-SHAPE' : `COL ${wMm}×${dMm}`;
+      const cx = (c.bbox.min_x + c.bbox.max_x) * 0.5;
+      const cy = (c.bbox.min_y + c.bbox.max_y) * 0.5;
+      const g = groups.get(key) || {
+        mark,
+        widthMm: wMm,
+        depthMm: dMm,
+        coords: [],
+        layers: new Set<string>(),
+      };
+      g.coords.push([cx, cy]);
+      g.layers.add(c.layer);
+      groups.set(key, g);
+    }
+    for (const g of groups.values()) {
+      results.push({
+        mark: g.mark,
+        category: 'column',
+        countOnLayout: g.coords.length,
+        layers: Array.from(g.layers),
+        suggestedWidthMm: g.widthMm,
+        suggestedDepthMm: g.depthMm,
+        sizeSource: 'geometry',
+        isVerifiedInLegend: true,
+        textCoords: g.coords,
+        avgHeight: 0.25,
+        detectedGeometry: null,
+      });
+    }
   }
 
   // Sort by natural alphanumeric order (e.g. B1-1, B2-5, B3-6, B4-10, B5-100)

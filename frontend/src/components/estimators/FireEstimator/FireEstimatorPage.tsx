@@ -21,7 +21,11 @@ import {
 import { calculateFireTakeoff } from './fireMath';
 import { cropRawDataToSheet } from '../../SheetSelectorModal';
 import { CadEstimatorCanvas, WorldBBox } from '../shared/CadEstimatorCanvas';
-import { analyzeCadLayers, inferFireFromCad } from '../shared/cadLayerInference';
+import {
+  analyzeCadLayers,
+  inferFireFromCad,
+  MepMeasurementMode,
+} from '../shared/cadLayerInference';
 import { EstimatorWorkstationShell } from '../shared/EstimatorWorkstationShell';
 
 interface FireEstimatorPageProps {
@@ -95,6 +99,9 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
     () => savedState.roleOverrides || {}
   );
   const [scanBox, setScanBox] = useState<WorldBBox | null>(() => savedState.scanBox || null);
+  const [measurementMode, setMeasurementMode] = useState<MepMeasurementMode>(
+    () => savedState.measurementMode || 'measured'
+  );
   const [lastScanNote, setLastScanNote] = useState<string>('');
 
   const [highlightedLayers, setHighlightedLayers] = useState<string[]>([]);
@@ -130,6 +137,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
         items,
         roleOverrides,
         scanBox,
+        measurementMode,
         notes,
         summary,
         updatedAt: new Date().toISOString(),
@@ -142,6 +150,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
       setItems(target.items || []);
       setRoleOverrides(target.roleOverrides || {});
       setScanBox(target.scanBox || null);
+      setMeasurementMode(target.measurementMode || 'measured');
       setNotes(target.notes || '');
     } else {
       setScanBox(null);
@@ -153,6 +162,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
       if (nextRaw) {
         const res = inferFireFromCad(nextRaw, null, roleOverrides);
         setItems(res.items);
+        setMeasurementMode(res.measurementMode);
         if (Object.keys(res.paramPatch).length > 0) {
           setParams((prev) => ({ ...prev, ...res.paramPatch }));
         }
@@ -174,6 +184,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
         boxOverride !== undefined ? boxOverride : scanBox,
         overridesOverride || roleOverrides
       );
+      setMeasurementMode(res.measurementMode);
       if (res.items.length > 0) setItems(res.items);
       if (Object.keys(res.paramPatch).length > 0) {
         setParams((prev) => ({ ...prev, ...res.paramPatch }));
@@ -222,6 +233,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
           items,
           roleOverrides,
           scanBox,
+          measurementMode,
           notes,
           summary,
           updatedAt: new Date().toISOString(),
@@ -242,6 +254,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
           items,
           roleOverrides,
           scanBox,
+          measurementMode,
           notes,
           summary,
         },
@@ -259,6 +272,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
           items,
           roleOverrides,
           scanBox,
+          measurementMode,
           summary,
           by_sheet: updatedBySheet,
           versions: nextVersions,
@@ -437,7 +451,18 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
               <div className="p-3.5 rounded-xl bg-zinc-900/70 border border-white/[0.08] space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                   <div className="min-w-0">
-                    <h2 className="text-xs font-medium text-zinc-100">Fire fighting layer & coverage scan</h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-xs font-medium text-zinc-100">Fire fighting layer & coverage scan</h2>
+                      <span
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                          measurementMode === 'parametric_allowance'
+                            ? 'bg-amber-400/15 text-amber-300 border-amber-400/30'
+                            : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                        }`}
+                      >
+                        {measurementMode === 'parametric_allowance' ? 'Parametric allowance' : 'Measured from CAD'}
+                      </span>
+                    </div>
                     <p className="text-[11px] text-zinc-400 mt-0.5">
                       Detects sprinkler heads, FHR/hydrant tags, and MS pipe runs; sizes NBC Part 4 grid from floor footprint when layers are architectural
                     </p>
@@ -473,6 +498,19 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
                     </button>
                   </div>
                 </div>
+                {measurementMode === 'parametric_allowance' && (
+                  <div className="flex items-start gap-2.5 text-[11px] text-amber-200 bg-amber-400/10 border border-amber-400/30 rounded-lg px-3 py-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <div className="font-medium text-amber-300">
+                        No MEP Layers Found — Parametric Allowance Mode
+                      </div>
+                      <p className="text-amber-200/80 mt-0.5">
+                        No dedicated fire-protection pipe layers or apparatus callouts exist on this sheet (0.0 m CAD-measured piping). Apparatus & pipe lengths use editable NBC Part 4 allowances until fire layers are mapped below.
+                      </p>
+                    </div>
+                  </div>
+                )}
                 {lastScanNote && (
                   <div className="text-[11px] text-zinc-300 bg-zinc-950/80 border border-white/[0.06] rounded-lg px-3 py-2 tabular-nums">
                     {lastScanNote}
@@ -768,6 +806,15 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
                     <span className="text-xs font-medium text-zinc-200">Fire protection BOQ</span>
                     <span className="ml-2 text-[10px] font-mono text-amber-300 bg-amber-400/10 border border-amber-400/20 px-1.5 py-0.5 rounded">
                       {activeSheetName}
+                    </span>
+                    <span
+                      className={`ml-1.5 text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                        measurementMode === 'parametric_allowance'
+                          ? 'bg-amber-400/15 text-amber-300 border-amber-400/30'
+                          : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                      }`}
+                    >
+                      {measurementMode === 'parametric_allowance' ? 'Parametric' : 'Measured'}
                     </span>
                   </div>
                   <span className="text-xs font-semibold text-amber-400 tabular-nums">

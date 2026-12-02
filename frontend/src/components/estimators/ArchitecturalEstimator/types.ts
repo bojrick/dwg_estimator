@@ -40,8 +40,58 @@ export interface ExcludedVoidPolygon {
   label: string;
   kind: 'lift' | 'cutout';
   areaM2: number;
+  perimeterM?: number;
+  shaftPlasterM2?: number;
   boundaryPolygon: [number, number][];
   bbox: { min_x: number; min_y: number; max_x: number; max_y: number };
+}
+
+export interface DetectedColumnGeometry {
+  id: string;
+  pts: [number, number][];
+  bbox: { min_x: number; min_y: number; max_x: number; max_y: number };
+  widthMm: number;
+  depthMm: number;
+  isLShaped: boolean;
+  areaM2: number;
+  perimeterM: number;
+  volumeM3: number;
+  shutteringM2: number;
+  layer: string;
+}
+
+export interface DetectedSunkSlab {
+  id: string;
+  kind: 'toilet' | 'wash' | 'balcony' | 'wet';
+  pts: [number, number][];
+  bbox: { min_x: number; min_y: number; max_x: number; max_y: number };
+  areaM2: number;
+  depthMm: number;
+  cobaVolumeM3: number;
+  layer: string;
+}
+
+export interface DetectedProjectionRibbon {
+  id: string;
+  x1: number;
+  y1: number;
+  x2: number;
+  y2: number;
+  lengthM: number;
+  widthM: number;
+  areaM2: number;
+  layer: string;
+}
+
+export interface DetectedStaircaseCore {
+  id: string;
+  bbox: { min_x: number; min_y: number; max_x: number; max_y: number };
+  areaM2: number;
+  treadCount: number;
+  riserCount: number;
+  flightWidthM: number;
+  railingLengthM: number;
+  treadLines: { x1: number; y1: number; x2: number; y2: number }[];
 }
 
 export interface OpeningDefinition {
@@ -62,6 +112,7 @@ export interface OpeningDefinition {
 export interface ArchitecturalParameters {
   floorHeightM: number;
   beamDepthM?: number;
+  heightSourceNote?: string;
   extWallLengthM: number;
   intWallLengthM: number;
   extWallThicknessM: number;
@@ -167,7 +218,33 @@ export interface SheetEstimateRecord {
     kind: 'ext_wall' | 'int_wall' | 'parapet' | 'railing';
     layer: string;
   }[];
+  excludedVoids?: ExcludedVoidPolygon[];
+  columns?: DetectedColumnGeometry[];
+  sunkSlabs?: DetectedSunkSlab[];
+  projections?: DetectedProjectionRibbon[];
+  staircases?: DetectedStaircaseCore[];
+  floorMultiplier?: number;
   lastScanNote?: string;
+}
+
+export interface BuildingFloorLevel {
+  label: string;
+  elevationM: number;
+  storeyHeightM: number;
+  clearHeightM: number;
+  kind: 'plinth' | 'typical' | 'terrace' | 'roof';
+}
+
+export interface BuildingStackProfile {
+  sourceSheetId?: string;
+  sourceSheetName: string;
+  plinthHeightM: number;
+  typicalStoreyHeightM: number;
+  beamDepthM: number;
+  clearTypicalHeightM: number;
+  clearPlinthHeightM: number;
+  totalUpperFloors: number;
+  levels: BuildingFloorLevel[];
 }
 
 export interface EstimateVersion {

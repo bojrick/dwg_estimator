@@ -1,7 +1,15 @@
 import { describe, expect, test } from 'vitest';
-import { inferArchitecturalFromCad, analyzeCadLayers } from '../shared/cadLayerInference';
+import {
+  inferArchitecturalFromCad,
+  analyzeCadLayers,
+  extractBuildingStackFromSection,
+  computeBuildingStackRollup,
+  inferPlumbingFromCad,
+  inferElectricalFromCad,
+  inferFireFromCad,
+} from '../shared/cadLayerInference';
 import { calculateArchTakeoff } from '../ArchitecturalEstimator/archMath';
-import type { ArchitecturalParameters } from '../ArchitecturalEstimator/types';
+import type { ArchitecturalParameters, SheetEstimateRecord } from '../ArchitecturalEstimator/types';
 import { loadCadFixture } from './fixtures/loadFixture';
 
 const DEFAULT_ARCH_PARAMS: ArchitecturalParameters = {
@@ -321,5 +329,104 @@ describe('Plan #21 Golden QTO Benchmark Suite', () => {
     const parking = s5.inf.rooms.filter((r) => /parking/i.test(r.name));
     expect(parking.length).toBe(1);
     expect((parking[0]?.holes || []).length).toBeGreaterThanOrEqual(10);
+  });
+
+  test('[Issue #6] Sheet #3 extracts 74 S-COL columns, ~40 sunk boxes, 32 chajja ribbons, 2 staircase cores & shaft plaster', () => {
+    const cols = s3.inf.columns || [];
+    const colArea = cols.reduce((a, c) => a + c.areaM2, 0);
+    expect(cols.length).toBe(74);
+    expect(colArea).toBeGreaterThanOrEqual(17.8);
+    expect(colArea).toBeLessThanOrEqual(18.9);
+
+    const sunk = s3.inf.sunkSlabs || [];
+    const sunkArea = sunk.reduce((a, s) => a + s.areaM2, 0);
+    expect(sunk.length).toBeGreaterThanOrEqual(39);
+    expect(sunk.length).toBeLessThanOrEqual(42);
+    expect(sunkArea).toBeGreaterThanOrEqual(98);
+    expect(sunkArea).toBeLessThanOrEqual(106);
+
+    const projs = s3.inf.projections || [];
+    const projRun = projs.reduce((a, p) => a + p.lengthM, 0);
+    const projArea = projs.reduce((a, p) => a + p.areaM2, 0);
+    expect(projs.length).toBe(32);
+    expect(projRun).toBeGreaterThanOrEqual(72);
+    expect(projRun).toBeLessThanOrEqual(76);
+    expect(projArea).toBeGreaterThanOrEqual(25);
+
+    const stairs = s3.inf.staircases || [];
+    expect(stairs.length).toBe(2);
+
+    const lifts = (s3.inf.excludedVoids || []).filter((v) => v.kind === 'lift');
+    expect(lifts.length).toBe(2);
+    expect(lifts.every((v) => (v.perimeterM || 0) > 0 && (v.shaftPlasterM2 || 0) > 0)).toBe(true);
+  });
+
+  test('[Issue #7] Section - BB synthesizes 3.80m plinth, 3.00m storey, 0.45m beam depth (2.55m clear) across 5 upper floors & stack rollup', () => {
+    const stack = extractBuildingStackFromSection(
+      sheet6Raw,
+      sheet6Raw.active_sheet?.name || 'SECTION - BB (BLOCK :- A +B)',
+      sheet6Raw.active_sheet?.id
+    );
+    expect(stack).not.toBeNull();
+    expect(stack!.plinthHeightM).toBeCloseTo(3.8, 2);
+    expect(stack!.typicalStoreyHeightM).toBeCloseTo(3.0, 2);
+    expect(stack!.beamDepthM).toBeCloseTo(0.45, 2);
+    expect(stack!.clearTypicalHeightM).toBeCloseTo(2.55, 2);
+    expect(stack!.clearPlinthHeightM).toBeCloseTo(3.35, 2);
+    expect(stack!.totalUpperFloors).toBe(5);
+    expect(stack!.levels.length).toBeGreaterThanOrEqual(7);
+
+    const gParams: ArchitecturalParameters = {
+      ...s5.params,
+      floorHeightM: stack!.plinthHeightM,
+      beamDepthM: stack!.beamDepthM,
+    };
+    const gTakeoff = calculateArchTakeoff(gParams, s5.inf.rooms, s5.inf.openings);
+    const records: SheetEstimateRecord[] = [
+      {
+        sheetId: 'sheet_19',
+        sheetName: 'GROUND FLOOR WORKING PLAN (BLOCK - A + B)',
+        updatedAt: '',
+        parameters: gParams,
+        rooms: s5.inf.rooms,
+        openings: s5.inf.openings,
+        summary: gTakeoff,
+        floorMultiplier: 1,
+      },
+      {
+        sheetId: 'sheet_14',
+        sheetName: 'TYPICAL FLOOR WORKING PLAN (BLOCK - A + B)',
+        updatedAt: '',
+        parameters: s3.params,
+        rooms: s3.inf.rooms,
+        openings: s3.inf.openings,
+        summary: s3.takeoff,
+        floorMultiplier: stack!.totalUpperFloors,
+      },
+    ];
+    const rollup = computeBuildingStackRollup(records);
+    expect(rollup.totalFloorsCount).toBe(6);
+    expect(rollup.masonryM3).toBeCloseTo(
+      gTakeoff.totalMasonryVolumeM3 + s3.takeoff.totalMasonryVolumeM3 * 5,
+      1
+    );
+    expect(rollup.flooringM2).toBeCloseTo(
+      gTakeoff.totalFlooringAreaM2 + s3.takeoff.totalFlooringAreaM2 * 5,
+      1
+    );
+  });
+
+  test('[Issue #8] Plan #21 Sheet #3 MEP estimators enter parametric_allowance mode with zero ms pipe hijacking', () => {
+    const plumb = inferPlumbingFromCad(sheet3Raw, null, {});
+    expect(plumb.measurementMode).toBe('parametric_allowance');
+    expect(plumb.measuredPipeM).toBe(0);
+
+    const elec = inferElectricalFromCad(sheet3Raw, null, {});
+    expect(elec.measurementMode).toBe('parametric_allowance');
+    expect(elec.measuredConduitM).toBe(0);
+
+    const fire = inferFireFromCad(sheet3Raw, null, {});
+    expect(fire.measurementMode).toBe('parametric_allowance');
+    expect(fire.measuredPipeM).toBe(0);
   });
 });

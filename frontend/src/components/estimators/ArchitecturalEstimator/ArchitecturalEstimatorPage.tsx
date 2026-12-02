@@ -20,13 +20,17 @@ import {
   ArchitecturalParameters,
   RoomDefinition,
   ExcludedVoidPolygon,
+  DetectedColumnGeometry,
+  DetectedSunkSlab,
+  DetectedProjectionRibbon,
+  DetectedStaircaseCore,
   OpeningDefinition,
   FloorFinishType,
   BlockType,
   OpeningType,
   SheetEstimateRecord,
   EstimateVersion,
-  OpeningScheduleRow,
+  BuildingStackProfile,
 } from './types';
 import { calculateArchTakeoff } from './archMath';
 import { cropRawDataToSheet } from '../../SheetSelectorModal';
@@ -36,6 +40,9 @@ import {
   inferArchitecturalFromCad,
   pointInPoly,
   traceWallBoundaryEnclosure,
+  synthesizeBuildingStack,
+  inferFloorMultiplierForSheet,
+  computeBuildingStackRollup,
   SheetViewClassification,
   DetectedWallSegment,
 } from '../shared/cadLayerInference';
@@ -163,8 +170,57 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
   const [forceFloorPlan, setForceFloorPlan] = useState<boolean>(false);
   const [wallSegments, setWallSegments] = useState<DetectedWallSegment[]>([]);
   const [excludedVoids, setExcludedVoids] = useState<ExcludedVoidPolygon[]>([]);
-  const [wallOverlayOverride, setWallOverlayOverride] = useState<boolean | null>(null);
-  const showWallOverlay = wallOverlayOverride !== null ? wallOverlayOverride : step === 'scope';
+  const [columns, setColumns] = useState<DetectedColumnGeometry[]>([]);
+  const [sunkSlabs, setSunkSlabs] = useState<DetectedSunkSlab[]>([]);
+  const [projections, setProjections] = useState<DetectedProjectionRibbon[]>([]);
+  const [staircases, setStaircases] = useState<DetectedStaircaseCore[]>([]);
+  type OverlayKey =
+    | 'rooms'
+    | 'walls'
+    | 'parapetRailings'
+    | 'openings'
+    | 'columns'
+    | 'stairs'
+    | 'sunkSlabs'
+    | 'projections'
+    | 'voids';
+  const [overlayOverride, setOverlayOverride] = useState<Partial<Record<OverlayKey, boolean>>>({});
+  const [hoveredOverlayKey, setHoveredOverlayKey] = useState<OverlayKey | null>(null);
+  const [hoveredRoomId, setHoveredRoomId] = useState<string | null>(null);
+
+  const overlayVisibility = useMemo<Record<OverlayKey, boolean>>(() => {
+    const isScope = step === 'scope';
+    const isOpeningsTab = step === 'elements' && elementSubTab === 'openings';
+    return {
+      rooms: overlayOverride.rooms ?? true,
+      walls: overlayOverride.walls ?? isScope,
+      parapetRailings: overlayOverride.parapetRailings ?? isScope,
+      openings: overlayOverride.openings ?? isOpeningsTab,
+      columns: overlayOverride.columns ?? isScope,
+      stairs: overlayOverride.stairs ?? isScope,
+      sunkSlabs: overlayOverride.sunkSlabs ?? isScope,
+      projections: overlayOverride.projections ?? isScope,
+      voids: overlayOverride.voids ?? true,
+    };
+  }, [overlayOverride, step, elementSubTab]);
+
+  const showWallOverlay = overlayVisibility.walls || overlayVisibility.parapetRailings;
+  const showComponentsOverlay =
+    overlayVisibility.columns ||
+    overlayVisibility.stairs ||
+    overlayVisibility.sunkSlabs ||
+    overlayVisibility.projections ||
+    overlayVisibility.voids;
+
+  const toggleOverlayKey = (key: OverlayKey) =>
+    setOverlayOverride((prev) => ({ ...prev, [key]: !overlayVisibility[key] }));
+
+  const toggleOverlayGroup = (keys: OverlayKey[], targetState: boolean) =>
+    setOverlayOverride((prev) => {
+      const next = { ...prev };
+      for (const k of keys) next[k] = targetState;
+      return next;
+    });
 
   // Interactive CAD canvas states
   const [highlightedLayers, setHighlightedLayers] = useState<string[]>([]);
@@ -190,6 +246,34 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
   const [isSaving, setIsSaving] = useState(false);
 
   const masterRawData = useMemo(() => fullRawData || rawData || null, [fullRawData, rawData]);
+  const buildingStack = useMemo<BuildingStackProfile | null>(
+    () => synthesizeBuildingStack(masterRawData, sheets, cropRawDataToSheet),
+    [masterRawData, sheets]
+  );
+  const allSheetNames = useMemo(
+    () => sheets.map((s) => String(s?.name || s?.title || '')).filter(Boolean),
+    [sheets]
+  );
+  const [floorMultiplier, setFloorMultiplier] = useState<number>(
+    () =>
+      initialSheetRecord?.floorMultiplier ??
+      inferFloorMultiplierForSheet(activeSheetName, allSheetNames, buildingStack)
+  );
+  const applyStackHeightsToPatch = useCallback(
+    (patch: Partial<ArchitecturalParameters>, sheetName: string, isFloorPlan: boolean) => {
+      if (!isFloorPlan || !buildingStack) return patch;
+      const isGroundOrPlinth = /\b(ground|plinth|stilt|parking)\b/i.test(sheetName);
+      return {
+        ...patch,
+        floorHeightM: isGroundOrPlinth
+          ? buildingStack.plinthHeightM
+          : buildingStack.typicalStoreyHeightM,
+        beamDepthM: buildingStack.beamDepthM,
+        heightSourceNote: `From ${buildingStack.sourceSheetName}`,
+      };
+    },
+    [buildingStack]
+  );
   const activeRaw = useMemo(() => {
     if (!masterRawData) return null;
     if (!activeSheet || activeSheetId === 'all') return masterRawData;
@@ -228,15 +312,33 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       setOpenings(res.openings);
       setWallSegments(res.wallSegments || []);
       setExcludedVoids(res.excludedVoids || []);
+      setColumns(res.columns || []);
+      setSunkSlabs(res.sunkSlabs || []);
+      setProjections(res.projections || []);
+      setStaircases(res.staircases || []);
+      const isFloorPlan = res.viewType === 'floor_plan' || force;
+      const patched = applyStackHeightsToPatch(res.paramPatch, activeSheetName, isFloorPlan);
+      setFloorMultiplier(
+        inferFloorMultiplierForSheet(activeSheetName, allSheetNames, buildingStack)
+      );
       if (res.viewType !== 'floor_plan' && !force) {
-        setParams((prev) => ({ ...DEFAULT_PARAMS, currency: prev.currency, ...res.paramPatch }));
-      } else if (Object.keys(res.paramPatch).length > 0) {
-        setParams((prev) => ({ ...prev, ...res.paramPatch }));
+        setParams((prev) => ({ ...DEFAULT_PARAMS, currency: prev.currency, ...patched }));
+      } else if (Object.keys(patched).length > 0) {
+        setParams((prev) => ({ ...prev, ...patched }));
       }
       setLastScanNote(res.summaryNote);
       if (!silent) showToast(res.summaryNote);
     },
-    [scanBox, roleOverrides, forceFloorPlan, showToast]
+    [
+      scanBox,
+      roleOverrides,
+      forceFloorPlan,
+      showToast,
+      activeSheetName,
+      allSheetNames,
+      buildingStack,
+      applyStackHeightsToPatch,
+    ]
   );
 
   // Auto-infer on initial mount if current sheet has no saved rooms/openings
@@ -265,9 +367,33 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       summary,
       notes,
       wallSegments,
+      excludedVoids,
+      columns,
+      sunkSlabs,
+      projections,
+      staircases,
+      floorMultiplier,
       lastScanNote,
     }),
-    [activeSheetId, activeSheetName, params, rooms, openings, roleOverrides, scanBox, summary, notes, wallSegments, lastScanNote]
+    [
+      activeSheetId,
+      activeSheetName,
+      params,
+      rooms,
+      openings,
+      roleOverrides,
+      scanBox,
+      summary,
+      notes,
+      wallSegments,
+      excludedVoids,
+      columns,
+      sunkSlabs,
+      projections,
+      staircases,
+      floorMultiplier,
+      lastScanNote,
+    ]
   );
 
   const handleSelectSheet = (nextSheetId: string) => {
@@ -290,7 +416,15 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       setLastScanNote(existing.lastScanNote || '');
       setSheetViewInfo(null);
       setWallSegments(existing.wallSegments || []);
-      setExcludedVoids([]);
+      setExcludedVoids(existing.excludedVoids || []);
+      setColumns(existing.columns || []);
+      setSunkSlabs(existing.sunkSlabs || []);
+      setProjections(existing.projections || []);
+      setStaircases(existing.staircases || []);
+      setFloorMultiplier(
+        existing.floorMultiplier ??
+          inferFloorMultiplierForSheet(existing.sheetName, allSheetNames, buildingStack)
+      );
       showToast(`Loaded estimate for ${existing.sheetName}`);
     } else if (masterRawData) {
       const nextSheet = sheets.find((s) => s.id === nextSheetId);
@@ -312,13 +446,26 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       setOpenings(res.openings);
       setWallSegments(res.wallSegments || []);
       setExcludedVoids(res.excludedVoids || []);
-      setParams((prev) => ({ ...DEFAULT_PARAMS, currency: prev.currency, ...res.paramPatch }));
+      setColumns(res.columns || []);
+      setSunkSlabs(res.sunkSlabs || []);
+      setProjections(res.projections || []);
+      setStaircases(res.staircases || []);
+      const nextSheetName = nextSheet?.name || 'sheet';
+      const patched = applyStackHeightsToPatch(
+        res.paramPatch,
+        nextSheetName,
+        res.viewType === 'floor_plan'
+      );
+      setFloorMultiplier(
+        inferFloorMultiplierForSheet(nextSheetName, allSheetNames, buildingStack)
+      );
+      setParams((prev) => ({ ...DEFAULT_PARAMS, currency: prev.currency, ...patched }));
       setLastScanNote(res.summaryNote);
       showToast(`Scanned ${nextSheet?.name || 'sheet'}: ${res.summaryNote}`);
     }
   };
 
-  // Combined multi-sheet report aggregation
+  // Combined multi-sheet report aggregation (weighted by floorMultiplier)
   const allSheetRecords = useMemo<SheetEstimateRecord[]>(() => {
     const mergedMap: Record<string, SheetEstimateRecord> = {
       ...bySheet,
@@ -329,77 +476,20 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
     );
   }, [bySheet, activeSheetId, currentSheetRecord]);
 
-  const combinedReport = useMemo(() => {
-    let masonryM3 = 0;
-    let blocksCount = 0;
-    let flooringM2 = 0;
-    let intPlasterM2 = 0;
-    let extPlasterM2 = 0;
-    let skirtingM = 0;
-    let totalCost = 0;
-    const openingMap = new Map<string, OpeningScheduleRow>();
-    const orderMap = new Map<
-      string,
-      { item: string; orderQuantity: number; commercialUnit: string; estimatedCost: number }
-    >();
-
-    for (const rec of allSheetRecords) {
-      const s = rec.summary || calculateArchTakeoff(rec.parameters, rec.rooms, rec.openings);
-      masonryM3 += s.totalMasonryVolumeM3 || 0;
-      blocksCount += s.totalBlocksRequired || 0;
-      flooringM2 += s.totalFlooringAreaM2 || 0;
-      intPlasterM2 += s.internalPlasterAreaM2 || 0;
-      extPlasterM2 += s.externalPlasterAreaM2 || 0;
-      skirtingM += s.totalSkirtingLengthM || 0;
-      totalCost += s.totalCost || 0;
-
-      for (const op of s.openingSchedule || []) {
-        const key = `${op.mark}_${op.sizeLabel}`;
-        const cur = openingMap.get(key);
-        if (cur) {
-          cur.count += op.count;
-          cur.totalAreaM2 = Math.round((cur.totalAreaM2 + op.totalAreaM2) * 100) / 100;
-          cur.amount += op.amount;
-        } else {
-          openingMap.set(key, { ...op });
-        }
-      }
-
-      for (const ord of s.orderQuantities || []) {
-        const cur = orderMap.get(ord.id);
-        if (cur) {
-          cur.orderQuantity = Math.round((cur.orderQuantity + ord.orderQuantity) * 10) / 10;
-          cur.estimatedCost += ord.estimatedCost;
-        } else {
-          orderMap.set(ord.id, {
-            item: ord.item,
-            orderQuantity: ord.orderQuantity,
-            commercialUnit: ord.commercialUnit,
-            estimatedCost: ord.estimatedCost,
-          });
-        }
-      }
-    }
-
-    return {
-      sheetCount: allSheetRecords.length,
-      masonryM3: Math.round(masonryM3 * 100) / 100,
-      blocksCount,
-      flooringM2: Math.round(flooringM2 * 100) / 100,
-      intPlasterM2: Math.round(intPlasterM2 * 100) / 100,
-      extPlasterM2: Math.round(extPlasterM2 * 100) / 100,
-      skirtingM: Math.round(skirtingM * 100) / 100,
-      totalCost: Math.round(totalCost),
-      openings: Array.from(openingMap.values()),
-      orders: Array.from(orderMap.values()),
-    };
-  }, [allSheetRecords]);
+  const combinedReport = useMemo(
+    () => computeBuildingStackRollup(allSheetRecords),
+    [allSheetRecords]
+  );
 
   const updateParam = <K extends keyof ArchitecturalParameters>(
     key: K,
     val: ArchitecturalParameters[K]
   ) => {
-    setParams((prev) => ({ ...prev, [key]: val }));
+    setParams((prev) => ({
+      ...prev,
+      [key]: val,
+      ...(key === 'floorHeightM' || key === 'beamDepthM' ? { heightSourceNote: undefined } : {}),
+    }));
   };
 
   const handleRoleChange = (layerName: string, newRole: string) => {
@@ -479,17 +569,21 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
     const rows: string[][] = [];
     if (combined) {
       rows.push(['Combined Multi-Sheet Architectural BOQ', plan?.title || plan?.name || 'Plan']);
-      rows.push(['Sheets Included', allSheetRecords.map((r) => r.sheetName).join(' + ')]);
+      rows.push([
+        'Sheets Included',
+        combinedReport.sheetRows.map((r) => `${r.sheetName} (×${r.floorMultiplier})`).join(' + '),
+      ]);
       rows.push([]);
-      rows.push(['Sheet Name', 'Rooms', 'Masonry (m3)', 'Flooring (m2)', 'Cost', 'Estimator Notes']);
-      for (const rec of allSheetRecords) {
+      rows.push(['Sheet Name', 'Floors (×N)', 'Floor Ht (m)', 'Clear Ht (m)', 'Masonry (m3)', 'Flooring (m2)', 'Cost']);
+      for (const row of combinedReport.sheetRows) {
         rows.push([
-          rec.sheetName,
-          String(rec.rooms.filter((r) => r.included !== false).length),
-          rec.summary.totalMasonryVolumeM3.toFixed(2),
-          rec.summary.totalFlooringAreaM2.toFixed(2),
-          String(rec.summary.totalCost),
-          rec.notes || '-',
+          row.sheetName,
+          String(row.floorMultiplier),
+          row.floorHeightM.toFixed(2),
+          row.clearHeightM.toFixed(2),
+          row.masonryM3.toFixed(2),
+          row.flooringM2.toFixed(2),
+          String(row.rolledUpCost),
         ]);
       }
       rows.push([]);
@@ -613,19 +707,28 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
     URL.revokeObjectURL(url);
   };
 
-  // Visual room + wall/railing overlay on CAD canvas + click-to-select/unselect
+  // Visual 9-component overlay on CAD canvas + hover/click highlight emphasis
   const renderRoomOverlay = useCallback(
     (
       ctx: CanvasRenderingContext2D,
       worldToScreen: (wx: number, wy: number) => [number, number],
       zoom = 1
     ) => {
-      if (showWallOverlay && wallSegments.length > 0) {
+      const alphaFor = (k: OverlayKey) =>
+        hoveredOverlayKey && hoveredOverlayKey !== k ? 0.22 : 1;
+      const emphWidth = (k: OverlayKey, base: number) =>
+        hoveredOverlayKey === k ? base + 1.2 : base;
+
+      if ((overlayVisibility.walls || overlayVisibility.parapetRailings) && wallSegments.length > 0) {
         const scaleToM = Number(activeRaw?.scale_to_m) || 1.0;
         const pxPerM = zoom / Math.max(scaleToM, 1e-5);
         ctx.save();
         ctx.lineCap = 'butt';
         for (const seg of wallSegments) {
+          const groupKey: OverlayKey =
+            seg.kind === 'railing' || seg.kind === 'parapet' ? 'parapetRailings' : 'walls';
+          if (!overlayVisibility[groupKey]) continue;
+          ctx.globalAlpha = alphaFor(groupKey);
           const [sx1, sy1] = worldToScreen(seg.x1, seg.y1);
           const [sx2, sy2] = worldToScreen(seg.x2, seg.y2);
           ctx.beginPath();
@@ -634,126 +737,241 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
           if (seg.kind === 'railing') {
             ctx.strokeStyle = 'rgba(52, 211, 153, 0.95)';
             ctx.setLineDash([6, 4]);
-            ctx.lineWidth = 2.4;
+            ctx.lineWidth = emphWidth('parapetRailings', 2.4);
           } else if (seg.kind === 'parapet') {
             ctx.strokeStyle = 'rgba(56, 189, 248, 0.9)';
             ctx.setLineDash([]);
-            ctx.lineWidth = Math.max(2.2, Math.min(8, (seg.thicknessMm / 1000) * pxPerM));
+            ctx.lineWidth = emphWidth(
+              'parapetRailings',
+              Math.max(2.2, Math.min(8, (seg.thicknessMm / 1000) * pxPerM))
+            );
           } else if (seg.kind === 'ext_wall') {
             ctx.strokeStyle = 'rgba(249, 115, 22, 0.9)';
             ctx.setLineDash([]);
-            ctx.lineWidth = Math.max(2.5, Math.min(11, (seg.thicknessMm / 1000) * pxPerM));
+            ctx.lineWidth = emphWidth(
+              'walls',
+              Math.max(2.5, Math.min(11, (seg.thicknessMm / 1000) * pxPerM))
+            );
           } else {
             ctx.strokeStyle = 'rgba(251, 191, 36, 0.85)';
             ctx.setLineDash([]);
-            ctx.lineWidth = Math.max(2, Math.min(9, (seg.thicknessMm / 1000) * pxPerM));
+            ctx.lineWidth = emphWidth(
+              'walls',
+              Math.max(2, Math.min(9, (seg.thicknessMm / 1000) * pxPerM))
+            );
           }
           ctx.stroke();
         }
         ctx.restore();
       }
 
-      for (const rm of rooms) {
-        const isSel = selectedRoomId === rm.id;
-        const isInc = rm.included !== false;
-
-        if (rm.boundaryPolygon && rm.boundaryPolygon.length >= 3) {
-          ctx.save();
+      if (overlayVisibility.sunkSlabs && sunkSlabs.length > 0) {
+        ctx.save();
+        ctx.globalAlpha = alphaFor('sunkSlabs');
+        for (const s of sunkSlabs) {
+          if (!s.pts || s.pts.length < 3) continue;
           ctx.beginPath();
-          rm.boundaryPolygon.forEach(([wx, wy], idx) => {
+          s.pts.forEach(([wx, wy], idx) => {
             const [sx, sy] = worldToScreen(wx, wy);
             if (idx === 0) ctx.moveTo(sx, sy);
             else ctx.lineTo(sx, sy);
           });
           ctx.closePath();
-
-          if (rm.holes && rm.holes.length > 0) {
-            for (const hole of rm.holes) {
-              if (hole.length < 3) continue;
-              hole.forEach(([hx, hy], idx) => {
-                const [sx, sy] = worldToScreen(hx, hy);
-                if (idx === 0) ctx.moveTo(sx, sy);
-                else ctx.lineTo(sx, sy);
-              });
-              ctx.closePath();
-            }
-          }
-
-          if (!isInc) {
-            ctx.strokeStyle = 'rgba(113, 113, 122, 0.45)';
-            ctx.setLineDash([4, 4]);
-            ctx.lineWidth = 1;
-            ctx.stroke();
-          } else if (isSel) {
-            ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
-            ctx.fill('evenodd');
-            ctx.strokeStyle = '#fbbf24';
-            ctx.lineWidth = 2;
-            ctx.stroke();
-          } else if (rm.isParapetEnclosed) {
-            ctx.fillStyle = 'rgba(14, 165, 233, 0.12)';
-            ctx.fill('evenodd');
-            ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
-            ctx.lineWidth = 1.4;
-            ctx.stroke();
-          } else if (rm.isVerified) {
-            ctx.fillStyle = 'rgba(16, 185, 129, 0.10)';
-            ctx.fill('evenodd');
-            ctx.strokeStyle = 'rgba(52, 211, 153, 0.70)';
-            ctx.lineWidth = 1.3;
-            ctx.stroke();
-          } else {
-            ctx.fillStyle = 'rgba(245, 158, 11, 0.08)';
-            ctx.fill('evenodd');
-            ctx.strokeStyle = 'rgba(251, 191, 36, 0.60)';
-            ctx.setLineDash([5, 3]);
-            ctx.lineWidth = 1.2;
-            ctx.stroke();
-          }
-          ctx.restore();
-          continue;
-        }
-
-        if (!rm.bbox) continue;
-        const [x1, y1] = worldToScreen(rm.bbox.min_x, rm.bbox.min_y);
-        const [x2, y2] = worldToScreen(rm.bbox.max_x, rm.bbox.max_y);
-        const rx = Math.min(x1, x2);
-        const ry = Math.min(y1, y2);
-        const rw = Math.abs(x2 - x1);
-        const rh = Math.abs(y2 - y1);
-        if (rw < 14 || rh < 10) continue;
-
-        ctx.save();
-        if (!isInc) {
-          ctx.strokeStyle = 'rgba(113, 113, 122, 0.5)';
-          ctx.setLineDash([4, 4]);
-          ctx.lineWidth = 1;
-          ctx.strokeRect(rx, ry, rw, rh);
-        } else if (isSel) {
-          ctx.fillStyle = 'rgba(245, 158, 11, 0.18)';
-          ctx.fillRect(rx, ry, rw, rh);
-          ctx.strokeStyle = '#fbbf24';
-          ctx.lineWidth = 2;
-          ctx.strokeRect(rx, ry, rw, rh);
-        } else if (rm.isVerified) {
-          ctx.fillStyle = 'rgba(16, 185, 129, 0.08)';
-          ctx.fillRect(rx, ry, rw, rh);
-          ctx.strokeStyle = 'rgba(52, 211, 153, 0.65)';
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(rx, ry, rw, rh);
-        } else {
-          ctx.fillStyle = 'rgba(245, 158, 11, 0.07)';
-          ctx.fillRect(rx, ry, rw, rh);
-          ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
-          ctx.setLineDash([5, 3]);
-          ctx.lineWidth = 1.2;
-          ctx.strokeRect(rx, ry, rw, rh);
+          ctx.fillStyle =
+            s.kind === 'balcony' ? 'rgba(56, 189, 248, 0.14)' : 'rgba(99, 102, 241, 0.18)';
+          ctx.fill();
+          ctx.strokeStyle =
+            s.kind === 'balcony' ? 'rgba(56, 189, 248, 0.72)' : 'rgba(129, 140, 248, 0.78)';
+          ctx.setLineDash([4, 3]);
+          ctx.lineWidth = emphWidth('sunkSlabs', 1.1);
+          ctx.stroke();
         }
         ctx.restore();
       }
 
-      if (excludedVoids.length > 0) {
+      if (overlayVisibility.columns && columns.length > 0) {
         ctx.save();
+        ctx.globalAlpha = alphaFor('columns');
+        for (const col of columns) {
+          if (!col.pts || col.pts.length < 3) continue;
+          ctx.beginPath();
+          col.pts.forEach(([wx, wy], idx) => {
+            const [sx, sy] = worldToScreen(wx, wy);
+            if (idx === 0) ctx.moveTo(sx, sy);
+            else ctx.lineTo(sx, sy);
+          });
+          ctx.closePath();
+          ctx.fillStyle = hoveredOverlayKey === 'columns' ? 'rgba(239, 68, 68, 0.48)' : 'rgba(239, 68, 68, 0.36)';
+          ctx.fill();
+          ctx.strokeStyle = 'rgba(248, 113, 113, 0.92)';
+          ctx.lineWidth = emphWidth('columns', 1.2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      if (overlayVisibility.projections && projections.length > 0) {
+        ctx.save();
+        ctx.globalAlpha = alphaFor('projections');
+        ctx.strokeStyle = 'rgba(245, 158, 11, 0.85)';
+        ctx.setLineDash([5, 3]);
+        ctx.lineWidth = emphWidth('projections', 2.2);
+        for (const pr of projections) {
+          const [sx1, sy1] = worldToScreen(pr.x1, pr.y1);
+          const [sx2, sy2] = worldToScreen(pr.x2, pr.y2);
+          ctx.beginPath();
+          ctx.moveTo(sx1, sy1);
+          ctx.lineTo(sx2, sy2);
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      if (overlayVisibility.stairs && staircases.length > 0) {
+        ctx.save();
+        ctx.globalAlpha = alphaFor('stairs');
+        ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
+        for (const st of staircases) {
+          ctx.strokeStyle = 'rgba(192, 132, 252, 0.75)';
+          ctx.lineWidth = emphWidth('stairs', 1.1);
+          ctx.setLineDash([]);
+          for (const tl of st.treadLines) {
+            const [sx1, sy1] = worldToScreen(tl.x1, tl.y1);
+            const [sx2, sy2] = worldToScreen(tl.x2, tl.y2);
+            ctx.beginPath();
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy2);
+            ctx.stroke();
+          }
+          const [bx1, by1] = worldToScreen(st.bbox.min_x, st.bbox.max_y);
+          const [bx2, by2] = worldToScreen(st.bbox.max_x, st.bbox.min_y);
+          const rx = Math.min(bx1, bx2);
+          const ry = Math.min(by1, by2);
+          const rw = Math.abs(bx2 - bx1);
+          const rh = Math.abs(by2 - by1);
+          if (rw >= 20 && rh >= 14) {
+            ctx.strokeStyle = 'rgba(167, 139, 250, 0.85)';
+            ctx.setLineDash([4, 3]);
+            ctx.lineWidth = emphWidth('stairs', 1.2);
+            ctx.strokeRect(rx, ry, rw, rh);
+            const tag = `STAIR · ${st.riserCount}R`;
+            const tw = ctx.measureText(tag).width + 8;
+            ctx.fillStyle = 'rgba(9, 9, 11, 0.85)';
+            ctx.fillRect(rx, ry - 14, tw, 13);
+            ctx.fillStyle = 'rgba(196, 181, 253, 0.95)';
+            ctx.fillText(tag, rx + 4, ry - 4);
+          }
+        }
+        ctx.restore();
+      }
+
+      if (overlayVisibility.rooms || selectedRoomId || hoveredRoomId) {
+        for (const rm of rooms) {
+          const isSel = selectedRoomId === rm.id || hoveredRoomId === rm.id;
+          if (!overlayVisibility.rooms && !isSel) continue;
+          const isInc = rm.included !== false;
+
+          if (rm.boundaryPolygon && rm.boundaryPolygon.length >= 3) {
+            ctx.save();
+            ctx.globalAlpha = isSel ? 1 : alphaFor('rooms');
+            ctx.beginPath();
+            rm.boundaryPolygon.forEach(([wx, wy], idx) => {
+              const [sx, sy] = worldToScreen(wx, wy);
+              if (idx === 0) ctx.moveTo(sx, sy);
+              else ctx.lineTo(sx, sy);
+            });
+            ctx.closePath();
+
+            if (rm.holes && rm.holes.length > 0) {
+              for (const hole of rm.holes) {
+                if (hole.length < 3) continue;
+                hole.forEach(([hx, hy], idx) => {
+                  const [sx, sy] = worldToScreen(hx, hy);
+                  if (idx === 0) ctx.moveTo(sx, sy);
+                  else ctx.lineTo(sx, sy);
+                });
+                ctx.closePath();
+              }
+            }
+
+            if (!isInc) {
+              ctx.strokeStyle = 'rgba(113, 113, 122, 0.45)';
+              ctx.setLineDash([4, 4]);
+              ctx.lineWidth = 1;
+              ctx.stroke();
+            } else if (isSel) {
+              ctx.fillStyle = 'rgba(245, 158, 11, 0.22)';
+              ctx.fill('evenodd');
+              ctx.strokeStyle = '#fbbf24';
+              ctx.lineWidth = 2;
+              ctx.stroke();
+            } else if (rm.isParapetEnclosed) {
+              ctx.fillStyle = 'rgba(14, 165, 233, 0.12)';
+              ctx.fill('evenodd');
+              ctx.strokeStyle = 'rgba(56, 189, 248, 0.75)';
+              ctx.lineWidth = emphWidth('rooms', 1.4);
+              ctx.stroke();
+            } else if (rm.isVerified) {
+              ctx.fillStyle = 'rgba(16, 185, 129, 0.10)';
+              ctx.fill('evenodd');
+              ctx.strokeStyle = 'rgba(52, 211, 153, 0.70)';
+              ctx.lineWidth = emphWidth('rooms', 1.3);
+              ctx.stroke();
+            } else {
+              ctx.fillStyle = 'rgba(245, 158, 11, 0.08)';
+              ctx.fill('evenodd');
+              ctx.strokeStyle = 'rgba(251, 191, 36, 0.60)';
+              ctx.setLineDash([5, 3]);
+              ctx.lineWidth = emphWidth('rooms', 1.2);
+              ctx.stroke();
+            }
+            ctx.restore();
+            continue;
+          }
+
+          if (!rm.bbox) continue;
+          const [x1, y1] = worldToScreen(rm.bbox.min_x, rm.bbox.min_y);
+          const [x2, y2] = worldToScreen(rm.bbox.max_x, rm.bbox.max_y);
+          const rx = Math.min(x1, x2);
+          const ry = Math.min(y1, y2);
+          const rw = Math.abs(x2 - x1);
+          const rh = Math.abs(y2 - y1);
+          if (rw < 14 || rh < 10) continue;
+
+          ctx.save();
+          ctx.globalAlpha = isSel ? 1 : alphaFor('rooms');
+          if (!isInc) {
+            ctx.strokeStyle = 'rgba(113, 113, 122, 0.5)';
+            ctx.setLineDash([4, 4]);
+            ctx.lineWidth = 1;
+            ctx.strokeRect(rx, ry, rw, rh);
+          } else if (isSel) {
+            ctx.fillStyle = 'rgba(245, 158, 11, 0.18)';
+            ctx.fillRect(rx, ry, rw, rh);
+            ctx.strokeStyle = '#fbbf24';
+            ctx.lineWidth = 2;
+            ctx.strokeRect(rx, ry, rw, rh);
+          } else if (rm.isVerified) {
+            ctx.fillStyle = 'rgba(16, 185, 129, 0.08)';
+            ctx.fillRect(rx, ry, rw, rh);
+            ctx.strokeStyle = 'rgba(52, 211, 153, 0.65)';
+            ctx.lineWidth = emphWidth('rooms', 1.2);
+            ctx.strokeRect(rx, ry, rw, rh);
+          } else {
+            ctx.fillStyle = 'rgba(245, 158, 11, 0.07)';
+            ctx.fillRect(rx, ry, rw, rh);
+            ctx.strokeStyle = 'rgba(251, 191, 36, 0.55)';
+            ctx.setLineDash([5, 3]);
+            ctx.lineWidth = emphWidth('rooms', 1.2);
+            ctx.strokeRect(rx, ry, rw, rh);
+          }
+          ctx.restore();
+        }
+      }
+
+      if (overlayVisibility.voids && excludedVoids.length > 0) {
+        ctx.save();
+        ctx.globalAlpha = alphaFor('voids');
         ctx.font = '600 9px ui-monospace, SFMono-Regular, Menlo, monospace';
         for (const v of excludedVoids) {
           if (!v.boundaryPolygon || v.boundaryPolygon.length < 3) continue;
@@ -768,7 +986,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
           ctx.fill();
           ctx.strokeStyle = 'rgba(244, 63, 94, 0.55)';
           ctx.setLineDash([4, 4]);
-          ctx.lineWidth = 1.1;
+          ctx.lineWidth = emphWidth('voids', 1.1);
           ctx.stroke();
 
           const [x1, y1] = worldToScreen(v.bbox.min_x, v.bbox.max_y);
@@ -836,9 +1054,10 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       const activeOpeningMark =
         hoveredOpeningMark ||
         (openings.some((o) => o.mark === highlightedMark) ? highlightedMark : null);
-      const showAllOpeningOutlines = step === 'elements' && elementSubTab === 'openings';
+      const showAllOpeningOutlines = overlayVisibility.openings;
       if (showAllOpeningOutlines || activeOpeningMark) {
         ctx.save();
+        ctx.globalAlpha = activeOpeningMark ? 1 : alphaFor('openings');
         ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
         for (const op of openings) {
           if (op.included === false || !op.instances?.length) continue;
@@ -894,8 +1113,11 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                 ctx.fillText(pill, rx + 4, ry - 4);
               }
             } else {
-              ctx.strokeStyle = 'rgba(148, 163, 184, 0.35)';
-              ctx.lineWidth = 1;
+              ctx.strokeStyle =
+                hoveredOverlayKey === 'openings'
+                  ? strokeCol
+                  : 'rgba(148, 163, 184, 0.42)';
+              ctx.lineWidth = emphWidth('openings', 1);
               ctx.setLineDash([]);
               ctx.strokeRect(rx, ry, Math.max(rw, 2), Math.max(rh, 2));
             }
@@ -908,16 +1130,20 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       rooms,
       excludedVoids,
       selectedRoomId,
+      hoveredRoomId,
+      hoveredOverlayKey,
+      overlayVisibility,
       sheetViewInfo,
       forceFloorPlan,
       activeRaw,
-      showWallOverlay,
       wallSegments,
+      columns,
+      sunkSlabs,
+      projections,
+      staircases,
       openings,
       highlightedMark,
       hoveredOpeningMark,
-      step,
-      elementSubTab,
     ]
   );
 
@@ -1227,13 +1453,29 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                       </button>
                     )}
                     <button
-                      onClick={() => setWallOverlayOverride(!showWallOverlay)}
+                      onClick={() =>
+                        toggleOverlayGroup(['walls', 'parapetRailings'], !showWallOverlay)
+                      }
                       className={`inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs border transition-colors ${showWallOverlay
                         ? 'bg-zinc-800 text-zinc-100 border-amber-400/50'
                         : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border-white/[0.08]'
                         }`}
                     >
                       <span>Walls & railings</span>
+                    </button>
+                    <button
+                      onClick={() =>
+                        toggleOverlayGroup(
+                          ['columns', 'stairs', 'sunkSlabs', 'projections', 'voids'],
+                          !showComponentsOverlay
+                        )
+                      }
+                      className={`inline-flex items-center gap-1.5 min-h-[40px] sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs border transition-colors ${showComponentsOverlay
+                        ? 'bg-zinc-800 text-zinc-100 border-amber-400/50'
+                        : 'bg-zinc-900 hover:bg-zinc-800 text-zinc-300 border-white/[0.08]'
+                        }`}
+                    >
+                      <span>Components</span>
                     </button>
                     <button
                       onClick={() => runCadInference(activeRaw, scanBox, roleOverrides, false)}
@@ -1245,30 +1487,149 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                   </div>
                 </div>
 
-                {showWallOverlay && wallSegments.length > 0 && (
-                  <div className="flex flex-wrap items-center gap-3 text-[11px] text-zinc-300 tabular-nums pt-0.5">
-                    <span className="inline-flex items-center gap-1.5">
-                      <span className="w-2.5 h-1 rounded-full bg-amber-400" />
-                      Infill {Math.round((params.intWallThicknessM || 0.115) * 1000)}mm ({params.intWallLengthM.toFixed(1)}m)
+                {/* Multi-Component Interactive Highlight Inspector */}
+                <div className="pt-1 border-t border-white/[0.06] space-y-1.5">
+                  <div className="flex items-center justify-between text-[11px] text-zinc-400">
+                    <span>Canvas highlight inspector</span>
+                    <div className="flex items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleOverlayGroup(
+                            [
+                              'rooms',
+                              'walls',
+                              'parapetRailings',
+                              'openings',
+                              'columns',
+                              'stairs',
+                              'sunkSlabs',
+                              'projections',
+                              'voids',
+                            ],
+                            true
+                          )
+                        }
+                        className="hover:text-zinc-200 transition-colors"
+                      >
+                        All
+                      </button>
+                      <span className="text-zinc-700">·</span>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          toggleOverlayGroup(
+                            [
+                              'rooms',
+                              'walls',
+                              'parapetRailings',
+                              'openings',
+                              'columns',
+                              'stairs',
+                              'sunkSlabs',
+                              'projections',
+                              'voids',
+                            ],
+                            false
+                          )
+                        }
+                        className="hover:text-zinc-200 transition-colors"
+                      >
+                        None
+                      </button>
+                    </div>
+                  </div>
+                  <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                    {(
+                      [
+                        {
+                          key: 'rooms' as OverlayKey,
+                          label: `Rooms (${activeRoomsCount})`,
+                          swatch: 'bg-emerald-400',
+                          hasData: rooms.length > 0,
+                        },
+                        {
+                          key: 'walls' as OverlayKey,
+                          label: `Walls (${(params.extWallLengthM + params.intWallLengthM).toFixed(0)}m)`,
+                          swatch: 'bg-amber-400',
+                          hasData: wallSegments.some((s) => s.kind === 'ext_wall' || s.kind === 'int_wall'),
+                        },
+                        {
+                          key: 'parapetRailings' as OverlayKey,
+                          label: `Parapet & Rail (${((params.parapetWallLengthM ?? 0) + (params.railingLengthM ?? 0)).toFixed(0)}m)`,
+                          swatch: 'bg-sky-400',
+                          hasData: wallSegments.some((s) => s.kind === 'parapet' || s.kind === 'railing'),
+                        },
+                        {
+                          key: 'openings' as OverlayKey,
+                          label: `Openings (${summary.doorsCount + summary.windowsCount + summary.ventilatorsCount})`,
+                          swatch: 'bg-sky-300',
+                          hasData: openings.some((o) => (o.instances?.length || 0) > 0),
+                        },
+                        {
+                          key: 'columns' as OverlayKey,
+                          label: `Columns (${columns.length})`,
+                          swatch: 'bg-red-400',
+                          hasData: columns.length > 0,
+                        },
+                        {
+                          key: 'stairs' as OverlayKey,
+                          label: `Stairs (${staircases.length})`,
+                          swatch: 'bg-violet-400',
+                          hasData: staircases.length > 0,
+                        },
+                        {
+                          key: 'sunkSlabs' as OverlayKey,
+                          label: `Sunk (${sunkSlabs.length})`,
+                          swatch: 'bg-indigo-400',
+                          hasData: sunkSlabs.length > 0,
+                        },
+                        {
+                          key: 'projections' as OverlayKey,
+                          label: `Projections (${projections.length})`,
+                          swatch: 'bg-amber-500',
+                          hasData: projections.length > 0,
+                        },
+                        {
+                          key: 'voids' as OverlayKey,
+                          label: `Voids (${excludedVoids.length})`,
+                          swatch: 'bg-rose-400',
+                          hasData: excludedVoids.length > 0,
+                        },
+                      ]
+                    ).map((chip) => {
+                      const active = overlayVisibility[chip.key];
+                      return (
+                        <button
+                          key={chip.key}
+                          type="button"
+                          onClick={() => toggleOverlayKey(chip.key)}
+                          onMouseEnter={() => setHoveredOverlayKey(chip.key)}
+                          onMouseLeave={() =>
+                            setHoveredOverlayKey((prev) => (prev === chip.key ? null : prev))
+                          }
+                          className={`inline-flex items-center gap-1.5 px-2 py-1 rounded-md border transition-colors ${
+                            active
+                              ? 'bg-zinc-800/90 text-zinc-100 border-white/20'
+                              : 'bg-zinc-950/60 text-zinc-500 border-white/[0.06] hover:text-zinc-300'
+                          } ${!chip.hasData ? 'opacity-55' : ''}`}
+                        >
+                          <span className={`w-2 h-2 rounded-sm shrink-0 ${chip.swatch}`} />
+                          <span>{chip.label}</span>
+                        </button>
+                      );
+                    })}
+                  </div>
+                </div>
+
+                {params.heightSourceNote && (
+                  <div className="flex items-center justify-between gap-2 text-[11px] text-sky-300 bg-sky-500/10 border border-sky-400/25 rounded-lg px-3 py-1.5 tabular-nums">
+                    <span className="truncate">
+                      {params.heightSourceNote} · {params.floorHeightM.toFixed(2)}m storey −{' '}
+                      {(params.beamDepthM ?? 0).toFixed(2)}m beam ={' '}
+                      {summary.clearWallHeightM.toFixed(2)}m clear
                     </span>
-                    {params.extWallLengthM > 0 && (
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="w-2.5 h-1 rounded-full bg-orange-500" />
-                        Ext {Math.round((params.extWallThicknessM || 0.23) * 1000)}mm ({params.extWallLengthM.toFixed(1)}m)
-                      </span>
-                    )}
-                    {(params.parapetWallLengthM ?? 0) > 0 && (
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="w-2.5 h-1 rounded-full bg-sky-400" />
-                        Parapet ({(params.parapetWallLengthM ?? 0).toFixed(1)}m)
-                      </span>
-                    )}
-                    {(params.railingLengthM ?? 0) > 0 && (
-                      <span className="inline-flex items-center gap-1.5">
-                        <span className="w-2.5 h-0.5 border-t-2 border-dashed border-emerald-400" />
-                        Glass railing ({(params.railingLengthM ?? 0).toFixed(1)}m)
-                      </span>
-                    )}
+                    <span className="font-mono text-sky-200 shrink-0">×{floorMultiplier}</span>
                   </div>
                 )}
 
@@ -1553,6 +1914,44 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                 )}
               </div>
 
+              <div className="flex flex-wrap items-center gap-1.5 text-[11px] tabular-nums">
+                <span className="text-zinc-500 mr-1">Layers:</span>
+                {(
+                  [
+                    { key: 'rooms' as OverlayKey, label: 'Rooms', swatch: 'bg-emerald-400' },
+                    { key: 'walls' as OverlayKey, label: 'Walls', swatch: 'bg-amber-400' },
+                    { key: 'parapetRailings' as OverlayKey, label: 'Parapet & Rail', swatch: 'bg-sky-400' },
+                    { key: 'openings' as OverlayKey, label: 'Openings', swatch: 'bg-sky-300' },
+                    { key: 'columns' as OverlayKey, label: 'Columns', swatch: 'bg-red-400' },
+                    { key: 'stairs' as OverlayKey, label: 'Stairs', swatch: 'bg-violet-400' },
+                    { key: 'sunkSlabs' as OverlayKey, label: 'Sunk', swatch: 'bg-indigo-400' },
+                    { key: 'projections' as OverlayKey, label: 'Chajja', swatch: 'bg-amber-500' },
+                    { key: 'voids' as OverlayKey, label: 'Voids', swatch: 'bg-rose-400' },
+                  ]
+                ).map((chip) => {
+                  const active = overlayVisibility[chip.key];
+                  return (
+                    <button
+                      key={chip.key}
+                      type="button"
+                      onClick={() => toggleOverlayKey(chip.key)}
+                      onMouseEnter={() => setHoveredOverlayKey(chip.key)}
+                      onMouseLeave={() =>
+                        setHoveredOverlayKey((prev) => (prev === chip.key ? null : prev))
+                      }
+                      className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border transition-colors ${
+                        active
+                          ? 'bg-zinc-800/90 text-zinc-100 border-white/20'
+                          : 'bg-zinc-950/60 text-zinc-500 border-white/[0.06] hover:text-zinc-300'
+                      }`}
+                    >
+                      <span className={`w-1.5 h-1.5 rounded-sm shrink-0 ${chip.swatch}`} />
+                      <span>{chip.label}</span>
+                    </button>
+                  );
+                })}
+              </div>
+
               {elementSubTab === 'rooms' ? (
                 <div className="space-y-2">
                   {rooms.map((rm) => {
@@ -1561,6 +1960,8 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                     return (
                       <div
                         key={rm.id}
+                        onMouseEnter={() => setHoveredRoomId(rm.id)}
+                        onMouseLeave={() => setHoveredRoomId((prev) => (prev === rm.id ? null : prev))}
                         onClick={() => {
                           if (isSel) {
                             setSelectedRoomId(null);
@@ -1578,37 +1979,83 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                             : 'bg-zinc-900/60 hover:bg-zinc-900 border-white/[0.08]'
                           }`}
                       >
-                        <div className="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2">
-                          <div className="flex items-center gap-2 flex-1 min-w-0">
-                            <input
-                              type="checkbox"
-                              checked={isInc}
-                              title="Include room in takeoff"
-                              onClick={(e) => e.stopPropagation()}
-                              onChange={(e) =>
-                                setRooms((prev) =>
-                                  prev.map((r) =>
-                                    r.id === rm.id ? { ...r, included: e.target.checked } : r
+                        <div className="space-y-1.5">
+                          <div className="flex flex-wrap items-center gap-2">
+                            <div className="flex items-center gap-2 flex-1 min-w-[170px]">
+                              <input
+                                type="checkbox"
+                                checked={isInc}
+                                title="Include room in takeoff"
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) =>
+                                  setRooms((prev) =>
+                                    prev.map((r) =>
+                                      r.id === rm.id ? { ...r, included: e.target.checked } : r
+                                    )
                                   )
-                                )
-                              }
-                              className="w-4 h-4 accent-amber-400 rounded cursor-pointer shrink-0"
-                            />
-                            <input
-                              value={rm.name}
-                              onClick={(e) => e.stopPropagation()}
-                              onChange={(e) =>
-                                setRooms((prev) =>
-                                  prev.map((r) =>
-                                    r.id === rm.id ? { ...r, name: e.target.value } : r
+                                }
+                                className="w-4 h-4 accent-amber-400 rounded cursor-pointer shrink-0"
+                              />
+                              <input
+                                value={rm.name}
+                                onClick={(e) => e.stopPropagation()}
+                                onChange={(e) =>
+                                  setRooms((prev) =>
+                                    prev.map((r) =>
+                                      r.id === rm.id ? { ...r, name: e.target.value } : r
+                                    )
                                   )
-                                )
-                              }
-                              className="bg-zinc-950 text-xs font-medium text-zinc-100 px-2 py-1.5 sm:py-1 rounded-md border border-white/[0.08] flex-1 min-w-0"
-                            />
+                                }
+                                className="bg-zinc-950 text-xs font-medium text-zinc-100 px-2 py-1.5 sm:py-1 rounded-md border border-white/[0.08] flex-1 min-w-[140px]"
+                              />
+                            </div>
+
+                            <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                              <button
+                                type="button"
+                                title="Click inside room on CAD to trace surrounding walls/parapets"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPickTarget({
+                                    kind: 'traceWallBoundary',
+                                    roomId: rm.id,
+                                    label: `Click inside "${rm.name}" on CAD to trace wall boundary`,
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 sm:px-2 py-1 rounded bg-zinc-800 hover:bg-amber-400 hover:text-zinc-950 text-zinc-200 text-[11px] font-medium transition-colors"
+                              >
+                                <Scan className="w-3 h-3" />
+                                <span>Trace</span>
+                              </button>
+                              <button
+                                type="button"
+                                title="Verify / Measure exact room corners on CAD (OSNAP)"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPickTarget({
+                                    kind: 'verifyRoomRect',
+                                    roomId: rm.id,
+                                    label: `Click 2 opposite corners of "${rm.name}" on CAD`,
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 sm:px-2 py-1 rounded bg-zinc-800 hover:bg-amber-400 hover:text-zinc-950 text-zinc-200 text-[11px] font-medium transition-colors"
+                              >
+                                <Crosshair className="w-3 h-3" />
+                                <span>2-pt box</span>
+                              </button>
+                              <button
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setRooms((prev) => prev.filter((r) => r.id !== rm.id));
+                                }}
+                                className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1.5 sm:p-1 text-zinc-500 hover:text-rose-400 inline-flex items-center justify-center"
+                              >
+                                <Trash2 className="w-3.5 h-3.5" />
+                              </button>
+                            </div>
                           </div>
 
-                          <div className="flex items-center gap-1.5 shrink-0 flex-wrap sm:justify-end">
+                          <div className="flex items-center gap-1.5 flex-wrap pl-6">
                             {rm.boundaryPolygon && rm.boundaryPolygon.length > 2 && (
                               <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-300 border border-zinc-700/80">
                                 {rm.boundaryPolygon.length}-pt poly
@@ -1627,47 +2074,6 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                             >
                               {rm.dimensionText || (rm.isVerified ? 'Verified' : 'Verify on CAD')}
                             </span>
-                            <button
-                              type="button"
-                              title="Click inside room on CAD to trace surrounding walls/parapets"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPickTarget({
-                                  kind: 'traceWallBoundary',
-                                  roomId: rm.id,
-                                  label: `Click inside "${rm.name}" on CAD to trace wall boundary`,
-                                });
-                              }}
-                              className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 sm:px-2 py-1 rounded bg-zinc-800 hover:bg-amber-400 hover:text-zinc-950 text-zinc-200 text-[11px] font-medium transition-colors"
-                            >
-                              <Scan className="w-3 h-3" />
-                              <span>Trace</span>
-                            </button>
-                            <button
-                              type="button"
-                              title="Verify / Measure exact room corners on CAD (OSNAP)"
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setPickTarget({
-                                  kind: 'verifyRoomRect',
-                                  roomId: rm.id,
-                                  label: `Click 2 opposite corners of "${rm.name}" on CAD`,
-                                });
-                              }}
-                              className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 sm:px-2 py-1 rounded bg-zinc-800 hover:bg-amber-400 hover:text-zinc-950 text-zinc-200 text-[11px] font-medium transition-colors"
-                            >
-                              <Crosshair className="w-3 h-3" />
-                              <span>2-pt box</span>
-                            </button>
-                            <button
-                              onClick={(e) => {
-                                e.stopPropagation();
-                                setRooms((prev) => prev.filter((r) => r.id !== rm.id));
-                              }}
-                              className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1.5 sm:p-1 text-zinc-500 hover:text-rose-400 inline-flex items-center justify-center"
-                            >
-                              <Trash2 className="w-3.5 h-3.5" />
-                            </button>
                           </div>
                         </div>
 
@@ -1923,9 +2329,16 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
           {step === 'specs' && (
             <div className="space-y-4 text-xs tabular-nums">
               <div className="p-3.5 rounded-xl bg-zinc-900/60 border border-white/[0.08] space-y-3">
-                <h3 className="font-medium text-zinc-200">
-                  Sheet wall geometry & masonry unit ({activeSheetName})
-                </h3>
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <h3 className="font-medium text-zinc-200">
+                    Sheet wall geometry & masonry unit ({activeSheetName})
+                  </h3>
+                  {params.heightSourceNote && (
+                    <span className="px-2 py-0.5 rounded bg-sky-500/10 border border-sky-400/25 text-[11px] text-sky-300">
+                      {params.heightSourceNote}
+                    </span>
+                  )}
+                </div>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   <label className="space-y-1">
                     <span className="text-zinc-400">Floor height (m)</span>
@@ -2404,6 +2817,140 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                     </div>
                   </div>
 
+                  {(columns.length > 0 ||
+                    sunkSlabs.length > 0 ||
+                    projections.length > 0 ||
+                    staircases.length > 0 ||
+                    excludedVoids.length > 0) && (
+                    <div className="rounded-xl border border-white/[0.08] bg-zinc-900/50 overflow-hidden">
+                      <div className="px-3.5 py-2.5 border-b border-white/[0.08] flex items-center justify-between">
+                        <span className="text-xs font-medium text-zinc-200">
+                          Extracted CAD structural & wet-area schedules (sheet reference)
+                        </span>
+                        <span className="text-[11px] text-zinc-400">Excluded from masonry/floor totals</span>
+                      </div>
+                      <div className="overflow-x-auto">
+                        <table className="w-full min-w-[400px] text-xs tabular-nums">
+                          <thead className="text-zinc-400 border-b border-white/[0.06] text-left">
+                            <tr>
+                              <th className="py-2 px-3 font-normal">Component</th>
+                              <th className="py-2 px-2 font-normal text-right">Count / Run</th>
+                              <th className="py-2 px-3 font-normal text-right">Measured QTO</th>
+                            </tr>
+                          </thead>
+                          <tbody className="divide-y divide-white/[0.05]">
+                            {sunkSlabs.length > 0 && (
+                              <tr
+                                onMouseEnter={() => setHoveredOverlayKey('sunkSlabs')}
+                                onMouseLeave={() => setHoveredOverlayKey(null)}
+                                onClick={() =>
+                                  setOverlayOverride((prev) => ({ ...prev, sunkSlabs: true }))
+                                }
+                                className="hover:bg-zinc-800/50 cursor-pointer transition-colors"
+                              >
+                                <td className="py-2 px-3 text-zinc-200">
+                                  Sunken slabs waterproofing & brick-bat coba
+                                </td>
+                                <td className="py-2 px-2 text-right text-zinc-300">
+                                  {sunkSlabs.length} boxes
+                                </td>
+                                <td className="py-2 px-3 text-right text-zinc-100">
+                                  {sunkSlabs.reduce((a, s) => a + s.areaM2, 0).toFixed(1)} m² ·{' '}
+                                  {sunkSlabs.reduce((a, s) => a + s.cobaVolumeM3, 0).toFixed(2)} m³
+                                </td>
+                              </tr>
+                            )}
+                            {projections.length > 0 && (
+                              <tr
+                                onMouseEnter={() => setHoveredOverlayKey('projections')}
+                                onMouseLeave={() => setHoveredOverlayKey(null)}
+                                onClick={() =>
+                                  setOverlayOverride((prev) => ({ ...prev, projections: true }))
+                                }
+                                className="hover:bg-zinc-800/50 cursor-pointer transition-colors"
+                              >
+                                <td className="py-2 px-3 text-zinc-200">
+                                  Chajja / sunshade projections & drip-mould
+                                </td>
+                                <td className="py-2 px-2 text-right text-zinc-300">
+                                  {projections.reduce((a, p) => a + p.lengthM, 0).toFixed(1)} m run
+                                </td>
+                                <td className="py-2 px-3 text-right text-zinc-100">
+                                  {projections.reduce((a, p) => a + p.areaM2, 0).toFixed(2)} m² slab
+                                </td>
+                              </tr>
+                            )}
+                            {staircases.length > 0 && (
+                              <tr
+                                onMouseEnter={() => setHoveredOverlayKey('stairs')}
+                                onMouseLeave={() => setHoveredOverlayKey(null)}
+                                onClick={() =>
+                                  setOverlayOverride((prev) => ({ ...prev, stairs: true }))
+                                }
+                                className="hover:bg-zinc-800/50 cursor-pointer transition-colors"
+                              >
+                                <td className="py-2 px-3 text-zinc-200">
+                                  Dog-legged staircase finishes & SS handrail
+                                </td>
+                                <td className="py-2 px-2 text-right text-zinc-300">
+                                  {staircases.length} cores ·{' '}
+                                  {staircases.reduce((a, s) => a + s.riserCount, 0)} risers
+                                </td>
+                                <td className="py-2 px-3 text-right text-zinc-100">
+                                  {staircases.reduce((a, s) => a + s.areaM2, 0).toFixed(1)} m² ·{' '}
+                                  {staircases.reduce((a, s) => a + s.railingLengthM, 0).toFixed(1)} m rail
+                                </td>
+                              </tr>
+                            )}
+                            {excludedVoids.length > 0 && (
+                              <tr
+                                onMouseEnter={() => setHoveredOverlayKey('voids')}
+                                onMouseLeave={() => setHoveredOverlayKey(null)}
+                                onClick={() =>
+                                  setOverlayOverride((prev) => ({ ...prev, voids: true }))
+                                }
+                                className="hover:bg-zinc-800/50 cursor-pointer transition-colors"
+                              >
+                                <td className="py-2 px-3 text-zinc-200">
+                                  Lift shafts & OTS cutouts (voids + shaft plaster)
+                                </td>
+                                <td className="py-2 px-2 text-right text-zinc-300">
+                                  {excludedVoids.filter((v) => v.kind === 'lift').length} lifts ·{' '}
+                                  {excludedVoids.filter((v) => v.kind === 'cutout').length} cutouts
+                                </td>
+                                <td className="py-2 px-3 text-right text-zinc-100">
+                                  {excludedVoids.reduce((a, v) => a + v.areaM2, 0).toFixed(1)} m² void ·{' '}
+                                  {excludedVoids.reduce((a, v) => a + (v.shaftPlasterM2 || 0), 0).toFixed(1)} m² plaster
+                                </td>
+                              </tr>
+                            )}
+                            {columns.length > 0 && (
+                              <tr
+                                onMouseEnter={() => setHoveredOverlayKey('columns')}
+                                onMouseLeave={() => setHoveredOverlayKey(null)}
+                                onClick={() =>
+                                  setOverlayOverride((prev) => ({ ...prev, columns: true }))
+                                }
+                                className="hover:bg-zinc-800/50 cursor-pointer transition-colors"
+                              >
+                                <td className="py-2 px-3 text-zinc-200">
+                                  RCC columns (structural takeoff reference)
+                                </td>
+                                <td className="py-2 px-2 text-right text-zinc-300">
+                                  {columns.length} cols ({columns.reduce((a, c) => a + c.areaM2, 0).toFixed(2)} m²)
+                                </td>
+                                <td className="py-2 px-3 text-right text-zinc-100">
+                                  {columns.reduce((a, c) => a + c.volumeM3, 0).toFixed(2)} m³ ·{' '}
+                                  {columns.reduce((a, c) => a + c.shutteringM2, 0).toFixed(1)} m² shutt.
+                                </td>
+                              </tr>
+                            )}
+                          </tbody>
+                        </table>
+                      </div>
+                    </div>
+                  )}
+
                   {/* Estimator Notes */}
                   <div className="p-3.5 rounded-xl bg-zinc-900/50 border border-white/[0.08] space-y-2">
                     <div className="flex items-center justify-between text-xs">
@@ -2512,11 +3059,37 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                     </button>
                   </div>
 
-                  {/* Sheet-by-Sheet Breakdown */}
+                  {/* Sheet-by-Sheet & Multi-Floor Building Stack Breakdown */}
+                  {buildingStack && (
+                    <div className="p-3.5 rounded-xl bg-zinc-900/50 border border-white/[0.08] space-y-2">
+                      <div className="flex items-center justify-between text-xs">
+                        <span className="font-medium text-zinc-200">
+                          3D Building stack ({buildingStack.sourceSheetName})
+                        </span>
+                        <span className="text-[11px] text-sky-300 font-mono tabular-nums">
+                          Plinth {buildingStack.plinthHeightM.toFixed(2)}m · Typical{' '}
+                          {buildingStack.typicalStoreyHeightM.toFixed(2)}m · Beam{' '}
+                          {buildingStack.beamDepthM.toFixed(2)}m · Clear{' '}
+                          {buildingStack.clearTypicalHeightM.toFixed(2)}m
+                        </span>
+                      </div>
+                      <div className="flex flex-wrap gap-1.5">
+                        {buildingStack.levels.map((lvl, idx) => (
+                          <span
+                            key={`${lvl.elevationM}_${idx}`}
+                            className="px-2 py-0.5 rounded bg-zinc-950 border border-white/[0.06] text-[11px] font-mono text-zinc-300 tabular-nums"
+                          >
+                            +{lvl.elevationM.toFixed(2)}m ({lvl.kind})
+                          </span>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+
                   <div className="rounded-xl border border-white/[0.08] bg-zinc-900/50 overflow-hidden">
                     <div className="px-3.5 py-2.5 border-b border-white/[0.08] flex items-center justify-between">
                       <span className="text-xs font-medium text-zinc-200">
-                        Breakdown by sheet
+                        Breakdown by sheet ({combinedReport.totalFloorsCount} total floors)
                       </span>
                       <span className="text-xs font-semibold text-amber-400 tabular-nums">
                         Grand total: {params.currency}
@@ -2524,38 +3097,66 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                       </span>
                     </div>
                     <div className="overflow-x-auto">
-                      <table className="w-full min-w-[400px] text-xs tabular-nums">
+                      <table className="w-full min-w-[460px] text-xs tabular-nums">
                         <thead className="text-zinc-400 border-b border-white/[0.06] text-left">
                           <tr>
                             <th className="py-2 px-3 font-normal">Sheet name</th>
+                            <th className="py-2 px-2 font-normal text-center">Floors</th>
                             <th className="py-2 px-2 font-normal text-right">Masonry</th>
                             <th className="py-2 px-2 font-normal text-right">Flooring</th>
-                            <th className="py-2 px-3 font-normal text-right">Sheet cost</th>
+                            <th className="py-2 px-3 font-normal text-right">Rolled cost</th>
                           </tr>
                         </thead>
                         <tbody className="divide-y divide-white/[0.05]">
-                          {allSheetRecords.map((rec) => (
-                            <tr key={rec.sheetId}>
-                              <td className="py-2 px-3">
-                                <div className="text-zinc-100 font-medium">{rec.sheetName}</div>
-                                {rec.notes && (
-                                  <div className="text-[11px] text-zinc-400 truncate max-w-[200px]">
-                                    Note: {rec.notes}
+                          {allSheetRecords.map((rec) => {
+                            const mult = Math.max(1, Math.round(rec.floorMultiplier ?? 1));
+                            const rolledMasonry = (rec.summary.totalMasonryVolumeM3 || 0) * mult;
+                            const rolledFloor = (rec.summary.totalFlooringAreaM2 || 0) * mult;
+                            const rolledCost = (rec.summary.totalCost || 0) * mult;
+                            const isCurrent = rec.sheetId === activeSheetId;
+                            return (
+                              <tr key={rec.sheetId}>
+                                <td className="py-2 px-3">
+                                  <div className="text-zinc-100 font-medium">{rec.sheetName}</div>
+                                  <div className="text-[11px] text-zinc-400">
+                                    {(rec.parameters.floorHeightM || 3).toFixed(2)}m storey ·{' '}
+                                    {(rec.parameters.beamDepthM ?? 0).toFixed(2)}m beam
                                   </div>
-                                )}
-                              </td>
-                              <td className="py-2 px-2 text-right text-zinc-300">
-                                {rec.summary.totalMasonryVolumeM3.toFixed(1)} m³
-                              </td>
-                              <td className="py-2 px-2 text-right text-zinc-300">
-                                {rec.summary.totalFlooringAreaM2.toFixed(1)} m²
-                              </td>
-                              <td className="py-2 px-3 text-right text-zinc-100 font-medium">
-                                {params.currency}
-                                {rec.summary.totalCost.toLocaleString()}
-                              </td>
-                            </tr>
-                          ))}
+                                </td>
+                                <td className="py-2 px-2 text-center">
+                                  <input
+                                    type="number"
+                                    min={1}
+                                    max={50}
+                                    aria-label={`Floor multiplier for ${rec.sheetName}`}
+                                    value={mult}
+                                    onChange={(e) => {
+                                      const nextMult = Math.max(1, parseInt(e.target.value, 10) || 1);
+                                      if (isCurrent) {
+                                        setFloorMultiplier(nextMult);
+                                      } else {
+                                        setBySheet((prev) => ({
+                                          ...prev,
+                                          [rec.sheetId]: { ...rec, floorMultiplier: nextMult },
+                                        }));
+                                      }
+                                    }}
+                                    className="w-12 bg-zinc-950 text-center text-zinc-100 px-1 py-0.5 rounded border border-white/[0.08]"
+                                  />
+                                </td>
+                                <td className="py-2 px-2 text-right text-zinc-300">
+                                  {rolledMasonry.toFixed(1)} m³
+                                </td>
+                                <td className="py-2 px-2 text-right text-zinc-300">
+                                  {rolledFloor.toFixed(1)} m²
+                                </td>
+                                <td className="py-2 px-3 text-right text-zinc-100 font-medium">
+                                  {params.currency}
+                                  {rolledCost.toLocaleString()}
+                                </td>
+                              </tr>
+                            );
+                          })}
                         </tbody>
                       </table>
                     </div>

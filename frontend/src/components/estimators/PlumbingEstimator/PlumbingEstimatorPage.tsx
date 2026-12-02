@@ -20,7 +20,11 @@ import {
 import { calculatePlumbingTakeoff } from './plumbingMath';
 import { cropRawDataToSheet } from '../../SheetSelectorModal';
 import { CadEstimatorCanvas, WorldBBox } from '../shared/CadEstimatorCanvas';
-import { analyzeCadLayers, inferPlumbingFromCad } from '../shared/cadLayerInference';
+import {
+  analyzeCadLayers,
+  inferPlumbingFromCad,
+  MepMeasurementMode,
+} from '../shared/cadLayerInference';
 import { EstimatorWorkstationShell } from '../shared/EstimatorWorkstationShell';
 
 interface PlumbingEstimatorPageProps {
@@ -97,6 +101,9 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
     () => savedState.roleOverrides || {}
   );
   const [scanBox, setScanBox] = useState<WorldBBox | null>(() => savedState.scanBox || null);
+  const [measurementMode, setMeasurementMode] = useState<MepMeasurementMode>(
+    () => savedState.measurementMode || 'measured'
+  );
   const [lastScanNote, setLastScanNote] = useState<string>('');
 
   const [highlightedLayers, setHighlightedLayers] = useState<string[]>([]);
@@ -136,6 +143,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
         fixtures,
         roleOverrides,
         scanBox,
+        measurementMode,
         notes,
         summary,
         updatedAt: new Date().toISOString(),
@@ -148,6 +156,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
       setFixtures(target.fixtures || []);
       setRoleOverrides(target.roleOverrides || {});
       setScanBox(target.scanBox || null);
+      setMeasurementMode(target.measurementMode || 'measured');
       setNotes(target.notes || '');
     } else {
       setScanBox(null);
@@ -159,6 +168,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
       if (nextRaw) {
         const res = inferPlumbingFromCad(nextRaw, null, roleOverrides);
         setFixtures(res.fixtures);
+        setMeasurementMode(res.measurementMode);
         if (Object.keys(res.paramPatch).length > 0) {
           setParams((prev) => ({ ...prev, ...res.paramPatch }));
         }
@@ -180,6 +190,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
         boxOverride !== undefined ? boxOverride : scanBox,
         overridesOverride || roleOverrides
       );
+      setMeasurementMode(res.measurementMode);
       if (res.fixtures.length > 0) setFixtures(res.fixtures);
       if (Object.keys(res.paramPatch).length > 0) {
         setParams((prev) => ({ ...prev, ...res.paramPatch }));
@@ -223,6 +234,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
           fixtures,
           roleOverrides,
           scanBox,
+          measurementMode,
           notes,
           summary,
           updatedAt: new Date().toISOString(),
@@ -243,6 +255,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
           fixtures,
           roleOverrides,
           scanBox,
+          measurementMode,
           notes,
           summary,
         },
@@ -260,6 +273,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
           fixtures,
           roleOverrides,
           scanBox,
+          measurementMode,
           summary,
           by_sheet: updatedBySheet,
           versions: nextVersions,
@@ -432,7 +446,18 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
               <div className="p-3.5 rounded-xl bg-zinc-900/70 border border-white/[0.08] space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                   <div className="min-w-0">
-                    <h2 className="text-xs font-medium text-zinc-100">PHE pipe & wet-room detection</h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-xs font-medium text-zinc-100">PHE pipe & wet-room detection</h2>
+                      <span
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                          measurementMode === 'parametric_allowance'
+                            ? 'bg-amber-400/15 text-amber-300 border-amber-400/30'
+                            : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                        }`}
+                      >
+                        {measurementMode === 'parametric_allowance' ? 'Parametric allowance' : 'Measured from CAD'}
+                      </span>
+                    </div>
                     <p className="text-[11px] text-zinc-400 mt-0.5">
                       Measures CPVC supply and SWR drainage line lengths by layer, or infers fixtures from detected toilets & kitchens
                     </p>
@@ -468,6 +493,19 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
                     </button>
                   </div>
                 </div>
+                {measurementMode === 'parametric_allowance' && (
+                  <div className="flex items-start gap-2.5 text-[11px] text-amber-200 bg-amber-400/10 border border-amber-400/30 rounded-lg px-3 py-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <div className="font-medium text-amber-300">
+                        No MEP Layers Found — Parametric Allowance Mode
+                      </div>
+                      <p className="text-amber-200/80 mt-0.5">
+                        No dedicated plumbing pipe layers or sanitary tags exist on this sheet (0.0 m CAD-measured piping). Quantities are editable room-based allowances until MEP layers are assigned below.
+                      </p>
+                    </div>
+                  </div>
+                )}
                 {lastScanNote && (
                   <div className="text-[11px] text-zinc-300 bg-zinc-950/80 border border-white/[0.06] rounded-lg px-3 py-2 tabular-nums">
                     {lastScanNote}
@@ -725,6 +763,15 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
                     <span className="text-xs font-medium text-zinc-200">Plumbing & PHE BOQ</span>
                     <span className="ml-2 text-[10px] font-mono text-amber-300 bg-amber-400/10 border border-amber-400/20 px-1.5 py-0.5 rounded">
                       {activeSheetName}
+                    </span>
+                    <span
+                      className={`ml-1.5 text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                        measurementMode === 'parametric_allowance'
+                          ? 'bg-amber-400/15 text-amber-300 border-amber-400/30'
+                          : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                      }`}
+                    >
+                      {measurementMode === 'parametric_allowance' ? 'Parametric' : 'Measured'}
                     </span>
                   </div>
                   <span className="text-xs font-semibold text-amber-400 tabular-nums">

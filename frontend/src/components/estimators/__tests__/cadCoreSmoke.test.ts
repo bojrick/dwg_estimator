@@ -5,10 +5,25 @@ import {
   inferLayerRole,
   parseDimTokenWithLabel,
   pointInPoly,
+  extractBuildingStackFromSection,
+  inferFloorMultiplierForSheet,
+  computeBuildingStackRollup,
+  inferPlumbingFromCad,
+  inferElectricalFromCad,
+  inferFireFromCad,
 } from '../shared/cadLayerInference';
 import { calculateArchTakeoff } from '../ArchitecturalEstimator/archMath';
-import type { ArchitecturalParameters, OpeningDefinition, RoomDefinition } from '../ArchitecturalEstimator/types';
-import { extractLegendSectionSizes, isExactTokenMatch } from '../../StructuralEstimator/tagScanner';
+import type {
+  ArchitecturalParameters,
+  OpeningDefinition,
+  RoomDefinition,
+  SheetEstimateRecord,
+} from '../ArchitecturalEstimator/types';
+import {
+  extractLegendSectionSizes,
+  isExactTokenMatch,
+  scanStructuralTagsWithVerification,
+} from '../../StructuralEstimator/tagScanner';
 
 describe('CAD Core Pure Logic Smoke Tests', () => {
   test('inferLayerRole classifies architectural, MEP, and annotation layers', () => {
@@ -453,5 +468,332 @@ describe('CAD Core Pure Logic Smoke Tests', () => {
     expect(parkings[0].areaM2).toBeCloseTo(83.75, 1);
     expect(res.excludedVoids?.some((v) => v.kind === 'lift')).toBe(true);
     expect(res.excludedVoids?.some((v) => v.kind === 'cutout')).toBe(true);
+  });
+
+  test('[Issue #6] extracts S-COL columns, SUNK slabs, Chajja projections, STAIR cores, shaft plaster, and Structural tag fallback', () => {
+    expect(inferLayerRole('SUNK', 'architectural')).toBe('sunk_slab');
+    expect(inferLayerRole('BALCONY SUNK', 'architectural')).toBe('sunk_slab');
+    expect(inferLayerRole('PROJECTINO', 'architectural')).toBe('projection');
+    expect(inferLayerRole('PROJ.TEXT', 'architectural')).toBe('annotation');
+
+    const raw = {
+      scale_to_m: 1.0,
+      bbox_raw: { min_x: 0, min_y: 0, max_x: 24, max_y: 16, width: 24, height: 16 },
+      texts: [
+        { text: '150 MM SUNK IN TOILET', x: 20.5, y: 2.0, layer: 'TITEL BLOCK' },
+        { text: '75 MM SUNK IN BALCONY', x: 20.5, y: 1.5, layer: 'TITEL BLOCK' },
+        { text: '0.600 mt. wide Projection @ bb Lvl.', x: 4.0, y: 12.6, layer: 'ROOM TEXT' },
+        { text: 'LIFT', x: 16.0, y: 11.0, layer: 'ROOM TEXT' },
+        { text: 'UP', x: 11.5, y: 9.0, layer: 'ROOM TEXT' },
+      ],
+      lines: [
+        // Fenced title block holding a tiny 0.40 m² sunk swatch that must be ignored
+        { layer: 'TITEL BLOCK', start: [19, 0.5], end: [23.5, 0.5] },
+        { layer: 'TITEL BLOCK', start: [23.5, 0.5], end: [23.5, 4.0] },
+        { layer: 'TITEL BLOCK', start: [23.5, 4.0], end: [19, 4.0] },
+        { layer: 'TITEL BLOCK', start: [19, 4.0], end: [19, 0.5] },
+        // Orthogonal chajja projection + diagonal X-cross cutout line (must be excluded)
+        { layer: 'PROJECTINO', start: [2.0, 12.0], end: [6.0, 12.0] },
+        { layer: 'PROJECTION', start: [14.0, 1.0], end: [16.0, 3.0] },
+        { layer: 'PROJECTION', start: [14.0, 3.0], end: [16.0, 1.0] },
+        // Parallel STAIR treads (6 treads @ 0.25m, 1.2m wide)
+        ...[0, 1, 2, 3, 4, 5].map((i) => ({
+          layer: 'STAIR',
+          start: [10.0 + i * 0.25, 8.0],
+          end: [10.0 + i * 0.25, 9.2],
+        })),
+        // LIFT box
+        { layer: 'WALL', start: [15, 10], end: [17, 10] },
+        { layer: 'WALL', start: [17, 10], end: [17, 12] },
+        { layer: 'WALL', start: [17, 12], end: [15, 12] },
+        { layer: 'WALL', start: [15, 12], end: [15, 10] },
+      ],
+      polylines: [
+        // Rectangular 0.30x0.60 S-COL column + L-shaped S-COL column
+        {
+          layer: 'S-COL',
+          closed: true,
+          points: [[2, 2], [2.3, 2], [2.3, 2.6], [2, 2.6]],
+        },
+        {
+          layer: 'S-COL',
+          closed: true,
+          points: [[4, 2], [4.9, 2], [4.9, 2.3], [4.3, 2.3], [4.3, 2.9], [4, 2.9]],
+        },
+        // Toilet sunk (2.0 x 1.2 = 2.4 m²) & Balcony sunk (3.0 x 1.1 = 3.3 m²) + tiny swatch inside fence
+        {
+          layer: 'SUNK',
+          closed: true,
+          points: [[1, 6], [3, 6], [3, 7.2], [1, 7.2]],
+        },
+        {
+          layer: 'BALCONY SUNK',
+          closed: true,
+          points: [[5, 6], [8, 6], [8, 7.1], [5, 7.1]],
+        },
+        {
+          layer: 'SUNK',
+          closed: true,
+          points: [[19.5, 2.5], [20.3, 2.5], [20.3, 3.0], [19.5, 3.0]],
+        },
+      ],
+      hatches: [
+        // Overlapping S-COL hatch on [2,2] (deduplicated!) + standalone WASH SUNK hatch (1.5 x 1.5 = 2.25 m²)
+        {
+          layer: 'S-COL',
+          points: [[2, 2], [2.3, 2], [2.3, 2.6], [2, 2.6]],
+        },
+        {
+          layer: 'WASH SUNK',
+          points: [[10, 2], [11.5, 2], [11.5, 3.5], [10, 3.5]],
+        },
+      ],
+      arcs_circles: [],
+      inserts: [],
+    };
+
+    const res = inferArchitecturalFromCad(raw);
+    expect(res.columns?.length).toBe(2);
+    expect(res.columns?.some((c) => c.isLShaped)).toBe(true);
+    expect(res.columns?.[0].widthMm).toBe(300);
+    expect(res.columns?.[0].depthMm).toBe(600);
+
+    expect(res.sunkSlabs?.length).toBe(3);
+    const toiletSunk = res.sunkSlabs?.find((s) => s.kind === 'toilet');
+    const balSunk = res.sunkSlabs?.find((s) => s.kind === 'balcony');
+    const washSunk = res.sunkSlabs?.find((s) => s.kind === 'wash');
+    expect(toiletSunk?.depthMm).toBe(150);
+    expect(toiletSunk?.areaM2).toBeCloseTo(2.4, 1);
+    expect(balSunk?.depthMm).toBe(75);
+    expect(balSunk?.areaM2).toBeCloseTo(3.3, 1);
+    expect(washSunk?.depthMm).toBe(150);
+
+    expect(res.projections?.length).toBe(1);
+    expect(res.projections?.[0].lengthM).toBeCloseTo(4.0, 2);
+    expect(res.projections?.[0].widthM).toBeCloseTo(0.6, 2);
+    expect(res.projections?.[0].areaM2).toBeCloseTo(2.4, 2);
+
+    expect(res.staircases?.length).toBe(1);
+    expect(res.staircases?.[0].treadCount).toBe(6);
+
+    const liftVoid = res.excludedVoids?.find((v) => v.kind === 'lift');
+    expect(liftVoid?.perimeterM).toBeCloseTo(8.0, 1);
+    expect(liftVoid?.shaftPlasterM2).toBeCloseTo(24.0, 1);
+
+    // Structural tagScanner geometric S-COL fallback (no C1/C2 texts present)
+    const structCols = scanStructuralTagsWithVerification(raw.texts, 'column', [], {
+      polylines: raw.polylines,
+      hatches: raw.hatches,
+      scaleToM: 1.0,
+    });
+    expect(structCols.length).toBe(2);
+    expect(structCols.reduce((a, c) => a + c.countOnLayout, 0)).toBe(2);
+    expect(structCols[0].sizeSource).toBe('geometry');
+  });
+
+  test('[Issue #7] extracts 3.80m plinth, 3.00m storey & 0.45m beam depth from Section and rolls up multi-floor stack', () => {
+    const secRaw = {
+      scale_to_m: 1.0,
+      bbox_raw: { min_x: 0, min_y: 0, max_x: 30, max_y: 28, width: 30, height: 28 },
+      active_sheet: { id: 's_sec', name: 'SECTION - BB', category: 'section' },
+      lines: [],
+      polylines: [3.8, 6.8, 9.8, 12.8, 15.8, 18.8].map((y) => ({
+        layer: 'SLAB',
+        closed: true,
+        points: [
+          [4, y],
+          [22, y],
+          [22, y + 0.15],
+          [4, y + 0.15],
+        ],
+      })),
+      arcs_circles: [],
+      texts: [
+        { layer: 'text', text: '+3.80 MT.', x: 25, y: 3.8 },
+        { layer: 'text', text: 'GROUND FLOOR SLAB LVL.', x: 24, y: 4.1 },
+        { layer: 'text', text: 'BEAM BOTTOM LVL', x: 24, y: 3.25 },
+        { layer: '01_Shreem_Dim', text: '0.45', x: 22.5, y: 3.6 },
+        ...[6.8, 9.8, 12.8, 15.8, 18.8].flatMap((y, idx) => [
+          { layer: 'text', text: `+${y.toFixed(2)} MT.`, x: 25, y },
+          { layer: 'text', text: `${idx + 1} FLOOR SLAB LVL.`, x: 24, y: y + 0.3 },
+          { layer: 'text', text: 'BEAM BOTTOM LVL', x: 24, y: y - 0.5 },
+          { layer: '01_Shreem_Dim', text: '0.45', x: 22.5, y: y - 0.1 },
+        ]),
+        { layer: 'text', text: '+21.40 MT.', x: 25, y: 21.4 },
+        { layer: 'text', text: 'STAIR CABIN SLAB LVL.', x: 24, y: 21.7 },
+      ],
+      hatches: [],
+      inserts: [],
+    };
+
+    const stack = extractBuildingStackFromSection(secRaw, 'SECTION - BB', 's_sec');
+    expect(stack).not.toBeNull();
+    expect(stack!.plinthHeightM).toBeCloseTo(3.8, 2);
+    expect(stack!.typicalStoreyHeightM).toBeCloseTo(3.0, 2);
+    expect(stack!.beamDepthM).toBeCloseTo(0.45, 2);
+    expect(stack!.clearTypicalHeightM).toBeCloseTo(2.55, 2);
+    expect(stack!.clearPlinthHeightM).toBeCloseTo(3.35, 2);
+    expect(stack!.totalUpperFloors).toBe(5);
+
+    const floorNames = [
+      'GROUND FLOOR',
+      '1ST FLOOR',
+      'TYPICAL FLOOR PLAN',
+      '5TH FLOOR',
+      'TERRACE FLOOR',
+    ];
+    expect(inferFloorMultiplierForSheet('GROUND FLOOR', floorNames, stack)).toBe(1);
+    expect(inferFloorMultiplierForSheet('1ST FLOOR', floorNames, stack)).toBe(1);
+    expect(inferFloorMultiplierForSheet('TYPICAL FLOOR PLAN', floorNames, stack)).toBe(3);
+
+    const mkSummary = (masonry: number, floor: number, cost: number) => ({
+      clearWallHeightM: 2.55,
+      grossWallAreaM2: 100,
+      totalOpeningsAreaM2: 10,
+      netExtWallAreaM2: 45,
+      netIntWallAreaM2: 45,
+      extMasonryVolumeM3: masonry * 0.5,
+      intMasonryVolumeM3: masonry * 0.5,
+      railingLengthM: 0,
+      railingCost: 0,
+      totalMasonryVolumeM3: masonry,
+      singleBlockVolumeM3: 0.018,
+      totalBlocksRequired: masonry * 55,
+      internalPlasterAreaM2: 80,
+      externalPlasterAreaM2: 40,
+      ceilingPlasterAreaM2: floor,
+      totalFlooringAreaM2: floor,
+      totalSkirtingLengthM: 20,
+      doorsCount: 2,
+      windowsCount: 2,
+      ventilatorsCount: 0,
+      openingsCost: 10000,
+      openingSchedule: [
+        {
+          id: 'op1',
+          mark: 'D1',
+          type: 'door' as const,
+          description: 'Door',
+          sizeLabel: '0.90 × 2.14 m',
+          widthM: 0.9,
+          heightM: 2.14,
+          unitAreaM2: 1.93,
+          count: 4,
+          totalAreaM2: 7.72,
+          unitRate: 4200,
+          amount: 32424,
+        },
+      ],
+      orderQuantities: [
+        {
+          id: 'blocks',
+          category: 'masonry' as const,
+          item: 'AAC Blocks',
+          netQuantity: masonry * 55,
+          netUnit: 'nos',
+          orderQuantity: masonry * 55,
+          commercialUnit: 'nos',
+          specification: '600x200x150',
+          estimatedCost: masonry * 4500,
+        },
+      ],
+      totalCost: cost,
+    });
+
+    const baseParams = { floorHeightM: 3.0, beamDepthM: 0.45 } as ArchitecturalParameters;
+    const records: SheetEstimateRecord[] = [
+      {
+        sheetId: 'g',
+        sheetName: 'GROUND FLOOR',
+        updatedAt: '',
+        parameters: { ...baseParams, floorHeightM: 3.8 },
+        rooms: [],
+        openings: [],
+        summary: mkSummary(20, 100, 500000),
+        floorMultiplier: 1,
+      },
+      {
+        sheetId: 'typ',
+        sheetName: 'TYPICAL FLOOR PLAN',
+        updatedAt: '',
+        parameters: baseParams,
+        rooms: [],
+        openings: [],
+        summary: mkSummary(100, 600, 2000000),
+        floorMultiplier: 3,
+      },
+    ];
+
+    const rollup = computeBuildingStackRollup(records);
+    expect(rollup.totalFloorsCount).toBe(4);
+    expect(rollup.masonryM3).toBeCloseTo(320, 1);
+    expect(rollup.flooringM2).toBeCloseTo(1900, 1);
+    expect(rollup.totalCost).toBe(6500000);
+    expect(rollup.openings[0].count).toBe(16);
+  });
+
+  test('[Issue #8] MEP layer inference rejects architectural layers (ms pipe, walls, drawing) and distinguishes measured vs parametric_allowance', () => {
+    // Non-MEP architectural/structural layers must not hijack MEP roles
+    expect(inferLayerRole('ms pipe', 'plumbing')).toBe('general');
+    expect(inferLayerRole('ms pipe', 'fire')).toBe('general');
+    expect(inferLayerRole('DRAWING', 'electrical')).toBe('general');
+    expect(inferLayerRole('FACADE', 'electrical')).toBe('general');
+    expect(inferLayerRole('100MM WALL', 'plumbing')).toBe('general');
+    expect(inferLayerRole('GLASS RAILING', 'fire')).toBe('general');
+
+    // Genuine MEP layers still classify accurately
+    expect(inferLayerRole('P-CPVC-20', 'plumbing')).toBe('supply_20');
+    expect(inferLayerRole('PHE-SWR-110', 'plumbing')).toBe('drain_110');
+    expect(inferLayerRole('E-LIGHT', 'electrical')).toBe('light');
+    expect(inferLayerRole('E-CONDUIT', 'electrical')).toBe('conduit');
+    expect(inferLayerRole('FP-SPRINKLER', 'fire')).toBe('sprinkler');
+    expect(inferLayerRole('FF-RISER-150', 'fire')).toBe('riser_pipe');
+    expect(inferLayerRole('FIRE-BRANCH-50', 'fire')).toBe('branch_pipe');
+
+    const archOnlyRaw = {
+      scale_to_m: 1.0,
+      bbox_raw: { min_x: 0, min_y: 0, max_x: 10, max_y: 8, width: 10, height: 8 },
+      lines: [
+        { layer: 'ms pipe', start: [0, 0], end: [10, 0] },
+        { layer: 'WALL', start: [0, 0], end: [0, 8] },
+        { layer: 'WALL', start: [0, 8], end: [10, 8] },
+        { layer: 'WALL', start: [10, 8], end: [10, 0] },
+        { layer: 'WALL', start: [10, 0], end: [0, 0] },
+      ],
+      polylines: [],
+      arcs_circles: [],
+      texts: [{ layer: 'ROOM TEXT', text: 'TOILET', x: 5, y: 4 }],
+    };
+
+    const plumbParam = inferPlumbingFromCad(archOnlyRaw);
+    expect(plumbParam.measurementMode).toBe('parametric_allowance');
+    expect(plumbParam.measuredPipeM).toBe(0);
+
+    const elecParam = inferElectricalFromCad(archOnlyRaw);
+    expect(elecParam.measurementMode).toBe('parametric_allowance');
+    expect(elecParam.measuredConduitM).toBe(0);
+
+    const fireParam = inferFireFromCad(archOnlyRaw);
+    expect(fireParam.measurementMode).toBe('parametric_allowance');
+    expect(fireParam.measuredPipeM).toBe(0);
+
+    const explicitMepRaw = {
+      scale_to_m: 1.0,
+      bbox_raw: { min_x: 0, min_y: 0, max_x: 10, max_y: 8, width: 10, height: 8 },
+      lines: [
+        { layer: 'P-CPVC-20', start: [0, 1], end: [8, 1] },
+        { layer: 'E-CONDUIT', start: [0, 2], end: [9, 2] },
+        { layer: 'FF-RISER-150', start: [1, 0], end: [1, 8] },
+      ],
+      polylines: [],
+      arcs_circles: [{ layer: 'E-LIGHT', center: [3, 3], radius: 0.2 }],
+      texts: [],
+    };
+    expect(inferPlumbingFromCad(explicitMepRaw).measurementMode).toBe('measured');
+    expect(inferPlumbingFromCad(explicitMepRaw).measuredPipeM).toBeCloseTo(8, 1);
+    expect(inferElectricalFromCad(explicitMepRaw).measurementMode).toBe('measured');
+    expect(inferElectricalFromCad(explicitMepRaw).measuredConduitM).toBeCloseTo(9, 1);
+    expect(inferFireFromCad(explicitMepRaw).measurementMode).toBe('measured');
+    expect(inferFireFromCad(explicitMepRaw).measuredPipeM).toBeCloseTo(8, 1);
   });
 });

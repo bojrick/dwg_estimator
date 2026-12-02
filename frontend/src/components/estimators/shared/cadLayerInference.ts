@@ -2,10 +2,18 @@ import { WorldBBox } from './CadEstimatorCanvas';
 import {
   RoomDefinition,
   ExcludedVoidPolygon,
+  DetectedColumnGeometry,
+  DetectedSunkSlab,
+  DetectedProjectionRibbon,
+  DetectedStaircaseCore,
   OpeningDefinition,
   OpeningInstanceGeometry,
   OpeningType,
   ArchitecturalParameters,
+  BuildingFloorLevel,
+  BuildingStackProfile,
+  SheetEstimateRecord,
+  OpeningScheduleRow,
 } from '../ArchitecturalEstimator/types';
 import {
   ElectricalPointItem,
@@ -57,6 +65,7 @@ export interface SheetViewClassification {
   sectionDatums: SectionDatum[];
   inferredFloorHeightM?: number;
   inferredPlinthHeightM?: number;
+  inferredBeamDepthM?: number;
 }
 
 const ANNOTATION_LAYER_RE =
@@ -427,6 +436,8 @@ export function analyzeCadLayers(
     .sort((a, b) => b.entityCount - a.entityCount);
 }
 
+export type MepMeasurementMode = 'measured' | 'parametric_allowance';
+
 export function inferLayerRole(
   layerName: string,
   discipline: 'architectural' | 'electrical' | 'plumbing' | 'fire'
@@ -435,6 +446,8 @@ export function inferLayerRole(
   if (ANNOTATION_LAYER_RE.test(s)) return 'annotation';
 
   if (discipline === 'architectural') {
+    if (/(SUNK|SUNKEN|DEPRESS)/.test(s)) return 'sunk_slab';
+    if (/(PROJECTION|PROJECTINO|CHAJJA|OVERHANG|SUNSHADE)/.test(s)) return 'projection';
     if (/(RAILING|GLASS.*RAIL|SS.*RAIL|HANDRAIL|BALUSTRADE)/.test(s)) return 'railing';
     if (/(PARAPET|PRPT|PERA.*WALL|BALCONY.*WALL|TERRACE.*WALL)/.test(s)) return 'parapet';
     if (/(EXT.*WALL|OUTER.*WALL|230|200.*WALL)/.test(s)) return 'ext_wall';
@@ -446,33 +459,112 @@ export function inferLayerRole(
     return 'general';
   }
 
+  // Guard MEP disciplines against architectural/structural layers (e.g. "ms pipe", walls, railings, drawings)
+  const hasExplicitMepPrefix =
+    /^(?:P|PLB|PHE|SAN|E|EL|ELEC|FP|FF|FIRE|MEP)[-_\s]/.test(s);
+  const isNonMepArchLayer =
+    /(?:^|[^A-Z0-9])(MS[\s_-]*PIPE|WALL|DOOR|WINDOW|WDW|RAILING|HANDRAIL|BALUSTRADE|PARAPET|COLUMN|COL|BEAM|SLAB|CHAJJA|PROJECTION|PROJECTINO|SUNK|SUNKEN|STAIR|LIFT|ROOM|FURN|FACADE|ELEV|SECTION|DRAWING|PLOT|BOUNDARY)(?:$|[^A-Z0-9])/.test(
+      s
+    );
+  if (!hasExplicitMepPrefix && isNonMepArchLayer) return 'general';
+
   if (discipline === 'electrical') {
-    if (/(COND|WIRE|CABLE|CIRC|LOOP|TRAY)/.test(s)) return 'conduit';
-    if (/(LIGHT|LTG|LED|LAMP|FIXT|LUM)/.test(s)) return 'light';
-    if (/(FAN|EXH)/.test(s)) return 'fan';
-    if (/(16A|20A|POWER|PWR|RAW|AC|HVAC|GEYSER)/.test(s)) return 'power';
-    if (/(6A|SOCK|PLUG|SW|SWITCH|SB)/.test(s)) return 'socket';
-    if (/(DB|PANEL|MDB|SDB|DIST)/.test(s)) return 'db';
+    if (/(?:^|[^A-Z0-9])(COND|CONDUIT|WIRE|WIRING|CABLE|CIRC|CIRCUIT|LOOP|TRAY)(?:$|[^A-Z0-9])/.test(s)) {
+      return 'conduit';
+    }
+    if (/(?:^|[^A-Z0-9])(LIGHT|LTG|LED|LAMP|FIXT|LUM|CHANDELIER)(?:$|[^A-Z0-9])/.test(s)) {
+      return 'light';
+    }
+    if (/(?:^|[^A-Z0-9])(FAN|CEILING[\s_-]*FAN|EXH|EXHAUST)(?:$|[^A-Z0-9])/.test(s)) {
+      return 'fan';
+    }
+    if (/(?:^|[^A-Z0-9])(16A|20A|POWER|PWR|RAW[\s_-]*POWER|AC[\s_-]*PT|AC[\s_-]*UNIT|HVAC|GEYSER)(?:$|[^A-Z0-9])/.test(s)) {
+      return 'power';
+    }
+    if (/(?:^|[^A-Z0-9])(6A|SOCK|SOCKET|PLUG|SW|SWITCH|SB|SWITCHBOARD)(?:$|[^A-Z0-9])/.test(s)) {
+      return 'socket';
+    }
+    if (/(?:^|[^A-Z0-9])(DB|PANEL|MDB|SDB|DIST)(?:$|[^A-Z0-9])/.test(s)) {
+      return 'db';
+    }
     return 'general';
   }
 
   if (discipline === 'plumbing') {
-    if (/(SOIL|SVP|110|SEWER|FOUL)/.test(s)) return 'drain_110';
-    if (/(WASTE|WVP|75|SULLAGE|DRAIN|SWR|RWP)/.test(s)) return 'drain_75';
-    if (/(25|MAIN.*WTR|RISER.*WTR|HEADER)/.test(s)) return 'supply_25';
-    if (/(20|HOT|HW)/.test(s)) return 'supply_20';
-    if (/(CPVC|UPVC|CW|COLD|WTR|WATER|SUPPLY|PIPE)/.test(s)) return 'supply_15';
-    if (/(SAN|FIXT|WC|TOILET|PLUMB|PHE|BASIN|SINK|TRAP)/.test(s)) return 'fixture';
+    const hasPlumbPipeCtx =
+      /(?:^|[^A-Z0-9])(CPVC|UPVC|PVC|SWR|SOIL|WASTE|DRAIN|SUPPLY|WATER|WTR|CWS|HWS|PLUMB|PLB|PHE|SAN|SEWER)(?:$|[^A-Z0-9])/.test(
+        s
+      );
+    if (
+      /(?:^|[^A-Z0-9])(SOIL|SVP|SEWER|FOUL)(?:$|[^A-Z0-9])/.test(s) ||
+      (hasPlumbPipeCtx && /(?:^|[^A-Z0-9])110(?:MM)?(?:$|[^A-Z0-9])/.test(s))
+    ) {
+      return 'drain_110';
+    }
+    if (
+      /(?:^|[^A-Z0-9])(WASTE|WVP|SULLAGE|DRAIN|SWR|RWP)(?:$|[^A-Z0-9])/.test(s) ||
+      (hasPlumbPipeCtx && /(?:^|[^A-Z0-9])75(?:MM)?(?:$|[^A-Z0-9])/.test(s))
+    ) {
+      return 'drain_75';
+    }
+    if (
+      /(?:^|[^A-Z0-9])(MAIN[\s_-]*WTR|RISER[\s_-]*WTR|HEADER)(?:$|[^A-Z0-9])/.test(s) ||
+      (hasPlumbPipeCtx && /(?:^|[^A-Z0-9])25(?:MM)?(?:$|[^A-Z0-9])/.test(s))
+    ) {
+      return 'supply_25';
+    }
+    if (
+      /(?:^|[^A-Z0-9])(HOT[\s_-]*WTR|HWS|HW[\s_-]*PIPE)(?:$|[^A-Z0-9])/.test(s) ||
+      (hasPlumbPipeCtx && /(?:^|[^A-Z0-9])20(?:MM)?(?:$|[^A-Z0-9])/.test(s))
+    ) {
+      return 'supply_20';
+    }
+    if (
+      /(?:^|[^A-Z0-9])(CPVC|UPVC|CWS|COLD[\s_-]*WTR|WTR|WATER[\s_-]*LINE|WATER[\s_-]*SUPPLY|SUPPLY[\s_-]*PIPE|PLB[\s_-]*PIPE|PHE[\s_-]*PIPE)(?:$|[^A-Z0-9])/.test(
+        s
+      )
+    ) {
+      return 'supply_15';
+    }
+    if (/(?:^|[^A-Z0-9])(SAN|SANITARY|FIXT|WC|PLUMB|PHE|BASIN|SINK|TRAP)(?:$|[^A-Z0-9])/.test(s)) {
+      return 'fixture';
+    }
     return 'general';
   }
 
   if (discipline === 'fire') {
-    if (/(RISER|MAIN|HEADER|150|100)/.test(s)) return 'riser_pipe';
-    if (/(BRANCH|SPR.*PIPE|FIRE.*PIPE|65|50|40|32|25|PIPE)/.test(s)) return 'branch_pipe';
-    if (/(SPR|HEAD|PEND|UPRIGHT)/.test(s)) return 'sprinkler';
-    if (/(FHR|HOSE|REEL|FHC)/.test(s)) return 'hose_reel';
-    if (/(HYD|LANDING|VALVE)/.test(s)) return 'landing_valve';
-    if (/(EXT|FE|ABC|CO2)/.test(s)) return 'extinguisher';
+    const hasFirePipeCtx =
+      /(?:^|[^A-Z0-9])(FIRE|FF|FP|SPR|SPRINKLER|HYD|HYDRANT|WET[\s_-]*RISER|HOSE)(?:$|[^A-Z0-9])/.test(
+        s
+      );
+    if (
+      /(?:^|[^A-Z0-9])(SPR[\s_-]*RISER|FIRE[\s_-]*RISER|WET[\s_-]*RISER|RISER[\s_-]*PIPE)(?:$|[^A-Z0-9])/.test(
+        s
+      ) ||
+      (hasFirePipeCtx && /(?:^|[^A-Z0-9])(MAIN|HEADER|150|100)(?:$|[^A-Z0-9])/.test(s))
+    ) {
+      return 'riser_pipe';
+    }
+    if (
+      /(?:^|[^A-Z0-9])(SPR[\s_-]*PIPE|FIRE[\s_-]*PIPE|BRANCH[\s_-]*PIPE|FF[\s_-]*PIPE|FP[\s_-]*PIPE)(?:$|[^A-Z0-9])/.test(
+        s
+      ) ||
+      (hasFirePipeCtx && /(?:^|[^A-Z0-9])(BRANCH|PIPE|65|50|40|32|25)(?:$|[^A-Z0-9])/.test(s))
+    ) {
+      return 'branch_pipe';
+    }
+    if (/(?:^|[^A-Z0-9])(SPR|SPRINKLER|HEAD|PEND|UPRIGHT)(?:$|[^A-Z0-9])/.test(s)) {
+      return 'sprinkler';
+    }
+    if (/(?:^|[^A-Z0-9])(FHR|HOSE|REEL|FHC)(?:$|[^A-Z0-9])/.test(s)) {
+      return 'hose_reel';
+    }
+    if (/(?:^|[^A-Z0-9])(HYD|HYDRANT|LANDING[\s_-]*VALVE|VALVE)(?:$|[^A-Z0-9])/.test(s)) {
+      return 'landing_valve';
+    }
+    if (/(?:^|[^A-Z0-9])(EXT|EXTINGUISHER|FE|ABC|CO2)(?:$|[^A-Z0-9])/.test(s)) {
+      return 'extinguisher';
+    }
     return 'general';
   }
 
@@ -960,54 +1052,424 @@ export interface ArchInferenceResult {
   sectionDatums: SectionDatum[];
   inferredFloorHeightM?: number;
   inferredPlinthHeightM?: number;
+  inferredBeamDepthM?: number;
   excludedTitleZones: WorldBBox[];
   excludedVoids?: ExcludedVoidPolygon[];
   wallSegments: DetectedWallSegment[];
   columnFootprints: WorldBBox[];
+  columns?: DetectedColumnGeometry[];
+  sunkSlabs?: DetectedSunkSlab[];
+  projections?: DetectedProjectionRibbon[];
+  staircases?: DetectedStaircaseCore[];
 }
 
 const COLUMN_LAYER_RE = /(?:^|[^A-Z])(S-COL|RCC-COL|COL|COLUMN|PILLAR)(?:$|[^A-Z])/i;
 
-function extractColumnFootprints(
+/**
+ * Extracts closed rectangular and L-shaped RCC column footprints from polylines and solid hatches.
+ */
+export function extractRccColumns(
   rawData: any,
   scaleToM: number,
   box: WorldBBox | null | undefined,
-  fence: TitleBlockFence
-): WorldBBox[] {
-  const rawBoxes: WorldBBox[] = [];
-  const padWorld = 0.01 / Math.max(scaleToM, 1e-5);
-  const pushPts = (pts: number[][], layer?: string) => {
-    if (!pts || pts.length < 3) return;
+  fence: TitleBlockFence,
+  floorHeightM = 3.0
+): DetectedColumnGeometry[] {
+  const candidates: { pts: [number, number][]; layer: string }[] = [];
+  const collect = (rawPts: number[][], layer?: string) => {
+    if (!rawPts || rawPts.length < 3) return;
     if (!COLUMN_LAYER_RE.test(String(layer || ''))) return;
-    if (!pts.some((p) => inBox(p[0], p[1], box))) return;
-    if (isPolyExcludedByFence(pts, fence, scaleToM)) return;
-    const areaM2 = polyAreaWorld(pts) * scaleToM * scaleToM;
+    if (!rawPts.some((p) => inBox(p[0], p[1], box))) return;
+    if (isPolyExcludedByFence(rawPts, fence, scaleToM)) return;
+    const areaM2 = polyAreaWorld(rawPts) * scaleToM * scaleToM;
     if (areaM2 < 0.03 || areaM2 > 4.0) return;
-    const b = bboxOfPoints(pts);
-    rawBoxes.push({
-      min_x: b.min_x - padWorld,
-      min_y: b.min_y - padWorld,
-      max_x: b.max_x + padWorld,
-      max_y: b.max_y + padWorld,
+    candidates.push({
+      pts: rawPts.map((p) => [p[0], p[1]] as [number, number]),
+      layer: String(layer || 'S-COL'),
     });
   };
-  for (const pl of rawData?.polylines || []) pushPts(pl.points, pl.layer);
-  for (const h of rawData?.hatches || []) pushPts(h.points, h.layer);
+  for (const pl of rawData?.polylines || []) collect(pl.points, pl.layer);
+  for (const h of rawData?.hatches || []) collect(h.points, h.layer);
 
-  // Deduplicate hatch + polyline footprints for the same column
-  const dedupTol = 0.04 / Math.max(scaleToM, 1e-5);
-  const out: WorldBBox[] = [];
-  for (const b of rawBoxes) {
-    const dup = out.some(
-      (o) =>
-        Math.abs(o.min_x - b.min_x) <= dedupTol &&
-        Math.abs(o.min_y - b.min_y) <= dedupTol &&
-        Math.abs(o.max_x - b.max_x) <= dedupTol &&
-        Math.abs(o.max_y - b.max_y) <= dedupTol
-    );
-    if (!dup) out.push(b);
+  // Deduplicate hatch + polyline overlaps for the same column by centroid proximity
+  const dedupM = 0.12;
+  const seenCentroids: [number, number][] = [];
+  const out: DetectedColumnGeometry[] = [];
+
+  for (const cand of candidates) {
+    const bbox = bboxOfPoints(cand.pts);
+    const cx = (bbox.min_x + bbox.max_x) * 0.5;
+    const cy = (bbox.min_y + bbox.max_y) * 0.5;
+    if (
+      seenCentroids.some(
+        ([sx, sy]) => Math.hypot((sx - cx) * scaleToM, (sy - cy) * scaleToM) < dedupM
+      )
+    ) {
+      continue;
+    }
+    seenCentroids.push([cx, cy]);
+
+    const bwM = Math.abs(bbox.max_x - bbox.min_x) * scaleToM;
+    const bhM = Math.abs(bbox.max_y - bbox.min_y) * scaleToM;
+    const areaM2 = Math.round(polyAreaWorld(cand.pts) * scaleToM * scaleToM * 1000) / 1000;
+    const perimeterM = Math.round(polyLengthWorld(cand.pts, true) * scaleToM * 100) / 100;
+    const rectFill = areaM2 / Math.max(bwM * bhM, 1e-6);
+    const isLShaped = cand.pts.length >= 6 && rectFill < 0.85;
+
+    out.push({
+      id: `col_${out.length + 1}`,
+      pts: cand.pts,
+      bbox,
+      widthMm: Math.round(Math.min(bwM, bhM) * 1000),
+      depthMm: Math.round(Math.max(bwM, bhM) * 1000),
+      isLShaped,
+      areaM2,
+      perimeterM,
+      volumeM3: Math.round(areaM2 * floorHeightM * 1000) / 1000,
+      shutteringM2: Math.round(perimeterM * floorHeightM * 100) / 100,
+      layer: cand.layer,
+    });
   }
   return out;
+}
+
+/**
+ * Extracts sunken wet-area and balcony slab boxes and binds sunken depths from General Notes.
+ */
+export function extractSunkenSlabs(
+  rawData: any,
+  scaleToM: number,
+  box: WorldBBox | null | undefined,
+  fence: TitleBlockFence,
+  roleByLayer: Map<string, string>,
+  allSheetTexts: any[]
+): DetectedSunkSlab[] {
+  let toiletDepthMm = 150;
+  let washDepthMm = 150;
+  let balconyDepthMm = 75;
+
+  for (const t of allSheetTexts || []) {
+    const s = stripDxfMtext(String(t?.text || ''));
+    if (!s) continue;
+    const mT = s.match(/(\d{2,3})\s*MM\s*SUNK\s*(?:IN\s*)?(?:TOILET|BATH|WC)/i);
+    if (mT) toiletDepthMm = Number(mT[1]) || 150;
+    const mW = s.match(/(\d{2,3})\s*MM\s*SUNK\s*(?:IN\s*)?(?:WASH|UTILITY)/i);
+    if (mW) washDepthMm = Number(mW[1]) || 150;
+    const mB = s.match(/(\d{2,3})\s*MM\s*SUNK\s*(?:IN\s*)?(?:BALCONY|TERRACE)/i);
+    if (mB) balconyDepthMm = Number(mB[1]) || 75;
+  }
+
+  const candidates: { pts: [number, number][]; layer: string; areaM2: number; bbox: WorldBBox }[] = [];
+  const collect = (rawPts: number[][], layer?: string) => {
+    if (!rawPts || rawPts.length < 3) return;
+    const lay = String(layer || '');
+    const role = roleByLayer.get(lay);
+    if (role !== 'sunk_slab' && !/(SUNK|SUNKEN|DEPRESS)/i.test(lay)) return;
+    if (!rawPts.some((p) => inBox(p[0], p[1], box))) return;
+    if (isPolyExcludedByFence(rawPts, fence, scaleToM)) return;
+    const areaM2 = polyAreaWorld(rawPts) * scaleToM * scaleToM;
+    // Skip tiny legend swatches (< 0.60 m²) and sheet-wide frames (> 50 m²)
+    if (areaM2 < 0.6 || areaM2 > 50) return;
+    const pts = rawPts.map((p) => [p[0], p[1]] as [number, number]);
+    candidates.push({ pts, layer: lay || 'SUNK', areaM2, bbox: bboxOfPoints(pts) });
+  };
+
+  for (const pl of rawData?.polylines || []) collect(pl.points, pl.layer);
+  for (const h of rawData?.hatches || []) collect(h.points, h.layer);
+
+  const seenCentroids: [number, number][] = [];
+  const out: DetectedSunkSlab[] = [];
+  for (const cand of candidates) {
+    const cx = (cand.bbox.min_x + cand.bbox.max_x) * 0.5;
+    const cy = (cand.bbox.min_y + cand.bbox.max_y) * 0.5;
+    if (
+      seenCentroids.some(
+        ([sx, sy]) => Math.hypot((sx - cx) * scaleToM, (sy - cy) * scaleToM) < 0.25
+      )
+    ) {
+      continue;
+    }
+    seenCentroids.push([cx, cy]);
+
+    const upper = cand.layer.toUpperCase();
+    let kind: DetectedSunkSlab['kind'] = 'toilet';
+    let depthMm = toiletDepthMm;
+    if (/(BALCONY|TERRACE)/.test(upper)) {
+      kind = 'balcony';
+      depthMm = balconyDepthMm;
+    } else if (/(WASH|UTILITY)/.test(upper)) {
+      kind = 'wash';
+      depthMm = washDepthMm;
+    }
+
+    const areaM2 = Math.round(cand.areaM2 * 100) / 100;
+    out.push({
+      id: `sunk_${out.length + 1}`,
+      kind,
+      pts: cand.pts,
+      bbox: cand.bbox,
+      areaM2,
+      depthMm,
+      cobaVolumeM3: Math.round(areaM2 * (depthMm / 1000) * 1000) / 1000,
+      layer: cand.layer,
+    });
+  }
+  return out;
+}
+
+/**
+ * Extracts exterior chajja / sunshade projection ribbons (excluding cutout diagonal X-crosses)
+ * and binds each ribbon to its nearest projection width note (e.g. 0.300 m or 0.600 m).
+ */
+export function extractChajjaProjections(
+  rawData: any,
+  scaleToM: number,
+  box: WorldBBox | null | undefined,
+  fence: TitleBlockFence,
+  texts: any[]
+): DetectedProjectionRibbon[] {
+  const widthNotes: { x: number; y: number; widthM: number }[] = [];
+  for (const t of texts || []) {
+    const s = stripDxfMtext(String(t?.text || ''));
+    if (!s || !/proj/i.test(s)) continue;
+    const m = s.match(/(\d+(?:\.\d+)?)\s*(mm|cm|m|mt|mtr|m\.|mt\.)/i);
+    if (!m) continue;
+    let val = parseFloat(m[1]);
+    const unit = m[2].toLowerCase();
+    if (unit === 'mm') val /= 1000;
+    else if (unit === 'cm') val /= 100;
+    if (val >= 0.1 && val <= 2.5) {
+      widthNotes.push({ x: t.x, y: t.y, widthM: Math.round(val * 100) / 100 });
+    }
+  }
+
+  const out: DetectedProjectionRibbon[] = [];
+  const considerSeg = (x1: number, y1: number, x2: number, y2: number, layer: string) => {
+    const upper = layer.toUpperCase();
+    if (/TEXT|DIM|ANNO/.test(upper)) return;
+    if (!/(PROJECTION|PROJECTINO|CHAJJA|OVERHANG|SUNSHADE)/.test(upper)) return;
+    if (!inBox(x1, y1, box) && !inBox(x2, y2, box)) return;
+    const mx = (x1 + x2) * 0.5;
+    const my = (y1 + y2) * 0.5;
+    if (isPointInExcludedZones(mx, my, fence)) return;
+
+    const dx = Math.abs(x2 - x1);
+    const dy = Math.abs(y2 - y1);
+    const len = Math.hypot(dx, dy);
+    const lenM = len * scaleToM;
+    if (lenM < 0.3) return;
+    // Exclude diagonal X-cross cutout markers drawn on PROJECTION layer
+    if (dx > 0.25 * len && dy > 0.25 * len) return;
+
+    let widthM = 0.3;
+    let bestDist = 4.5;
+    for (const wn of widthNotes) {
+      const dist = Math.hypot((wn.x - mx) * scaleToM, (wn.y - my) * scaleToM);
+      if (dist < bestDist) {
+        bestDist = dist;
+        widthM = wn.widthM;
+      }
+    }
+
+    const roundedLen = Math.round(lenM * 100) / 100;
+    out.push({
+      id: `proj_${out.length + 1}`,
+      x1,
+      y1,
+      x2,
+      y2,
+      lengthM: roundedLen,
+      widthM,
+      areaM2: Math.round(roundedLen * widthM * 100) / 100,
+      layer,
+    });
+  };
+
+  for (const l of rawData?.lines || []) {
+    if (!l.start || !l.end) continue;
+    considerSeg(l.start[0], l.start[1], l.end[0], l.end[1], String(l.layer || ''));
+  }
+  for (const pl of rawData?.polylines || []) {
+    const pts = pl.points;
+    if (!pts || pts.length < 2) continue;
+    const lay = String(pl.layer || '');
+    const count = pl.closed ? pts.length : pts.length - 1;
+    for (let i = 0; i < count; i++) {
+      considerSeg(pts[i][0], pts[i][1], pts[(i + 1) % pts.length][0], pts[(i + 1) % pts.length][1], lay);
+    }
+  }
+
+  return out;
+}
+
+/**
+ * Detects dog-legged / straight staircase cores from parallel tread arrays and STAIRCASE rooms.
+ */
+export function extractStaircaseCores(
+  rawData: any,
+  scaleToM: number,
+  box: WorldBBox | null | undefined,
+  fence: TitleBlockFence,
+  rooms: RoomDefinition[],
+  floorHeightM = 3.0
+): DetectedStaircaseCore[] {
+  interface TreadSeg {
+    x1: number;
+    y1: number;
+    x2: number;
+    y2: number;
+    cx: number;
+    cy: number;
+    ux: number;
+    uy: number;
+    lenM: number;
+  }
+  const cands: TreadSeg[] = [];
+  for (const l of rawData?.lines || []) {
+    if (!l.start || !l.end) continue;
+    const lay = String(l.layer || '').toUpperCase();
+    if (/TEXT|TEAX|DIM|ANNO|TITEL|TITLE/.test(lay)) continue;
+    if (!/STAIR/.test(lay)) continue;
+    if (!inBox(l.start[0], l.start[1], box) && !inBox(l.end[0], l.end[1], box)) continue;
+    const cx = (l.start[0] + l.end[0]) * 0.5;
+    const cy = (l.start[1] + l.end[1]) * 0.5;
+    if (isPointInExcludedZones(cx, cy, fence)) continue;
+    const dx = l.end[0] - l.start[0];
+    const dy = l.end[1] - l.start[1];
+    const len = Math.hypot(dx, dy);
+    const lenM = len * scaleToM;
+    if (lenM < 0.7 || lenM > 2.4) continue;
+    cands.push({
+      x1: l.start[0],
+      y1: l.start[1],
+      x2: l.end[0],
+      y2: l.end[1],
+      cx,
+      cy,
+      ux: dx / len,
+      uy: dy / len,
+      lenM,
+    });
+  }
+
+  // Cluster parallel treads (step 0.16..0.40 m, angle <= 5 deg) into flights
+  const visited = new Uint8Array(cands.length);
+  interface Flight {
+    segs: TreadSeg[];
+    bbox: WorldBBox;
+    flightWidthM: number;
+    runM: number;
+  }
+  const flights: Flight[] = [];
+
+  for (let i = 0; i < cands.length; i++) {
+    if (visited[i]) continue;
+    const queue = [i];
+    visited[i] = 1;
+    const group: TreadSeg[] = [];
+    while (queue.length > 0) {
+      const curIdx = queue.pop()!;
+      const a = cands[curIdx];
+      group.push(a);
+      for (let j = 0; j < cands.length; j++) {
+        if (visited[j]) continue;
+        const b = cands[j];
+        if (Math.abs(a.ux * b.ux + a.uy * b.uy) < 0.996) continue;
+        const vx = b.cx - a.cx;
+        const vy = b.cy - a.cy;
+        const perpM = Math.abs(vx * -a.uy + vy * a.ux) * scaleToM;
+        const alongM = Math.abs(vx * a.ux + vy * a.uy) * scaleToM;
+        if (perpM >= 0.15 && perpM <= 0.45 && alongM <= 0.55) {
+          visited[j] = 1;
+          queue.push(j);
+        }
+      }
+    }
+    if (group.length >= 4) {
+      const pts = group.flatMap((g) => [[g.x1, g.y1], [g.x2, g.y2]]);
+      const bbox = bboxOfPoints(pts);
+      const sortedLens = group.map((g) => g.lenM).sort((x, y) => x - y);
+      const flightWidthM = sortedLens[Math.floor(sortedLens.length / 2)];
+      const nx = -group[0].uy;
+      const ny = group[0].ux;
+      const projs = group.map((g) => (g.cx * nx + g.cy * ny) * scaleToM);
+      const runM = Math.max(...projs) - Math.min(...projs);
+      flights.push({ segs: group, bbox, flightWidthM, runM });
+    }
+  }
+
+  // Group nearby flights into staircase cores (gap <= 2.6 m)
+  const coreVisited = new Uint8Array(flights.length);
+  const cores: DetectedStaircaseCore[] = [];
+  const stairRooms = rooms.filter((r) => /\bstair/i.test(r.name) && r.bbox);
+
+  for (let i = 0; i < flights.length; i++) {
+    if (coreVisited[i]) continue;
+    const queue = [i];
+    coreVisited[i] = 1;
+    const coreFlights: Flight[] = [];
+    while (queue.length > 0) {
+      const curIdx = queue.pop()!;
+      const fa = flights[curIdx];
+      coreFlights.push(fa);
+      const cax = (fa.bbox.min_x + fa.bbox.max_x) * 0.5;
+      const cay = (fa.bbox.min_y + fa.bbox.max_y) * 0.5;
+      for (let j = 0; j < flights.length; j++) {
+        if (coreVisited[j]) continue;
+        const fb = flights[j];
+        const cbx = (fb.bbox.min_x + fb.bbox.max_x) * 0.5;
+        const cby = (fb.bbox.min_y + fb.bbox.max_y) * 0.5;
+        if (Math.hypot((cbx - cax) * scaleToM, (cby - cay) * scaleToM) <= 3.6) {
+          coreVisited[j] = 1;
+          queue.push(j);
+        }
+      }
+    }
+
+    const allSegs = coreFlights.flatMap((fl) => fl.segs);
+    const bbox = bboxOfPoints(allSegs.flatMap((s) => [[s.x1, s.y1], [s.x2, s.y2]]));
+    const ccx = (bbox.min_x + bbox.max_x) * 0.5;
+    const ccy = (bbox.min_y + bbox.max_y) * 0.5;
+    const matchingRoom = stairRooms.find(
+      (r) =>
+        r.bbox &&
+        ccx >= r.bbox.min_x - 1.5 / Math.max(scaleToM, 1e-5) &&
+        ccx <= r.bbox.max_x + 1.5 / Math.max(scaleToM, 1e-5) &&
+        ccy >= r.bbox.min_y - 1.5 / Math.max(scaleToM, 1e-5) &&
+        ccy <= r.bbox.max_y + 1.5 / Math.max(scaleToM, 1e-5)
+    );
+    const bboxAreaM2 =
+      Math.round(
+        Math.abs(bbox.max_x - bbox.min_x) *
+          scaleToM *
+          Math.abs(bbox.max_y - bbox.min_y) *
+          scaleToM *
+          100
+      ) / 100;
+    const flightWidthM =
+      Math.round(
+        (coreFlights.reduce((a, fl) => a + fl.flightWidthM, 0) / coreFlights.length) * 100
+      ) / 100;
+    const treadCount = allSegs.length;
+    const riserCount = Math.max(treadCount + coreFlights.length, Math.round(floorHeightM / 0.15));
+    const railingLengthM =
+      Math.round(
+        (coreFlights.reduce((a, fl) => a + Math.max(fl.runM, 2.2), 0) + flightWidthM * 0.8) * 10
+      ) / 10;
+
+    cores.push({
+      id: `stair_${cores.length + 1}`,
+      bbox,
+      areaM2: matchingRoom ? matchingRoom.areaM2 : bboxAreaM2,
+      treadCount,
+      riserCount,
+      flightWidthM,
+      railingLengthM,
+      treadLines: allSegs.map((s) => ({ x1: s.x1, y1: s.y1, x2: s.x2, y2: s.y2 })),
+    });
+  }
+
+  return cores;
 }
 
 function pointInAnyBox(x: number, y: number, boxes: WorldBBox[], pad = 0): boolean {
@@ -1419,7 +1881,9 @@ export function classifySheetViewType(
   const datumByElev = new Map<number, SectionDatum>();
   for (const d of rawDatums) {
     if (datumByElev.has(d.elev)) continue;
-    const nearbyLabel = labelTexts.find((lt) => Math.abs(lt.y - d.y) * scaleToM <= 0.65);
+    const nearbyLabel = labelTexts
+      .filter((lt) => !/beam\s*bottom/i.test(lt.text) && Math.abs(lt.y - d.y) * scaleToM <= 0.65)
+      .sort((a, b) => Math.abs(a.y - d.y) - Math.abs(b.y - d.y))[0];
     datumByElev.set(d.elev, {
       label: nearbyLabel ? `${nearbyLabel.text} (${d.elev >= 0 ? '+' : ''}${d.elev.toFixed(2)} m)` : `${d.elev >= 0 ? '+' : ''}${d.elev.toFixed(2)} m`,
       elevationM: d.elev,
@@ -1428,6 +1892,44 @@ export function classifySheetViewType(
   }
   const sectionDatums = Array.from(datumByElev.values()).sort((a, b) => a.elevationM - b.elevationM);
   const uniqueDatumYs = new Set(sectionDatums.map((d) => Math.round(d.y * scaleToM * 2) / 2));
+
+  // Extract beam depth near BEAM BOTTOM LVL labels (e.g. 0.45 m on Section-BB)
+  const beamBottomLabels = textsInScope.filter((t: any) =>
+    /\bbeam\s*bottom\b/i.test(stripDxfMtext(String(t.text || '')))
+  );
+  const numericDims: { x: number; y: number; valM: number }[] = [];
+  for (const t of textsInScope) {
+    const s = stripDxfMtext(String(t.text || '')).trim();
+    const m = s.match(/^(\d+(?:\.\d{1,3})?)\s*(?:m|mt|mtr|m\.|mt\.)?$/i);
+    if (!m) continue;
+    let valM = parseFloat(m[1]);
+    if (valM >= 200 && valM <= 950) valM /= 1000;
+    if (valM >= 0.25 && valM <= 0.9) {
+      numericDims.push({ x: t.x, y: t.y, valM: Math.round(valM * 100) / 100 });
+    }
+  }
+  const beamDepthSamples: number[] = [];
+  for (const bl of beamBottomLabels) {
+    let bestVal: number | undefined;
+    let bestScore = Infinity;
+    for (const nd of numericDims) {
+      const dxM = Math.abs(nd.x - bl.x) * scaleToM;
+      const dyM = Math.abs(nd.y - bl.y) * scaleToM;
+      if (dyM <= 1.2 && dxM <= 6.0) {
+        const sc = dyM * 2 + dxM * 0.2;
+        if (sc < bestScore) {
+          bestScore = sc;
+          bestVal = nd.valM;
+        }
+      }
+    }
+    if (bestVal !== undefined) beamDepthSamples.push(bestVal);
+  }
+  beamDepthSamples.sort((a, b) => a - b);
+  const inferredBeamDepthM =
+    beamDepthSamples.length > 0
+      ? beamDepthSamples[Math.floor(beamDepthSamples.length / 2)]
+      : undefined;
 
   // Count horizontal SLAB cut bands
   let slabBands = 0;
@@ -1498,6 +2000,253 @@ export function classifySheetViewType(
     sectionDatums,
     inferredFloorHeightM,
     inferredPlinthHeightM,
+    inferredBeamDepthM: viewType === 'vertical_section' ? inferredBeamDepthM : undefined,
+  };
+}
+
+/**
+ * Extracts a structured vertical BuildingStackProfile from a section CAD sheet.
+ */
+export function extractBuildingStackFromSection(
+  sectionRaw: any,
+  sheetName = 'Section',
+  sheetId?: string
+): BuildingStackProfile | null {
+  if (!sectionRaw) return null;
+  const view = classifySheetViewType(sectionRaw);
+  if (view.viewType !== 'vertical_section' || view.sectionDatums.length < 2) {
+    return null;
+  }
+
+  const beamDepthM = view.inferredBeamDepthM ?? 0.45;
+  const plinthHeightM = view.inferredPlinthHeightM ?? 3.8;
+  const typicalStoreyHeightM = view.inferredFloorHeightM ?? 3.0;
+  const positiveDatums = view.sectionDatums.filter((d) => d.elevationM >= 2.0);
+  const levels: BuildingFloorLevel[] = [];
+
+  for (let i = 0; i < positiveDatums.length; i++) {
+    const d = positiveDatums[i];
+    const prevElev = i === 0 ? 0 : positiveDatums[i - 1].elevationM;
+    const storeyHeightM = Math.round((d.elevationM - prevElev) * 100) / 100;
+    const clearHeightM = Math.round(Math.max(0.5, storeyHeightM - beamDepthM) * 100) / 100;
+    const low = d.label.toLowerCase();
+
+    let kind: BuildingFloorLevel['kind'] = 'typical';
+    if (i === 0 && d.elevationM <= 5.5) {
+      kind = 'plinth';
+    } else if (/stair\s*cabin|ohwt|o\.?h\.?w\.?t|water\s*tank|mumty|head\s*room/i.test(low)) {
+      kind = 'roof';
+    } else if (/terrace/i.test(low)) {
+      kind = 'terrace';
+    } else if (storeyHeightM < 2.5 || storeyHeightM > 4.5) {
+      kind = 'roof';
+    }
+
+    levels.push({
+      label: d.label,
+      elevationM: d.elevationM,
+      storeyHeightM,
+      clearHeightM,
+      kind,
+    });
+  }
+
+  const totalUpperFloors = Math.max(
+    1,
+    levels.filter((l) => l.kind === 'typical').length
+  );
+
+  return {
+    sourceSheetId: sheetId,
+    sourceSheetName: sheetName,
+    plinthHeightM,
+    typicalStoreyHeightM,
+    beamDepthM,
+    clearTypicalHeightM: Math.round(Math.max(0.5, typicalStoreyHeightM - beamDepthM) * 100) / 100,
+    clearPlinthHeightM: Math.round(Math.max(0.5, plinthHeightM - beamDepthM) * 100) / 100,
+    totalUpperFloors,
+    levels,
+  };
+}
+
+/**
+ * Scans all sheets in a multi-sheet DXF for Section sheets (e.g. SECTION - BB)
+ * and synthesizes the canonical 3D BuildingStackProfile for height propagation.
+ */
+export function synthesizeBuildingStack(
+  masterRawData: any,
+  sheets: any[] = [],
+  cropFn?: (fullRaw: any, sheet: any) => any
+): BuildingStackProfile | null {
+  if (!masterRawData) return null;
+  if (!sheets || sheets.length === 0) {
+    const activeName =
+      masterRawData?.active_sheet?.name || masterRawData?.active_sheet?.title || 'Section';
+    return extractBuildingStackFromSection(masterRawData, activeName, masterRawData?.active_sheet?.id);
+  }
+
+  const prioritized = [...sheets].sort((a, b) => {
+    const aSec =
+      String(a?.category || '').toLowerCase() === 'section' ||
+      /\bsection\b/i.test(`${a?.name || ''} ${a?.title || ''}`)
+        ? 1
+        : 0;
+    const bSec =
+      String(b?.category || '').toLowerCase() === 'section' ||
+      /\bsection\b/i.test(`${b?.name || ''} ${b?.title || ''}`)
+        ? 1
+        : 0;
+    return bSec - aSec;
+  });
+
+  let best: BuildingStackProfile | null = null;
+  for (const s of prioritized) {
+    const sRaw = cropFn ? cropFn(masterRawData, s) : masterRawData;
+    const name = s?.name || s?.title || 'Section';
+    const profile = extractBuildingStackFromSection(sRaw, name, s?.id);
+    if (!profile) continue;
+    if (!best || profile.levels.length > best.levels.length) {
+      best = profile;
+    }
+  }
+  return best;
+}
+
+/**
+ * Infers repeat floor count for a sheet inside a multi-floor building stack
+ * (e.g. Typical Floor repeats across unassigned upper storeys, Ground/Terrace = 1).
+ */
+export function inferFloorMultiplierForSheet(
+  sheetName: string,
+  allFloorPlanNames: string[] = [],
+  stack?: BuildingStackProfile | null
+): number {
+  const name = String(sheetName || '');
+  if (/\b(ground|plinth|stilt|parking|terrace|roof|basement)\b/i.test(name)) return 1;
+  if (/\b(?:1st|2nd|3rd|4th|5th|6th|7th|8th|9th|first|second|third|fourth|fifth)\b/i.test(name)) {
+    return 1;
+  }
+  if (/\btypical\b/i.test(name) && stack && stack.totalUpperFloors > 1) {
+    const explicitUpper = allFloorPlanNames.filter((other) => {
+      if (!other || other === name) return false;
+      return /\b(?:1st|2nd|3rd|4th|5th|6th|7th|8th|9th|first|second|third|fourth|fifth)\b/i.test(
+        other
+      ) && !/\btypical\b/i.test(other);
+    }).length;
+    return Math.max(1, stack.totalUpperFloors - explicitUpper);
+  }
+  return 1;
+}
+
+export interface BuildingStackSheetRow {
+  sheetId: string;
+  sheetName: string;
+  floorMultiplier: number;
+  floorHeightM: number;
+  beamDepthM: number;
+  clearHeightM: number;
+  flooringM2: number;
+  masonryM3: number;
+  sheetTotalCost: number;
+  rolledUpCost: number;
+}
+
+/**
+ * Aggregates multi-floor sheet QTO records weighted by each sheet's floorMultiplier.
+ */
+export function computeBuildingStackRollup(records: SheetEstimateRecord[]) {
+  let masonryM3 = 0;
+  let blocksCount = 0;
+  let flooringM2 = 0;
+  let intPlasterM2 = 0;
+  let extPlasterM2 = 0;
+  let skirtingM = 0;
+  let totalCost = 0;
+  let totalFloorsCount = 0;
+
+  const openingMap = new Map<string, OpeningScheduleRow>();
+  const orderMap = new Map<
+    string,
+    { item: string; orderQuantity: number; commercialUnit: string; estimatedCost: number }
+  >();
+  const sheetRows: BuildingStackSheetRow[] = [];
+
+  for (const rec of records) {
+    const mult = Math.max(1, Math.round(rec.floorMultiplier ?? 1));
+    const s = rec.summary;
+    if (!s) continue;
+
+    totalFloorsCount += mult;
+    masonryM3 += (s.totalMasonryVolumeM3 || 0) * mult;
+    blocksCount += (s.totalBlocksRequired || 0) * mult;
+    flooringM2 += (s.totalFlooringAreaM2 || 0) * mult;
+    intPlasterM2 += (s.internalPlasterAreaM2 || 0) * mult;
+    extPlasterM2 += (s.externalPlasterAreaM2 || 0) * mult;
+    skirtingM += (s.totalSkirtingLengthM || 0) * mult;
+    const rolledCost = (s.totalCost || 0) * mult;
+    totalCost += rolledCost;
+
+    const beamD = rec.parameters.beamDepthM || 0;
+    const flH = rec.parameters.floorHeightM || 3.0;
+    sheetRows.push({
+      sheetId: rec.sheetId,
+      sheetName: rec.sheetName,
+      floorMultiplier: mult,
+      floorHeightM: flH,
+      beamDepthM: beamD,
+      clearHeightM: Math.round(Math.max(0.5, flH - beamD) * 100) / 100,
+      flooringM2: Math.round((s.totalFlooringAreaM2 || 0) * mult * 100) / 100,
+      masonryM3: Math.round((s.totalMasonryVolumeM3 || 0) * mult * 100) / 100,
+      sheetTotalCost: Math.round(s.totalCost || 0),
+      rolledUpCost: Math.round(rolledCost),
+    });
+
+    for (const op of s.openingSchedule || []) {
+      const key = `${op.mark}_${op.sizeLabel}`;
+      const cur = openingMap.get(key);
+      if (cur) {
+        cur.count += op.count * mult;
+        cur.totalAreaM2 = Math.round((cur.totalAreaM2 + op.totalAreaM2 * mult) * 100) / 100;
+        cur.amount += op.amount * mult;
+      } else {
+        openingMap.set(key, {
+          ...op,
+          count: op.count * mult,
+          totalAreaM2: Math.round(op.totalAreaM2 * mult * 100) / 100,
+          amount: op.amount * mult,
+        });
+      }
+    }
+
+    for (const ord of s.orderQuantities || []) {
+      const cur = orderMap.get(ord.id);
+      if (cur) {
+        cur.orderQuantity = Math.round((cur.orderQuantity + ord.orderQuantity * mult) * 10) / 10;
+        cur.estimatedCost += ord.estimatedCost * mult;
+      } else {
+        orderMap.set(ord.id, {
+          item: ord.item,
+          orderQuantity: Math.round(ord.orderQuantity * mult * 10) / 10,
+          commercialUnit: ord.commercialUnit,
+          estimatedCost: ord.estimatedCost * mult,
+        });
+      }
+    }
+  }
+
+  return {
+    sheetCount: sheetRows.length,
+    totalFloorsCount,
+    masonryM3: Math.round(masonryM3 * 100) / 100,
+    blocksCount,
+    flooringM2: Math.round(flooringM2 * 100) / 100,
+    intPlasterM2: Math.round(intPlasterM2 * 100) / 100,
+    extPlasterM2: Math.round(extPlasterM2 * 100) / 100,
+    skirtingM: Math.round(skirtingM * 100) / 100,
+    totalCost: Math.round(totalCost),
+    sheetRows,
+    openings: Array.from(openingMap.values()),
+    orders: Array.from(orderMap.values()),
   };
 }
 
@@ -3098,18 +3847,31 @@ export function inferArchitecturalFromCad(
       sectionDatums: view.sectionDatums,
       inferredFloorHeightM: view.inferredFloorHeightM,
       inferredPlinthHeightM: view.inferredPlinthHeightM,
+      inferredBeamDepthM: view.inferredBeamDepthM,
       excludedTitleZones: fence.excludedZones,
       excludedVoids: [],
       wallSegments: [],
       columnFootprints: [],
+      columns: [],
+      sunkSlabs: [],
+      projections: [],
+      staircases: [],
     };
   }
 
   const layerStats = analyzeCadLayers(rawData, 'architectural', box, roleOverrides, fence);
   const roleByLayer = new Map(layerStats.map((l) => [l.name, l.inferredRole]));
+  const floorHeightM = view.inferredFloorHeightM || 3.0;
 
   // 1) Parallel-ribbon wall pairing, measured thickness split, column deduction & railing vs parapet split
-  const columnFootprints = extractColumnFootprints(rawData, scaleToM, box, fence);
+  const columns = extractRccColumns(rawData, scaleToM, box, fence, floorHeightM);
+  const padWorld = 0.01 / Math.max(scaleToM, 1e-5);
+  const columnFootprints: WorldBBox[] = columns.map((c) => ({
+    min_x: c.bbox.min_x - padWorld,
+    min_y: c.bbox.min_y - padWorld,
+    max_x: c.bbox.max_x + padWorld,
+    max_y: c.bbox.max_y + padWorld,
+  }));
   const ribbon = pairParallelWallRibbons(
     rawData,
     scaleToM,
@@ -3412,20 +4174,44 @@ export function inferArchitecturalFromCad(
     paramPatch.beamDepthM = 0.45;
   }
 
+  const sunkSlabs = extractSunkenSlabs(
+    rawData,
+    scaleToM,
+    box,
+    fence,
+    roleByLayer,
+    rawData?.texts || []
+  );
+  const projections = extractChajjaProjections(rawData, scaleToM, box, fence, texts);
+  const staircases = extractStaircaseCores(rawData, scaleToM, box, fence, rooms, floorHeightM);
+  const enrichedVoids: ExcludedVoidPolygon[] = excludedVoids.map((v) => {
+    const perimeterM = Math.round(polyLengthWorld(v.boundaryPolygon, true) * scaleToM * 100) / 100;
+    return {
+      ...v,
+      perimeterM,
+      shaftPlasterM2: Math.round(perimeterM * floorHeightM * 100) / 100,
+    };
+  });
+
   return {
     rooms,
     openings,
     paramPatch,
-    summaryNote: `Inferred ${rooms.length} room(s), ${openings.reduce((a, o) => a + o.count, 0)} opening(s), Ext Wall ${extWallLengthM}m, Int Wall ${intWallLengthM}m${parapetWallLengthM > 0 ? `, Parapet ${parapetWallLengthM}m` : ''}${railingLengthM > 0 ? `, Railing ${railingLengthM}m` : ''}`,
+    summaryNote: `Inferred ${rooms.length} room(s), ${openings.reduce((a, o) => a + o.count, 0)} opening(s), Ext Wall ${extWallLengthM}m, Int Wall ${intWallLengthM}m${parapetWallLengthM > 0 ? `, Parapet ${parapetWallLengthM}m` : ''}${railingLengthM > 0 ? `, Railing ${railingLengthM}m` : ''}${columns.length > 0 ? `, ${columns.length} col(s)` : ''}`,
     viewType: view.viewType,
     viewReason: view.reason,
     sectionDatums: view.sectionDatums,
     inferredFloorHeightM: view.inferredFloorHeightM,
     inferredPlinthHeightM: view.inferredPlinthHeightM,
+    inferredBeamDepthM: view.inferredBeamDepthM,
     excludedTitleZones: fence.excludedZones,
-    excludedVoids,
+    excludedVoids: enrichedVoids,
     wallSegments: ribbon.wallSegments,
     columnFootprints,
+    columns,
+    sunkSlabs,
+    projections,
+    staircases,
   };
 }
 
@@ -3435,6 +4221,7 @@ export function inferArchitecturalFromCad(
 export interface ElectricalInferenceResult {
   points: (ElectricalPointItem & { sourceLayer?: string })[];
   measuredConduitM: number;
+  measurementMode: MepMeasurementMode;
   paramPatch: Partial<ElectricalParameters>;
   summaryNote: string;
 }
@@ -3502,6 +4289,11 @@ export function inferElectricalFromCad(
     }
   }
 
+  const hasExplicitElectrical = bucket.size > 0 || measuredConduitM > 0;
+  const measurementMode: MepMeasurementMode = hasExplicitElectrical
+    ? 'measured'
+    : 'parametric_allowance';
+
   // If drawing is architectural (room tags present, no explicit electrical symbols yet), infer baseline per room!
   if (bucket.size === 0) {
     const archRes = inferArchitecturalFromCad(rawData, box);
@@ -3555,10 +4347,14 @@ export function inferElectricalFromCad(
   return {
     points,
     measuredConduitM: Math.round(measuredConduitM * 10) / 10,
+    measurementMode,
     paramPatch,
-    summaryNote: `Detected ${totalPts} electrical point(s)${
-      measuredConduitM > 0 ? ` & ${measuredConduitM.toFixed(1)}m conduit runs` : ''
-    }`,
+    summaryNote:
+      measurementMode === 'parametric_allowance'
+        ? `No MEP layers found — Parametric allowance (${totalPts} room-based point(s), 0.0m measured conduit)`
+        : `Detected ${totalPts} electrical point(s)${
+            measuredConduitM > 0 ? ` & ${measuredConduitM.toFixed(1)}m conduit runs` : ''
+          }`,
   };
 }
 
@@ -3567,6 +4363,8 @@ export function inferElectricalFromCad(
 // ============================================================================
 export interface PlumbingInferenceResult {
   fixtures: (PlumbingFixtureItem & { sourceLayer?: string })[];
+  measuredPipeM: number;
+  measurementMode: MepMeasurementMode;
   paramPatch: Partial<PlumbingParameters>;
   summaryNote: string;
 }
@@ -3610,6 +4408,12 @@ export function inferPlumbingFromCad(
     else if (/^(UR|URINAL)$/.test(s)) bumpFix('urinal', 'Wall-Hung Urinals', 1, lyr);
     else if (/^(FT|FD|NT|NAHANI|FLOOR\s*TRAP|GULLY|GT)$/.test(s)) bumpFix('floor_trap', 'Nahani / Floor Traps', 1, lyr);
   }
+
+  const measuredPipeM = Math.round((cpvc15 + cpvc20 + cpvc25 + pvc75 + pvc110) * 10) / 10;
+  const hasExplicitPlumbing = fixMap.size > 0 || measuredPipeM > 0;
+  const measurementMode: MepMeasurementMode = hasExplicitPlumbing
+    ? 'measured'
+    : 'parametric_allowance';
 
   // Fallback: infer sanitary fixtures from detected Toilets / Baths / Kitchens on architectural layers
   if (fixMap.size === 0) {
@@ -3677,8 +4481,13 @@ export function inferPlumbingFromCad(
 
   return {
     fixtures,
+    measuredPipeM,
+    measurementMode,
     paramPatch,
-    summaryNote: `Detected ${totalFix} sanitary fixture(s), Supply ${(cpvc15 + cpvc20 + cpvc25).toFixed(1)}m, Drain ${(pvc75 + pvc110).toFixed(1)}m`,
+    summaryNote:
+      measurementMode === 'parametric_allowance'
+        ? `No MEP layers found — Parametric allowance (${totalFix} room-inferred fixture(s), 0.0m CAD pipe · est. Supply ${(cpvc15 + cpvc20 + cpvc25).toFixed(1)}m / Drain ${(pvc75 + pvc110).toFixed(1)}m)`
+        : `Detected ${totalFix} sanitary fixture(s), Supply ${(cpvc15 + cpvc20 + cpvc25).toFixed(1)}m, Drain ${(pvc75 + pvc110).toFixed(1)}m`,
   };
 }
 
@@ -3687,6 +4496,8 @@ export function inferPlumbingFromCad(
 // ============================================================================
 export interface FireInferenceResult {
   items: (FireProtectionItem & { sourceLayer?: string })[];
+  measuredPipeM: number;
+  measurementMode: MepMeasurementMode;
   paramPatch: Partial<FireProtectionParameters>;
   summaryNote: string;
 }
@@ -3735,6 +4546,12 @@ export function inferFireFromCad(
     else if (/^(FE\d*|ABC|CO2|EXTINGUISHER)$/.test(s)) bump('extinguisher', 'Portable Fire Extinguishers', 1, 'IS 15683 Marked', lyr);
   }
 
+  const measuredPipeM = Math.round((riserM + branchM) * 10) / 10;
+  const hasExplicitFire = itemMap.size > 0 || measuredPipeM > 0;
+  const measurementMode: MepMeasurementMode = hasExplicitFire
+    ? 'measured'
+    : 'parametric_allowance';
+
   // Estimate floor footprint area from cropped box or CAD drawing bounds
   let floorAreaM2 = 0;
   const b = box || rawData?.bbox_raw;
@@ -3774,12 +4591,17 @@ export function inferFireFromCad(
 
   return {
     items,
+    measuredPipeM,
+    measurementMode,
     paramPatch: {
       totalFloorAreaM2: floorAreaM2,
       riserPipeLengthM: Math.round(riserM * 10) / 10,
       branchPipeLengthM: Math.round(branchM * 10) / 10,
     },
-    summaryNote: `Floor footprint ~${floorAreaM2}m² · ${items.reduce((a, i) => a + i.count, 0)} fire apparatus · ${(riserM + branchM).toFixed(1)}m MS piping`,
+    summaryNote:
+      measurementMode === 'parametric_allowance'
+        ? `No MEP layers found — Parametric allowance (~${floorAreaM2}m² NBC footprint · 0.0m CAD pipe · est. ${(riserM + branchM).toFixed(1)}m MS piping)`
+        : `Floor footprint ~${floorAreaM2}m² · ${items.reduce((a, i) => a + i.count, 0)} fire apparatus · ${(riserM + branchM).toFixed(1)}m MS piping`,
   };
 }
 

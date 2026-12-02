@@ -20,7 +20,11 @@ import {
 import { calculateElectricalTakeoff } from './electricalMath';
 import { cropRawDataToSheet } from '../../SheetSelectorModal';
 import { CadEstimatorCanvas, WorldBBox } from '../shared/CadEstimatorCanvas';
-import { analyzeCadLayers, inferElectricalFromCad } from '../shared/cadLayerInference';
+import {
+  analyzeCadLayers,
+  inferElectricalFromCad,
+  MepMeasurementMode,
+} from '../shared/cadLayerInference';
 import { EstimatorWorkstationShell } from '../shared/EstimatorWorkstationShell';
 
 interface ElectricalEstimatorPageProps {
@@ -93,6 +97,9 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
     () => savedState.roleOverrides || {}
   );
   const [scanBox, setScanBox] = useState<WorldBBox | null>(() => savedState.scanBox || null);
+  const [measurementMode, setMeasurementMode] = useState<MepMeasurementMode>(
+    () => savedState.measurementMode || 'measured'
+  );
   const [lastScanNote, setLastScanNote] = useState<string>('');
 
   const [highlightedLayers, setHighlightedLayers] = useState<string[]>([]);
@@ -127,6 +134,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
         points,
         roleOverrides,
         scanBox,
+        measurementMode,
         notes,
         summary,
         updatedAt: new Date().toISOString(),
@@ -139,6 +147,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
       setPoints(target.points || []);
       setRoleOverrides(target.roleOverrides || {});
       setScanBox(target.scanBox || null);
+      setMeasurementMode(target.measurementMode || 'measured');
       setNotes(target.notes || '');
     } else {
       setScanBox(null);
@@ -150,6 +159,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
       if (nextRaw) {
         const res = inferElectricalFromCad(nextRaw, null, roleOverrides);
         setPoints(res.points);
+        setMeasurementMode(res.measurementMode);
         setLastScanNote(res.summaryNote);
       }
     }
@@ -168,6 +178,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
         boxOverride !== undefined ? boxOverride : scanBox,
         overridesOverride || roleOverrides
       );
+      setMeasurementMode(res.measurementMode);
       if (res.points.length > 0) setPoints(res.points);
       if (Object.keys(res.paramPatch).length > 0) {
         setParams((prev) => ({ ...prev, ...res.paramPatch }));
@@ -214,6 +225,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
           points,
           roleOverrides,
           scanBox,
+          measurementMode,
           notes,
           summary,
           updatedAt: new Date().toISOString(),
@@ -234,6 +246,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
           points,
           roleOverrides,
           scanBox,
+          measurementMode,
           notes,
           summary,
         },
@@ -251,6 +264,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
           points,
           roleOverrides,
           scanBox,
+          measurementMode,
           summary,
           by_sheet: updatedBySheet,
           versions: nextVersions,
@@ -443,7 +457,18 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
               <div className="p-3.5 rounded-xl bg-zinc-900/70 border border-white/[0.08] space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                   <div className="min-w-0">
-                    <h2 className="text-xs font-medium text-zinc-100">Electrical layer & symbol detection</h2>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <h2 className="text-xs font-medium text-zinc-100">Electrical layer & symbol detection</h2>
+                      <span
+                        className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                          measurementMode === 'parametric_allowance'
+                            ? 'bg-amber-400/15 text-amber-300 border-amber-400/30'
+                            : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                        }`}
+                      >
+                        {measurementMode === 'parametric_allowance' ? 'Parametric allowance' : 'Measured from CAD'}
+                      </span>
+                    </div>
                     <p className="text-[11px] text-zinc-400 mt-0.5">
                       Counts fixture symbols, switchboard tags, and conduit polylines; falls back to room-by-room load inference on architectural plans
                     </p>
@@ -479,6 +504,19 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
                     </button>
                   </div>
                 </div>
+                {measurementMode === 'parametric_allowance' && (
+                  <div className="flex items-start gap-2.5 text-[11px] text-amber-200 bg-amber-400/10 border border-amber-400/30 rounded-lg px-3 py-2">
+                    <AlertTriangle className="w-4 h-4 text-amber-300 shrink-0 mt-0.5" />
+                    <div className="min-w-0">
+                      <div className="font-medium text-amber-300">
+                        No MEP Layers Found — Parametric Allowance Mode
+                      </div>
+                      <p className="text-amber-200/80 mt-0.5">
+                        No dedicated electrical layers or symbol callouts exist on this sheet (0.0 m CAD-measured conduit). Point counts use editable room-based allowances until electrical layers are mapped below.
+                      </p>
+                    </div>
+                  </div>
+                )}
                 {lastScanNote && (
                   <div className="text-[11px] text-zinc-300 bg-zinc-950/80 border border-white/[0.06] rounded-lg px-3 py-2 tabular-nums">
                     {lastScanNote}
@@ -773,6 +811,15 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
                     <span className="text-xs font-medium text-zinc-200">Electrical bill of quantities</span>
                     <span className="ml-2 text-[10px] font-mono text-amber-300 bg-amber-400/10 border border-amber-400/20 px-1.5 py-0.5 rounded">
                       {activeSheetName}
+                    </span>
+                    <span
+                      className={`ml-1.5 text-[10px] font-mono px-1.5 py-0.5 rounded border ${
+                        measurementMode === 'parametric_allowance'
+                          ? 'bg-amber-400/15 text-amber-300 border-amber-400/30'
+                          : 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                      }`}
+                    >
+                      {measurementMode === 'parametric_allowance' ? 'Parametric' : 'Measured'}
                     </span>
                   </div>
                   <span className="text-xs font-semibold text-amber-400 tabular-nums">

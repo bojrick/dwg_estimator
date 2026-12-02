@@ -341,6 +341,7 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
         activeLegendTable: activeLegend || undefined,
         lines: activeRaw.lines || [],
         polylines: activeRaw.polylines || [],
+        hatches: activeRaw.hatches || [],
         scaleToM: activeRaw.scale_to_m || 0.001,
       }
     );
