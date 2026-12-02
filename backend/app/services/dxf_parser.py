@@ -225,7 +225,7 @@ def _classify_sheet_view_type(
         return "vertical_section"
     if len(unique_datum_ys) >= 4 and slab_bands < 3 and room_keywords_found < 3:
         return "facade_elevation"
-    if category == "structural_plan" or _DETAIL_TITLE_RE.search(tu_main):
+    if (category == "structural_plan" or _DETAIL_TITLE_RE.search(tu_main)) and room_keywords_found < 3:
         return "detail_schedule"
     return "floor_plan"
 
@@ -848,13 +848,24 @@ def extract_dxf_raw_entities(
         unit_detection_reason = "User manual unit override"
     else:
         explicit_unit = None
+        imperial_token_hits = 0
+        imperial_token_re = re.compile(r"\d+\s*'\s*-?\s*\d*\s*(?:\"|in)?|\b\d{2,3}\s*\"\s*[xX×]\s*\d{2,3}\s*\"")
         for t in raw_texts:
-            tu = t["text"].upper()
+            txt_raw = t["text"]
+            tu = txt_raw.upper()
+            if imperial_token_re.search(txt_raw):
+                imperial_token_hits += 1
             if "DIMENSION" in tu and ("IN MT" in tu or "IN METER" in tu or "IN METRE" in tu):
-                explicit_unit = ("m", 1.0, f"General Note: '{t['text'][:50]}'")
+                explicit_unit = ("m", 1.0, f"General Note: '{txt_raw[:50]}'")
                 break
             if "DIMENSION" in tu and ("IN MM" in tu or "IN MILLIMETER" in tu):
-                explicit_unit = ("mm", 0.001, f"General Note: '{t['text'][:50]}'")
+                explicit_unit = ("mm", 0.001, f"General Note: '{txt_raw[:50]}'")
+                break
+            if ("FEET" in tu and "INCH" in tu) or ("DIMENSION" in tu and "IN INCH" in tu):
+                explicit_unit = ("in", 0.0254, f"General Note: '{txt_raw[:50]}'")
+                break
+            if "DIMENSION" in tu and ("IN FEET" in tu or "IN FT" in tu):
+                explicit_unit = ("ft", 0.3048, f"General Note: '{txt_raw[:50]}'")
                 break
 
         wall_lens = [
@@ -870,9 +881,28 @@ def extract_dxf_raw_entities(
                 cw, cd = max(pxs) - min(pxs), max(pys) - min(pys)
                 if cw > 1e-4 and cd > 1e-4:
                     col_dims.append(min(cw, cd))
+        door_spans = [
+            max(float(ins.get("width_raw", 0) or 0), float(ins.get("depth_raw", 0) or 0))
+            for ins in raw_inserts
+            if "DOOR" in str(ins.get("block_name", "")).upper() or "DOOR" in str(ins.get("layer", "")).upper()
+        ]
+        door_spans = [d for d in door_spans if d > 0]
 
         if explicit_unit is not None:
             unit_name, scale_to_m, unit_detection_reason = explicit_unit
+        elif insunits == 0 and (
+            imperial_token_hits >= 2
+            or (
+                imperial_token_hits >= 1
+                and (
+                    (col_dims and 10.0 <= sorted(col_dims)[len(col_dims) // 2] <= 26.0)
+                    or (door_spans and 28.0 <= sorted(door_spans)[len(door_spans) // 2] <= 44.0)
+                    or (max_x - min_x) >= 120.0
+                )
+            )
+        ):
+            unit_name, scale_to_m = "in", 0.0254
+            unit_detection_reason = f"Imperial inches heuristic ({imperial_token_hits} ft/in tokens)"
         elif col_dims:
             col_dims.sort()
             med_col = col_dims[len(col_dims) // 2]

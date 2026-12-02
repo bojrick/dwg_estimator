@@ -31,7 +31,16 @@ import {
   SheetEstimateRecord,
   EstimateVersion,
   BuildingStackProfile,
+  CURRENT_ARCH_INFERENCE_VERSION,
 } from './types';
+
+export function isArchCacheStale(record: any): boolean {
+  if (!record) return false;
+  const hasData =
+    (Array.isArray(record.rooms) && record.rooms.length > 0) ||
+    (Array.isArray(record.openings) && record.openings.length > 0);
+  return hasData && (Number(record.inferenceVersion) || 0) < CURRENT_ARCH_INFERENCE_VERSION;
+}
 import { calculateArchTakeoff } from './archMath';
 import { cropRawDataToSheet } from '../../SheetSelectorModal';
 import { CadEstimatorCanvas, WorldBBox } from '../shared/CadEstimatorCanvas';
@@ -90,12 +99,14 @@ const DEFAULT_PARAMS: ArchitecturalParameters = {
   currency: '₹',
 };
 
-const ARCH_ROLE_OPTIONS: { value: string; label: string }[] = [
+export const ARCH_ROLE_OPTIONS: { value: string; label: string }[] = [
   { value: 'ext_wall', label: 'External wall' },
   { value: 'int_wall', label: 'Internal wall' },
   { value: 'wall', label: 'Wall (auto split)' },
   { value: 'parapet', label: 'Parapet / balcony wall' },
   { value: 'railing', label: 'Glass / SS railing' },
+  { value: 'sunk_slab', label: 'Sunken slab / WP' },
+  { value: 'projection', label: 'Chajja / projection' },
   { value: 'door', label: 'Door / swing' },
   { value: 'window', label: 'Window / glazing' },
   { value: 'room', label: 'Room boundary' },
@@ -141,9 +152,11 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
   const [versions, setVersions] = useState<EstimateVersion[]>(() => savedState.versions || []);
 
   const initialSheetRecord = savedState.by_sheet?.[activeSheetId] || savedState;
+  const isInitialCacheStale = isArchCacheStale(initialSheetRecord);
   const hasSavedForInitialSheet = Boolean(
-    (initialSheetRecord?.rooms && initialSheetRecord.rooms.length > 0) ||
-    (initialSheetRecord?.openings && initialSheetRecord.openings.length > 0)
+    !isInitialCacheStale &&
+    ((initialSheetRecord?.rooms && initialSheetRecord.rooms.length > 0) ||
+      (initialSheetRecord?.openings && initialSheetRecord.openings.length > 0))
   );
 
   const [step, setStep] = useState<ArchStep>('scope');
@@ -261,7 +274,21 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
   );
   const applyStackHeightsToPatch = useCallback(
     (patch: Partial<ArchitecturalParameters>, sheetName: string, isFloorPlan: boolean) => {
-      if (!isFloorPlan || !buildingStack) return patch;
+      if (!isFloorPlan) return patch;
+      const isTerraceOrRoof = /\b(terrace|roof|mumty)\b/i.test(sheetName);
+      if (isTerraceOrRoof) {
+        const sc = (buildingStack?.levels || []).find((l) => /stair|cabin|mumty/i.test(l.label));
+        const cabinH = sc && sc.storeyHeightM >= 2.1 && sc.storeyHeightM <= 3.5 ? sc.storeyHeightM : 2.6;
+        return {
+          ...patch,
+          floorHeightM: cabinH,
+          beamDepthM: 0,
+          heightSourceNote: buildingStack
+            ? `Terrace stair cabin (${buildingStack.sourceSheetName})`
+            : 'Terrace stair cabin height',
+        };
+      }
+      if (!buildingStack) return patch;
       const isGroundOrPlinth = /\b(ground|plinth|stilt|parking)\b/i.test(sheetName);
       return {
         ...patch,
@@ -341,10 +368,13 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
     ]
   );
 
-  // Auto-infer on initial mount if current sheet has no saved rooms/openings
+  // Auto-infer on initial mount if current sheet has no saved rooms/openings OR saved cache is pre-v2 DCEL
   useEffect(() => {
-    if (!hasSavedForInitialSheet && activeRaw && !sheetViewInfo && rooms.length === 0 && openings.length === 0) {
+    if (!hasSavedForInitialSheet && activeRaw && !sheetViewInfo) {
       runCadInference(activeRaw, scanBox, roleOverrides, true, false);
+      if (isInitialCacheStale) {
+        showToast('Refreshed outdated cached takeoff to v2 DCEL engine');
+      }
     }
   }, [hasSavedForInitialSheet, activeRaw, sheetViewInfo]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -359,6 +389,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       sheetId: activeSheetId,
       sheetName: activeSheetName,
       updatedAt: new Date().toISOString(),
+      inferenceVersion: CURRENT_ARCH_INFERENCE_VERSION,
       parameters: params,
       rooms,
       openings,
@@ -406,7 +437,8 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
     setForceFloorPlan(false);
 
     const existing = updatedMap[nextSheetId];
-    if (existing && (existing.rooms.length > 0 || existing.openings.length > 0)) {
+    const stale = isArchCacheStale(existing);
+    if (existing && !stale && (existing.rooms.length > 0 || existing.openings.length > 0)) {
       setParams({ ...DEFAULT_PARAMS, ...existing.parameters });
       setRooms(existing.rooms);
       setOpenings(existing.openings);
@@ -432,9 +464,12 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
         !nextSheet || nextSheetId === 'all'
           ? masterRawData
           : cropRawDataToSheet(masterRawData, nextSheet);
-      setScanBox(null);
-      setNotes('');
-      const res = inferArchitecturalFromCad(nextRaw, null, roleOverrides, { forceFloorPlan: false });
+      const targetScanBox = stale ? existing?.scanBox || null : null;
+      const targetOverrides = stale ? existing?.roleOverrides || roleOverrides : roleOverrides;
+      setScanBox(targetScanBox);
+      setRoleOverrides(targetOverrides);
+      setNotes(stale ? existing?.notes || '' : '');
+      const res = inferArchitecturalFromCad(nextRaw, targetScanBox, targetOverrides, { forceFloorPlan: false });
       setSheetViewInfo({
         viewType: res.viewType,
         reason: res.viewReason,
@@ -521,6 +556,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
           roleOverrides,
           scanBox,
           notes,
+          inferenceVersion: CURRENT_ARCH_INFERENCE_VERSION,
           by_sheet: nextBySheet,
         },
       };
@@ -531,6 +567,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
         architectural_estimate: {
           active_sheet_id: activeSheetId,
           sheetName: activeSheetName,
+          inferenceVersion: CURRENT_ARCH_INFERENCE_VERSION,
           parameters: params,
           rooms,
           openings,

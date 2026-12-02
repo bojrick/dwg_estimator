@@ -429,4 +429,87 @@ describe('Plan #21 Golden QTO Benchmark Suite', () => {
     expect(fire.measurementMode).toBe('parametric_allowance');
     expect(fire.measuredPipeM).toBe(0);
   });
+
+  test('[Issue #11] Sheet #3 analyzeCadLayers includes Wall hatch in Step 1', () => {
+    const names = new Set(s3.layers.map((l) => l.name));
+    expect(names.has('Wall hatch')).toBe(true);
+    expect(s3.layers.length).toBeGreaterThanOrEqual(23);
+  });
+
+  // Strict Issue #12 passed + Issue #13 target gates
+  test('[Issue #12] Sheet #3 captures all 8 STORE bays (4 Block A + 4 Block B) & 1.15m parapet height', () => {
+    const stores = s3.inf.rooms.filter((r) => /\bstore\b/i.test(r.name));
+    expect(stores.length).toBe(8);
+    expect(s3.inf.paramPatch.parapetWallHeightM).toBeCloseTo(1.15, 2);
+  });
+
+  test.fails('[Issue #13 gate] Sheet #3 masonry deducts full opening area when extWallLengthM === 0 (~84.7 m³)', () => {
+    expect(s3.takeoff.totalMasonryVolumeM3).toBeGreaterThanOrEqual(80);
+    expect(s3.takeoff.totalMasonryVolumeM3).toBeLessThanOrEqual(90);
+  });
+
+  test('[Issue #12] Sheet #5 Ground Floor eliminates exterior setback Enclosed Room leaks, detects 5 RS shutters & marks H.P PARKING concrete', () => {
+    const exteriorEnclosed = s5.inf.rooms.filter(
+      (r) => /^Enclosed Room/i.test(r.name) && (r.areaM2 > 15 || (r.bbox?.max_x || 0) > 168.5)
+    );
+    expect(exteriorEnclosed.length).toBe(0);
+    const rs = s5.inf.openings.find((o) => o.mark === 'RS');
+    expect(rs?.count).toBe(5);
+    expect(rs?.widthM).toBeGreaterThanOrEqual(2.7);
+    const parking = s5.inf.rooms.find((r) => /parking/i.test(r.name));
+    expect(parking?.floorFinish).toBe('concrete');
+  });
+
+  test('[Issue #12] Terrace / Roof plan classifies open terrace as concrete waterproofing, parses 1.15m parapet & 0m beam depth', () => {
+    const terraceRaw = {
+      scale_to_m: 1.0,
+      bbox_raw: { min_x: 0, min_y: 0, max_x: 20, max_y: 16, width: 20, height: 16 },
+      lines: [
+        { layer: 'PARAPET', start: [2, 2], end: [18, 2] },
+        { layer: 'PARAPET', start: [18, 2], end: [18, 12] },
+        { layer: 'PARAPET', start: [18, 12], end: [2, 12] },
+        { layer: 'PARAPET', start: [2, 12], end: [2, 2] },
+      ],
+      polylines: [],
+      arcs_circles: [],
+      texts: [
+        { layer: 'TITLE', text: 'TERRACE FLOOR WORKING PLAN', x: 10, y: 14 },
+        { layer: 'NOTE', text: 'PARAPET AND BALCONY RAILING HEIGHT 1150 MM.', x: 10, y: 13.2 },
+        { layer: 'ROOM', text: 'OPEN TERRACE', x: 10, y: 7 },
+      ],
+      hatches: [],
+      inserts: [],
+    };
+    const res = inferArchitecturalFromCad(terraceRaw, null, {});
+    expect(res.paramPatch.parapetWallHeightM).toBeCloseTo(1.15, 2);
+    expect(res.paramPatch.beamDepthM).toBe(0);
+    const openTerrace = res.rooms.find((r) => /terrace/i.test(r.name));
+    expect(openTerrace?.floorFinish).toBe('concrete');
+    expect(openTerrace?.isParapetEnclosed).toBe(true);
+    expect(openTerrace?.dimensionText).toContain('Waterproofing');
+
+    // Mixed floor (habitable rooms + podium OPEN TERRACE) keeps STORE/BEDROOM non-waterproofing
+    const mixedRaw = {
+      ...terraceRaw,
+      lines: [
+        { layer: 'WALL', start: [2, 2], end: [2, 12] },
+        { layer: 'WALL', start: [2, 12], end: [8, 12] },
+        { layer: 'WALL', start: [8, 12], end: [8, 2] },
+        { layer: 'WALL', start: [8, 2], end: [2, 2] },
+        { layer: 'PARAPET', start: [8, 2], end: [18, 2] },
+        { layer: 'PARAPET', start: [18, 2], end: [18, 12] },
+        { layer: 'PARAPET', start: [18, 12], end: [8, 12] },
+      ],
+      texts: [
+        { layer: 'NOTE', text: 'PARAPET AND BALCONY RAILING HEIGHT 1150 MM.', x: 10, y: 13.2 },
+        { layer: 'ROOM', text: 'BEDROOM', x: 5, y: 7 },
+        { layer: 'ROOM', text: 'OPEN TERRACE', x: 13, y: 7 },
+      ],
+    };
+    const mixedRes = inferArchitecturalFromCad(mixedRaw, null, {});
+    const bed = mixedRes.rooms.find((r) => /bedroom/i.test(r.name));
+    const podium = mixedRes.rooms.find((r) => /terrace/i.test(r.name));
+    expect(bed?.floorFinish).toBe('vitrified_tile');
+    expect(podium?.floorFinish).toBe('concrete');
+  });
 });

@@ -197,10 +197,13 @@ export interface ArchTakeoffSummary {
   totalCost: number;
 }
 
+export const CURRENT_ARCH_INFERENCE_VERSION = 2;
+
 export interface SheetEstimateRecord {
   sheetId: string;
   sheetName: string;
   updatedAt: string;
+  inferenceVersion?: number;
   parameters: ArchitecturalParameters;
   rooms: RoomDefinition[];
   openings: OpeningDefinition[];

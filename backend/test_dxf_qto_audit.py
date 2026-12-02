@@ -1,6 +1,7 @@
 import tempfile
 from pathlib import Path
 import ezdxf
+import pytest
 
 from app.services.dxf_parser import extract_dxf_raw_entities
 
@@ -159,8 +160,46 @@ def test_geometric_view_type_classification_without_section_title():
         assert by_title["FRONT ELEVATION"]["view_type"] == "facade_elevation"
 
 
+def test_multi_sheet_entity_bboxes_stay_disjoint():
+    with tempfile.TemporaryDirectory(prefix="dxf_audit_crop_") as tmp:
+        dxf_path = Path(tmp) / "audit_multi_sheet.dxf"
+        _build_audit_dxf(dxf_path)
+
+        payload = extract_dxf_raw_entities(dxf_path)
+        sheets = payload["sheets"]
+        plan_sheet = next(s for s in sheets if s["category"] == "floor_plan")
+        sec_sheet = next(s for s in sheets if s["category"] == "section")
+
+        pb = plan_sheet["bbox"]
+        sb = sec_sheet["bbox"]
+        # Floor plan walls lie inside plan bbox only; section slabs lie inside section bbox only
+        wall_xs = [ln["start"][0] for ln in payload["lines"] if ln.get("layer") == "WALL"]
+        slab_xs = [pt[0] for pl in payload["polylines"] if pl.get("layer") == "SLAB" for pt in pl["points"]]
+        assert wall_xs and all(pb["min_x"] <= x <= pb["max_x"] for x in wall_xs)
+        assert slab_xs and all(sb["min_x"] <= x <= sb["max_x"] for x in slab_xs)
+
+
+def test_imperial_unitless_uccs_inches_scale_inference():
+    with tempfile.TemporaryDirectory(prefix="dxf_audit_uccs_") as tmp:
+        dxf_path = Path(tmp) / "uccs_unitless_inches.dxf"
+        doc = ezdxf.new("R2010")
+        doc.header["$INSUNITS"] = 0  # Unitless DXF drawn in inches (e.g. 144" x 120" room, 36" x 84" door)
+        msp = doc.modelspace()
+        msp.add_lwpolyline([(0, 0), (600, 0), (600, 480), (0, 480)], close=True, dxfattribs={"layer": "TITEL BLOCK"})
+        msp.add_text("GROUND FLOOR PLAN", dxfattribs={"layer": "TITEL BLOCK", "height": 12}).set_placement((24, 24))
+        msp.add_lwpolyline([(100, 100), (244, 100), (244, 220), (100, 220)], close=True, dxfattribs={"layer": "WALL"})
+        msp.add_text("CONF. ROOM 12'-0\" X 10'-0\"", dxfattribs={"layer": "TEXT", "height": 8}).set_placement((120, 160))
+        msp.add_text("D1 36\" X 84\"", dxfattribs={"layer": "TEXT", "height": 6}).set_placement((150, 96))
+        doc.saveas(str(dxf_path))
+
+        payload = extract_dxf_raw_entities(dxf_path)
+        assert abs(payload["scale_to_m"] - 0.0254) < 0.002
+        assert payload["unit_name"] == "in"
+
+
 if __name__ == "__main__":
     test_extract_dxf_raw_entities_preserves_sheets_hatches_and_inserts()
     test_extract_dxf_raw_entities_scale_override()
     test_geometric_view_type_classification_without_section_title()
+    test_multi_sheet_entity_bboxes_stay_disjoint()
     print("test_dxf_qto_audit passed!")

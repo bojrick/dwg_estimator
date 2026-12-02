@@ -109,8 +109,8 @@ function isRectPolyline(pts: number[][], scaleToM: number, closed?: boolean): bo
   const isClosed =
     Boolean(closed) ||
     Math.hypot(pts[0][0] - pts[pts.length - 1][0], pts[0][1] - pts[pts.length - 1][1]) *
-      scaleToM <
-      0.25;
+    scaleToM <
+    0.25;
   if (!isClosed) return false;
   const b = bboxOfPoints(pts);
   const w = b.width || 0;
@@ -403,8 +403,8 @@ export function analyzeCadLayers(
           pl.points[0][0] - pl.points[pl.points.length - 1][0],
           pl.points[0][1] - pl.points[pl.points.length - 1][1]
         ) *
-          scaleToM <
-          0.15);
+        scaleToM <
+        0.15);
     if (isClosed) {
       st.closedAreaM2 += polyAreaWorld(pl.points) * scaleToM * scaleToM;
     }
@@ -424,6 +424,24 @@ export function analyzeCadLayers(
     const st = ensure(t.layer, t.color);
     st.entityCount++;
     st.textCount++;
+  }
+
+  for (const h of rawData.hatches || []) {
+    const pts = h.points;
+    if (!pts || pts.length < 3) continue;
+    if (!pts.some((p: number[]) => inBox(p[0], p[1], box))) continue;
+    if (isPolyExcludedByFence(pts, fence, scaleToM)) continue;
+    const st = ensure(h.layer, h.color);
+    st.entityCount++;
+  }
+
+  for (const ins of rawData.inserts || []) {
+    const pos = ins.pos || ins.insert || [ins.x, ins.y];
+    if (typeof pos?.[0] !== 'number' || typeof pos?.[1] !== 'number') continue;
+    if (!inBox(pos[0], pos[1], box)) continue;
+    if (isPointInExcludedZones(pos[0], pos[1], fence)) continue;
+    const st = ensure(ins.layer, ins.color);
+    st.entityCount++;
   }
 
   return Array.from(map.values())
@@ -450,10 +468,10 @@ export function inferLayerRole(
     if (/(PROJECTION|PROJECTINO|CHAJJA|OVERHANG|SUNSHADE)/.test(s)) return 'projection';
     if (/(RAILING|GLASS.*RAIL|SS.*RAIL|HANDRAIL|BALUSTRADE)/.test(s)) return 'railing';
     if (/(PARAPET|PRPT|PERA.*WALL|BALCONY.*WALL|TERRACE.*WALL)/.test(s)) return 'parapet';
-    if (/(EXT.*WALL|OUTER.*WALL|230|200.*WALL)/.test(s)) return 'ext_wall';
-    if (/(INT.*WALL|PART|115|100.*WALL)/.test(s)) return 'int_wall';
+    if (/(EXT.*WALL|WALL.*EXT|OUTER.*WALL|230|200.*WALL)/.test(s)) return 'ext_wall';
+    if (/(INT.*WALL|WALL.*INT|PART|115|100.*WALL)/.test(s)) return 'int_wall';
     if (/(WALL|BRICK|MASON|BLK|BLOCK|AAC)/.test(s)) return 'wall';
-    if (/(DOOR|DR|OPEN)/.test(s)) return 'door';
+    if (/(?:^|[^A-Z0-9])(DOOR|DOORS|DR|OPEN|OPENING)(?:$|[^A-Z0-9])/.test(s)) return 'door';
     if (/(WIN|WDW|GLAZ|VENT)/.test(s)) return 'window';
     if (/(ROOM|AREA|SPACE|FLOOR|TILE|FINISH)/.test(s)) return 'room';
     return 'general';
@@ -1441,10 +1459,10 @@ export function extractStaircaseCores(
     const bboxAreaM2 =
       Math.round(
         Math.abs(bbox.max_x - bbox.min_x) *
-          scaleToM *
-          Math.abs(bbox.max_y - bbox.min_y) *
-          scaleToM *
-          100
+        scaleToM *
+        Math.abs(bbox.max_y - bbox.min_y) *
+        scaleToM *
+        100
       ) / 100;
     const flightWidthM =
       Math.round(
@@ -1881,9 +1899,24 @@ export function classifySheetViewType(
   const datumByElev = new Map<number, SectionDatum>();
   for (const d of rawDatums) {
     if (datumByElev.has(d.elev)) continue;
+    const isNearZero = Math.abs(d.elev) <= 0.05;
     const nearbyLabel = labelTexts
-      .filter((lt) => !/beam\s*bottom/i.test(lt.text) && Math.abs(lt.y - d.y) * scaleToM <= 0.65)
-      .sort((a, b) => Math.abs(a.y - d.y) - Math.abs(b.y - d.y))[0];
+      .filter((lt) => {
+        if (/beam\s*bottom/i.test(lt.text)) return false;
+        if (isNearZero && /\b(1ST|2ND|3RD|4TH|5TH|6TH|7TH|8TH|TERRACE|ROOF)\b/i.test(lt.text)) {
+          return false;
+        }
+        const maxDy = isNearZero ? 0.35 : 0.65;
+        return Math.abs(lt.y - d.y) * scaleToM <= maxDy;
+      })
+      .sort((a, b) => {
+        if (isNearZero) {
+          const aPref = /\b(PLINTH|GROUND|ROAD)\b/i.test(a.text) ? 0 : 1;
+          const bPref = /\b(PLINTH|GROUND|ROAD)\b/i.test(b.text) ? 0 : 1;
+          if (aPref !== bPref) return aPref - bPref;
+        }
+        return Math.abs(a.y - d.y) - Math.abs(b.y - d.y);
+      })[0];
     datumByElev.set(d.elev, {
       label: nearbyLabel ? `${nearbyLabel.text} (${d.elev >= 0 ? '+' : ''}${d.elev.toFixed(2)} m)` : `${d.elev >= 0 ? '+' : ''}${d.elev.toFixed(2)} m`,
       elevationM: d.elev,
@@ -1965,10 +1998,25 @@ export function classifySheetViewType(
   let viewType: SheetViewType = 'floor_plan';
   let reason = 'Architectural floor plan view';
 
+  // Guard against false detail_schedule wipeout on floor plans with structural/schedule subtitle notes
+  let wallLenInScopeM = 0;
+  for (const ln of rawData?.lines || []) {
+    if (!ln?.start || !ln?.end) continue;
+    if (!inBox(ln.start[0], ln.start[1], box) && !inBox(ln.end[0], ln.end[1], box)) continue;
+    if (isSegmentExcludedByFence(ln.start[0], ln.start[1], ln.end[0], ln.end[1], fence, scaleToM)) {
+      continue;
+    }
+    const r = inferLayerRole(String(ln.layer || '0'), 'architectural');
+    if (r === 'wall' || r === 'ext_wall' || r === 'int_wall') {
+      wallLenInScopeM += Math.hypot(ln.end[0] - ln.start[0], ln.end[1] - ln.start[1]) * scaleToM;
+    }
+  }
+  const hasRealFloorPlanEvidence = roomTextCount >= 3 || wallLenInScopeM >= 15;
+
   if (
     explicitViewType === 'vertical_section' ||
     sheetCategory === 'section' ||
-    /\bSECTION\b/i.test(sheetTitle)
+    (/\bSECTION\b/i.test(sheetTitle) && !/\bFLOOR\s*PLAN\b/i.test(sheetTitle))
   ) {
     viewType = 'vertical_section';
     reason = `Section view (${sectionDatums.length} elevation datums, ${slabBands} slab cut bands)`;
@@ -1987,8 +2035,8 @@ export function classifySheetViewType(
     reason = `Geometric elevation view (${uniqueDatumYs.size} stacked datums)`;
   } else if (
     explicitViewType === 'detail_schedule' ||
-    sheetCategory === 'structural_plan' ||
-    DETAIL_SHEET_RE.test(sheetTitle)
+    ((sheetCategory === 'structural_plan' || DETAIL_SHEET_RE.test(sheetTitle)) &&
+      !hasRealFloorPlanEvidence)
   ) {
     viewType = 'detail_schedule';
     reason = `Detail or structural layout sheet (${sheetTitle || 'schedule'})`;
@@ -2088,12 +2136,12 @@ export function synthesizeBuildingStack(
   const prioritized = [...sheets].sort((a, b) => {
     const aSec =
       String(a?.category || '').toLowerCase() === 'section' ||
-      /\bsection\b/i.test(`${a?.name || ''} ${a?.title || ''}`)
+        /\bsection\b/i.test(`${a?.name || ''} ${a?.title || ''}`)
         ? 1
         : 0;
     const bSec =
       String(b?.category || '').toLowerCase() === 'section' ||
-      /\bsection\b/i.test(`${b?.name || ''} ${b?.title || ''}`)
+        /\bsection\b/i.test(`${b?.name || ''} ${b?.title || ''}`)
         ? 1
         : 0;
     return bSec - aSec;
@@ -2258,6 +2306,7 @@ interface OpeningHeightNotes {
   kitchenWindowHeightM?: number;
   kitchenWindowSillM?: number;
   ventHeightM: number;
+  parapetHeightM?: number;
 }
 
 function parseLengthNoteToMeters(rawVal: number, unit?: string): number {
@@ -2276,6 +2325,7 @@ function parseOpeningHeightNotes(
   let sliderToBeamBottom = false;
   let windowSillM: number | undefined;
   let kitchenWindowSillM: number | undefined;
+  let parapetHeightM: number | undefined;
 
   for (const t of rawData?.texts || []) {
     if (!t?.text || !inBox(t.x, t.y, box)) continue;
@@ -2288,6 +2338,13 @@ function parseOpeningHeightNotes(
       }
       if (/SD\.?\s*BEAM\s*BOTTOM|SLIDING\s*DOOR.*BEAM/i.test(line)) {
         sliderToBeamBottom = true;
+      }
+      const mPara =
+        line.match(/PARAPET(?:\s+AND\s+BALCONY\s+RAILING)?\s+(?:HEIGHT|HT\.?)\s*[:=]?\s*(\d{1,4}(?:\.\d+)?)\s*(MM|CM|MT\.?|M)?/i) ||
+        line.match(/(\d+(?:\.\d+)?)\s*(MM|CM|MT\.?|M)\s*(?:HT\.?|HIGH|HEIGHT)\s*PARAPET/i);
+      if (mPara) {
+        const pH = parseLengthNoteToMeters(parseFloat(mPara[1]), mPara[2]);
+        if (pH >= 0.6 && pH <= 2.0) parapetHeightM = Math.round(pH * 100) / 100;
       }
       const mSill = line.match(
         /WINDOW\s+SILL\s+(?:HEIGHT|HT\.?|LVL)?\s*[:=]?\s*(\d{1,4}(?:\.\d+)?)\s*(MM|CM|M)?/i
@@ -2322,6 +2379,7 @@ function parseOpeningHeightNotes(
     kitchenWindowHeightM,
     kitchenWindowSillM,
     ventHeightM: 0.6,
+    parapetHeightM,
   };
 }
 
@@ -2377,19 +2435,80 @@ function detectGeometricOpenings(
   const halfPadDoor = 0.08 / Math.max(scaleToM, 1e-5);
   const halfPadThin = 0.055 / Math.max(scaleToM, 1e-5);
 
-  // 1a) Physical DOOR leaf lines (0.50 .. 2.40 m on door layers, excluding OPEN)
+  // 1.0) Group primary door/window CAD INSERT blocks & suppress expanded primitives inside their bboxes
+  const insertSuppressBoxes: WorldBBox[] = [];
+  const parseInsertBBox = (ins: any): WorldBBox | null => {
+    if (Array.isArray(ins.bbox) && ins.bbox.length >= 4) {
+      return { min_x: ins.bbox[0], min_y: ins.bbox[1], max_x: ins.bbox[2], max_y: ins.bbox[3] };
+    }
+    if (ins.bbox && typeof ins.bbox.min_x === 'number') return ins.bbox;
+    const pos = ins.pos || ins.insert || [ins.x, ins.y];
+    if (typeof pos?.[0] === 'number' && typeof pos?.[1] === 'number') {
+      const w = Math.max(0.2, Number(ins.width_raw) || 0.9);
+      const d = Math.max(0.2, Number(ins.depth_raw) || 0.9);
+      return { min_x: pos[0] - 0.1, min_y: pos[1] - 0.1, max_x: pos[0] + w + 0.1, max_y: pos[1] + d + 0.1 };
+    }
+    return null;
+  };
+  const pointInSuppressBox = (x: number, y: number): boolean => {
+    const pad = 0.05 / Math.max(scaleToM, 1e-5);
+    return insertSuppressBoxes.some(
+      (b) => x >= b.min_x - pad && x <= b.max_x + pad && y >= b.min_y - pad && y <= b.max_y + pad
+    );
+  };
+
+  for (const ins of rawData?.inserts || []) {
+    const bb = parseInsertBBox(ins);
+    if (!bb) continue;
+    const cx = 0.5 * (bb.min_x + bb.max_x);
+    const cy = 0.5 * (bb.min_y + bb.max_y);
+    if (!inBox(cx, cy, box) || isPointInExcludedZones(cx, cy, fence)) continue;
+    const blk = String(ins.block_name || ins.name || '').toUpperCase();
+    const layer = String(ins.layer || '0');
+    const role = roleByLayer.get(layer) || inferLayerRole(layer, 'architectural');
+
+    const isAccessory = /(HANDLE|HARDWARE|LOCK|HINGE|STOPPER|CLOSER|LATCH)/i.test(blk);
+    const isDoorBlk = /(DOOR|\bDR\b)/i.test(blk) || role === 'door';
+    const isWinBlk = /(WIN|WDW|VENT|SHUTTER|GLAZ)/i.test(blk) || role === 'window';
+    if (!isDoorBlk && !isWinBlk && !isAccessory) continue;
+
+    insertSuppressBoxes.push(bb);
+    if (isAccessory) continue;
+
+    const wRaw = Number(ins.width_raw) || Math.abs(bb.max_x - bb.min_x);
+    const dRaw = Number(ins.depth_raw) || Math.abs(bb.max_y - bb.min_y);
+    const spanM = Math.max(wRaw, dRaw) * scaleToM;
+    if (spanM < 0.4 || spanM > 4.5) continue;
+
+    geomInstances.push({
+      kind: isWinBlk && !isDoorBlk ? 'window' : 'door',
+      bbox: bb,
+      center: [cx, cy],
+      widthM: Math.round(spanM * 100) / 100,
+      layer,
+    });
+  }
+
+  // 1a) Physical DOOR leaf lines (0.50..2.40m) and wide rolling shutters (2.45..4.50m on DOOR / DOOR & WIN.)
+  const shutterTextRe = /\b(SHOP|PARKING|COMMERCIAL|STILT|GROUND)\b/i;
+  const hasCommercialCtx = texts.some((t: any) => shutterTextRe.test(String(t.text || '')));
   for (const ln of rawData?.lines || []) {
     if (!ln?.start || !ln?.end) continue;
     if (!inBox(ln.start[0], ln.start[1], box) && !inBox(ln.end[0], ln.end[1], box)) continue;
     if (isSegmentExcludedByFence(ln.start[0], ln.start[1], ln.end[0], ln.end[1], fence, scaleToM)) {
       continue;
     }
+    const mx = 0.5 * (ln.start[0] + ln.end[0]);
+    const my = 0.5 * (ln.start[1] + ln.end[1]);
+    if (insertSuppressBoxes.length > 0 && pointInSuppressBox(mx, my)) continue;
     const layer = ln.layer || '0';
     if (/\bOPEN\b/i.test(layer)) continue;
     const role = roleByLayer.get(layer) || inferLayerRole(layer, 'architectural');
     if (role !== 'door') continue;
     const lenM = Math.hypot(ln.end[0] - ln.start[0], ln.end[1] - ln.start[1]) * scaleToM;
-    if (lenM < 0.5 || lenM > 2.4) continue;
+    const isRollingShutter =
+      hasCommercialCtx && /DOOR\s*&\s*WIN/i.test(layer) && lenM >= 2.45 && lenM <= 4.5;
+    if ((lenM < 0.5 || lenM > 2.4) && !isRollingShutter) continue;
     const minX = Math.min(ln.start[0], ln.end[0]);
     const maxX = Math.max(ln.start[0], ln.end[0]);
     const minY = Math.min(ln.start[1], ln.end[1]);
@@ -2405,6 +2524,7 @@ function detectGeometricOpenings(
       center: [0.5 * (minX + maxX), 0.5 * (minY + maxY)],
       widthM: Math.round(lenM * 100) / 100,
       layer,
+      assignedMark: isRollingShutter ? 'RS' : undefined,
     });
   }
 
@@ -2412,6 +2532,7 @@ function detectGeometricOpenings(
   for (const ac of rawData?.arcs_circles || []) {
     if (ac.type !== 'ARC' || !ac.center || !inBox(ac.center[0], ac.center[1], box)) continue;
     if (isPointInExcludedZones(ac.center[0], ac.center[1], fence)) continue;
+    if (insertSuppressBoxes.length > 0 && pointInSuppressBox(ac.center[0], ac.center[1])) continue;
     const rM = (ac.radius || 0) * scaleToM;
     const layer = ac.layer || 'ARC-SWING';
     const role = roleByLayer.get(layer) || inferLayerRole(layer, 'architectural');
@@ -2455,6 +2576,12 @@ function detectGeometricOpenings(
       if (!ln?.start || !ln?.end) continue;
       if (!inBox(ln.start[0], ln.start[1], box) && !inBox(ln.end[0], ln.end[1], box)) continue;
       if (isSegmentExcludedByFence(ln.start[0], ln.start[1], ln.end[0], ln.end[1], fence, scaleToM)) {
+        continue;
+      }
+      if (
+        insertSuppressBoxes.length > 0 &&
+        pointInSuppressBox(0.5 * (ln.start[0] + ln.end[0]), 0.5 * (ln.start[1] + ln.end[1]))
+      ) {
         continue;
       }
       const layer = ln.layer || '0';
@@ -2557,8 +2684,8 @@ function detectGeometricOpenings(
     const kindHint: TagToken['kindHint'] = mark.startsWith('SD')
       ? 'sliding_door'
       : mark.startsWith('W') || mark.startsWith('KW') || mark.startsWith('V')
-      ? 'window'
-      : 'door';
+        ? 'window'
+        : 'door';
     tags.push({ mark, x: t.x, y: t.y, layer: t.layer || '0', kindHint });
   }
 
@@ -2566,7 +2693,7 @@ function detectGeometricOpenings(
   const candPairs: { score: number; distM: number; gi: number; ti: number }[] = [];
   for (let gi = 0; gi < geomInstances.length; gi++) {
     const g = geomInstances[gi];
-    if (g.kind === 'opening') continue;
+    if (g.kind === 'opening' || g.assignedMark === 'RS') continue;
     for (let ti = 0; ti < tags.length; ti++) {
       const tag = tags[ti];
       const compatible =
@@ -2685,7 +2812,7 @@ function detectGeometricOpenings(
 
   const orderRank = (mark: string) => {
     if (mark === 'OPEN') return 5;
-    if (mark.startsWith('SD')) return 2;
+    if (mark === 'RS' || mark.startsWith('SD')) return 2;
     if (mark.startsWith('W') || mark.startsWith('KW')) return 3;
     if (mark.startsWith('V')) return 4;
     return 1;
@@ -2706,15 +2833,17 @@ function detectGeometricOpenings(
 
     let w = Math.round(medianOf(list.map((g) => g.widthM)) * 100) / 100;
     let h =
-      type === 'opening'
-        ? Math.round(clearWallHeightM * 100) / 100
-        : type === 'sliding_door'
-        ? notes.sliderHeightM
-        : type === 'ventilator'
-        ? notes.ventHeightM
-        : type === 'window'
-        ? notes.windowHeightM
-        : notes.doorHeightM;
+      mark === 'RS'
+        ? Math.round(Math.max(2.4, clearWallHeightM - 0.15) * 100) / 100
+        : type === 'opening'
+          ? Math.round(clearWallHeightM * 100) / 100
+          : type === 'sliding_door'
+            ? notes.sliderHeightM
+            : type === 'ventilator'
+              ? notes.ventHeightM
+              : type === 'window'
+                ? notes.windowHeightM
+                : notes.doorHeightM;
     let sillHeightM: number | undefined = type === 'window' ? notes.windowSillM : undefined;
 
     if (
@@ -2740,15 +2869,17 @@ function detectGeometricOpenings(
     }));
 
     const desc =
-      type === 'opening'
-        ? `Cased Opening (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
-        : type === 'sliding_door'
-        ? `Glazed Sliding Door (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
-        : type === 'window'
-        ? `CAD Window (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
-        : type === 'ventilator'
-        ? `CAD Ventilator (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
-        : `CAD Door (${w.toFixed(2)}m × ${h.toFixed(2)}m)`;
+      mark === 'RS'
+        ? `Rolling Shutter (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
+        : type === 'opening'
+          ? `Cased Opening (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
+          : type === 'sliding_door'
+            ? `Glazed Sliding Door (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
+            : type === 'window'
+              ? `CAD Window (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
+              : type === 'ventilator'
+                ? `CAD Ventilator (${w.toFixed(2)}m × ${h.toFixed(2)}m)`
+                : `CAD Door (${w.toFixed(2)}m × ${h.toFixed(2)}m)`;
 
     return {
       id: `op_${idx + 1}_${mark}`,
@@ -3362,6 +3493,113 @@ function buildDcelFaces(segments: DcelSegInput[], scaleToM: number): Polygonized
   return faces;
 }
 
+// Bridge unobstructed 0.15-1.95m T-junction doorway gaps around STORE labels that leaked into parent rooms
+function closeLeakedStorePockets(
+  usableFaces: PolygonizedFace[],
+  texts: any[],
+  barrierSegs: DcelSegInput[],
+  scaleToM: number
+): DcelSegInput[] {
+  const s = Math.max(scaleToM, 1e-5);
+  const leakedStores: [number, number][] = [];
+  for (const t of texts) {
+    if (!/^stores?$/i.test(stripDxfMtext(String(t?.text || '')))) continue;
+    const tx = Number(t.x);
+    const ty = Number(t.y);
+    if (!Number.isFinite(tx) || !Number.isFinite(ty)) continue;
+    const host = usableFaces.find((f) => pointInPoly(tx, ty, f.pts));
+    if (host && host.areaM2 > 6.0) leakedStores.push([tx, ty]);
+  }
+  if (leakedStores.length === 0) return [];
+
+  const winW = 3.4 / s;
+  const maxStoreEndpointDist = 2.2 / s;
+  const minHit = 0.15 / s;
+  const maxHit = 1.95 / s;
+  const epsCont = 0.03 / s;
+  const added: DcelSegInput[] = [];
+
+  for (const [tx, ty] of leakedStores) {
+    const localSegs = barrierSegs.filter(
+      (b) =>
+        Math.max(b.x1, b.x2) >= tx - winW &&
+        Math.min(b.x1, b.x2) <= tx + winW &&
+        Math.max(b.y1, b.y2) >= ty - winW &&
+        Math.min(b.y1, b.y2) <= ty + winW
+    );
+    const candidates: { seg: DcelSegInput; distM: number }[] = [];
+    for (const seg of localSegs) {
+      if (!seg.isWallEdge) continue;
+      const dx = seg.x2 - seg.x1;
+      const dy = seg.y2 - seg.y1;
+      const len = Math.hypot(dx, dy);
+      if (len * s < 0.08) continue;
+      if (Math.abs(dx) / len < 0.985 && Math.abs(dy) / len < 0.985) continue;
+
+      const ends: [number, number, number, number][] = [
+        [seg.x1, seg.y1, -dx / len, -dy / len],
+        [seg.x2, seg.y2, dx / len, dy / len],
+      ];
+      for (const [px, py, ux, uy] of ends) {
+        if (Math.hypot(px - tx, py - ty) > maxStoreEndpointDist) continue;
+        // Skip if seg already continues past P in the outward +u direction
+        const hasContinuation = localSegs.some((o) => {
+          if (o === seg) return false;
+          for (const [qx, qy] of [
+            [o.x1, o.y1],
+            [o.x2, o.y2],
+          ]) {
+            const proj = (qx - px) * ux + (qy - py) * uy;
+            const perp = Math.abs((qx - px) * -uy + (qy - py) * ux);
+            if (proj > epsCont && proj <= minHit && perp <= epsCont) return true;
+          }
+          return false;
+        });
+        if (hasContinuation) continue;
+
+        let bestT = Infinity;
+        for (const o of localSegs) {
+          if (o === seg) continue;
+          const ox = o.x2 - o.x1;
+          const oy = o.y2 - o.y1;
+          const oLen = Math.hypot(ox, oy);
+          if (oLen < 1e-6) continue;
+          const denom = ux * oy - uy * ox;
+          if (Math.abs(denom / oLen) < 0.35) continue;
+          const rx = o.x1 - px;
+          const ry = o.y1 - py;
+          const t = (rx * oy - ry * ox) / denom;
+          const v = (rx * uy - ry * ux) / denom;
+          const vTol = (0.02 / s) / oLen;
+          if (t >= minHit && t <= maxHit && v >= -vTol && v <= 1 + vTol && t < bestT) {
+            bestT = t;
+          }
+        }
+        if (!Number.isFinite(bestT)) continue;
+        const qx = px + ux * bestT;
+        const qy = py + uy * bestT;
+        const distM = Math.hypot((px + qx) * 0.5 - tx, (py + qy) * 0.5 - ty) * s;
+        if (distM <= 1.8) {
+          candidates.push({
+            seg: { x1: px, y1: py, x2: qx, y2: qy, isParapetOrRailing: false, isWallEdge: true },
+            distM,
+          });
+        }
+      }
+    }
+
+    candidates.sort((a, b) => a.distM - b.distM);
+    for (const c of candidates) {
+      const testFaces = buildDcelFaces([...localSegs, c.seg], scaleToM);
+      if (testFaces.some((f) => f.areaM2 >= 0.9 && f.areaM2 <= 5.5 && pointInPoly(tx, ty, f.pts))) {
+        added.push(c.seg);
+        break;
+      }
+    }
+  }
+  return added;
+}
+
 function polygonizePlanarRooms(
   rawData: any,
   scaleToM: number,
@@ -3401,7 +3639,7 @@ function polygonizePlanarRooms(
       continue;
     }
     const role = roleByLayer.get(lay) || inferLayerRole(lay, 'architectural');
-    const isWall = role === 'wall' || role === 'wall_ext' || role === 'wall_int';
+    const isWall = role === 'wall' || role === 'ext_wall' || role === 'int_wall';
     const isPara = role === 'parapet' || role === 'railing';
     const isOpeningBarrier =
       role === 'window' ||
@@ -3430,7 +3668,7 @@ function polygonizePlanarRooms(
       continue;
     }
     const role = roleByLayer.get(lay) || inferLayerRole(lay, 'architectural');
-    const isWall = role === 'wall' || role === 'wall_ext' || role === 'wall_int';
+    const isWall = role === 'wall' || role === 'ext_wall' || role === 'int_wall';
     const isPara = role === 'parapet' || role === 'railing';
     const isCol = COLUMN_LAYER_RE.test(lay);
     const isOpeningBarrier =
@@ -3474,15 +3712,42 @@ function polygonizePlanarRooms(
   const bridges = bridgeWallEndGaps(wallSegsForBridging, scaleToM, barrierSegs);
   for (const br of bridges) barrierSegs.push(br);
 
-  const rawFaces = buildDcelFaces(barrierSegs, scaleToM);
-  if (rawFaces.length === 0) return { rooms: [], excludedVoids: [] };
+  const computeUsableFaces = (segs: DcelSegInput[]): PolygonizedFace[] => {
+    const rawFaces = buildDcelFaces(segs, scaleToM);
+    if (rawFaces.length === 0) return [];
+    const nonColFaces = rawFaces.filter((f) => {
+      const cx = (f.bbox.min_x + f.bbox.max_x) * 0.5;
+      const cy = (f.bbox.min_y + f.bbox.max_y) * 0.5;
+      return !colPolys.some((c) => pointInPoly(cx, cy, c.pts));
+    });
+    const out: PolygonizedFace[] = [];
+    const sorted = [...nonColFaces].sort((a, b) => a.areaM2 - b.areaM2);
+    for (const f of sorted) {
+      let childAreaSum = 0;
+      let childCount = 0;
+      for (const prev of out) {
+        if (prev.areaM2 >= f.areaM2 * 0.92) continue;
+        const pcx = (prev.bbox.min_x + prev.bbox.max_x) * 0.5;
+        const pcy = (prev.bbox.min_y + prev.bbox.max_y) * 0.5;
+        if (pointInPoly(pcx, pcy, f.pts)) {
+          childAreaSum += prev.areaM2;
+          childCount++;
+        }
+      }
+      if (childCount >= 2 && childAreaSum >= f.areaM2 * 0.55) continue;
+      out.push(f);
+    }
+    return out;
+  };
 
-  // Drop faces whose centroid lies inside an S-COL column footprint
-  const nonColFaces = rawFaces.filter((f) => {
-    const cx = (f.bbox.min_x + f.bbox.max_x) * 0.5;
-    const cy = (f.bbox.min_y + f.bbox.max_y) * 0.5;
-    return !colPolys.some((c) => pointInPoly(cx, cy, c.pts));
-  });
+  let usableFaces = computeUsableFaces(barrierSegs);
+  if (usableFaces.length === 0) return { rooms: [], excludedVoids: [] };
+
+  const storeBridges = closeLeakedStorePockets(usableFaces, texts, barrierSegs, scaleToM);
+  if (storeBridges.length > 0) {
+    for (const sb of storeBridges) barrierSegs.push(sb);
+    usableFaces = computeUsableFaces(barrierSegs);
+  }
 
   // Collect diagonal X-cross lines for Cutout void detection + Stair segments
   const diagSegs: { x1: number; y1: number; x2: number; y2: number; mx: number; my: number }[] = [];
@@ -3508,25 +3773,6 @@ function polygonizePlanarRooms(
         my: (l.start[1] + l.end[1]) * 0.5,
       });
     }
-  }
-
-  // Deduplicate composite outer shells only if multiple smaller valid faces pack inside them
-  const usableFaces: PolygonizedFace[] = [];
-  const sortedByArea = [...nonColFaces].sort((a, b) => a.areaM2 - b.areaM2);
-  for (const f of sortedByArea) {
-    let childAreaSum = 0;
-    let childCount = 0;
-    for (const prev of usableFaces) {
-      if (prev.areaM2 >= f.areaM2 * 0.92) continue;
-      const pcx = (prev.bbox.min_x + prev.bbox.max_x) * 0.5;
-      const pcy = (prev.bbox.min_y + prev.bbox.max_y) * 0.5;
-      if (pointInPoly(pcx, pcy, f.pts)) {
-        childAreaSum += prev.areaM2;
-        childCount++;
-      }
-    }
-    if (childCount >= 2 && childAreaSum >= f.areaM2 * 0.55) continue;
-    usableFaces.push(f);
   }
 
   // Stage 4b: Separate Lift / Cutout voids from usable rooms
@@ -3685,11 +3931,13 @@ function polygonizePlanarRooms(
         parapetFrac >= 0.25 || /\b(balcony|terrace|verandah|sit\s*out)\b/i.test(roomName);
       const finish: RoomDefinition['floorFinish'] = /master\s*bed|lounge/i.test(roomName)
         ? 'wooden'
-        : /lobby|foyer|stair|parking|porch|shop/i.test(roomName)
-        ? 'granite'
-        : isParapetEnclosed
-        ? 'concrete'
-        : 'vitrified_tile';
+        : /parking|stilt/i.test(roomName)
+          ? 'concrete'
+          : /lobby|foyer|stair|porch|shop/i.test(roomName)
+            ? 'granite'
+            : isParapetEnclosed
+              ? 'concrete'
+              : 'vitrified_tile';
       bound[i] = {
         face: f,
         name: roomName,
@@ -3700,6 +3948,30 @@ function polygonizePlanarRooms(
         labeledByText,
       };
     }
+  }
+
+  // Compute padded structural S-COL footprint to discard unlabelled plot setback / perimeter strips
+  let structColBox: WorldBBox | null = null;
+  if (colPolys.length >= 4) {
+    const colPadWorld = 1.85 / Math.max(scaleToM, 1e-5);
+    let min_x = Infinity;
+    let min_y = Infinity;
+    let max_x = -Infinity;
+    let max_y = -Infinity;
+    for (const c of colPolys) {
+      for (const p of c.pts) {
+        if (p[0] < min_x) min_x = p[0];
+        if (p[1] < min_y) min_y = p[1];
+        if (p[0] > max_x) max_x = p[0];
+        if (p[1] > max_y) max_y = p[1];
+      }
+    }
+    structColBox = {
+      min_x: min_x - colPadWorld,
+      min_y: min_y - colPadWorld,
+      max_x: max_x + colPadWorld,
+      max_y: max_y + colPadWorld,
+    };
   }
 
   // Typical-flat symmetry matching (±12% area & ±15% aspect ratio) for unlabeled repeats
@@ -3748,7 +4020,12 @@ function polygonizePlanarRooms(
       }
     }
 
-    // Drop narrow exterior overhangs / chajja / inaccessible door-less plumbing shafts unless symmetry-matched
+    const cx = (f.bbox.min_x + f.bbox.max_x) * 0.5;
+    const cy = (f.bbox.min_y + f.bbox.max_y) * 0.5;
+    // Drop exterior plot setback polygons ('0' layer site boundaries outside S-COL) & narrow overhang gaps
+    if (!bestRef && structColBox && !inBox(cx, cy, structColBox)) {
+      continue;
+    }
     if (!bestRef && (minSideM <= 0.72 || f.areaM2 < 1.8 || (doorMidpoints.length > 0 && !hasDoor && f.areaM2 < 4.5))) {
       continue;
     }
@@ -3760,8 +4037,8 @@ function polygonizePlanarRooms(
     const finish: RoomDefinition['floorFinish'] = bestRef
       ? bestRef.finish
       : isParapetEnclosed
-      ? 'concrete'
-      : 'vitrified_tile';
+        ? 'concrete'
+        : 'vitrified_tile';
     bound[i] = {
       face: f,
       name,
@@ -3825,11 +4102,11 @@ export function inferArchitecturalFromCad(
     const heightSummary =
       view.viewType === 'vertical_section' && (view.inferredPlinthHeightM || view.inferredFloorHeightM)
         ? ` (${[
-            view.inferredPlinthHeightM ? `Plinth ${view.inferredPlinthHeightM.toFixed(2)}m` : null,
-            view.inferredFloorHeightM ? `Storey ${view.inferredFloorHeightM.toFixed(2)}m` : null,
-          ]
-            .filter(Boolean)
-            .join(' · ')})`
+          view.inferredPlinthHeightM ? `Plinth ${view.inferredPlinthHeightM.toFixed(2)}m` : null,
+          view.inferredFloorHeightM ? `Storey ${view.inferredFloorHeightM.toFixed(2)}m` : null,
+        ]
+          .filter(Boolean)
+          .join(' · ')})`
         : '';
     return {
       rooms: [],
@@ -3945,8 +4222,8 @@ export function inferArchitecturalFromCad(
           pl.points[0][0] - pl.points[pl.points.length - 1][0],
           pl.points[0][1] - pl.points[pl.points.length - 1][1]
         ) *
-          scaleToM <
-          0.25;
+        scaleToM <
+        0.25;
       if (!isClosed) continue;
       const areaM2 = polyAreaWorld(pl.points) * scaleToM * scaleToM;
       if (areaM2 < 1.2 || areaM2 > 420) continue;
@@ -4088,10 +4365,10 @@ export function inferArchitecturalFromCad(
       const finish = /master\s*bed|lounge/i.test(cleanName)
         ? 'wooden'
         : /lobby|foyer|stair|parking|porch/i.test(cleanName)
-        ? 'granite'
-        : /balcony|terrace|verandah|sit\s*out/i.test(cleanName)
-        ? 'concrete'
-        : 'vitrified_tile';
+          ? 'granite'
+          : /balcony|terrace|verandah|sit\s*out/i.test(cleanName)
+            ? 'concrete'
+            : 'vitrified_tile';
 
       seenRoomCoords.push([t.x, t.y]);
       rooms.push({
@@ -4159,6 +4436,36 @@ export function inferArchitecturalFromCad(
     if (roomParapetSum > 0) parapetWallLengthM = roomParapetSum;
   }
 
+  const openingNotes = parseOpeningHeightNotes(rawData, box, clearWallHeightM);
+  const hasTerraceTitle = (rawData?.texts || []).some((t: any) => {
+    if (!t?.text || !inBox(t.x, t.y, box)) return false;
+    return /\b(terrace\s*(?:floor|working)?\s*plan|roof\s*plan|mumty\s*plan)\b/i.test(
+      stripDxfMtext(String(t.text))
+    );
+  });
+  const hasHabitableFloorRooms = rooms.some((r) =>
+    /\b(living|bed\s*room|kitchen|parking|stilt|shop)\b/i.test(r.name)
+  );
+  const isTerraceSheet =
+    !hasHabitableFloorRooms &&
+    (hasTerraceTitle ||
+      rooms.some((r) => /\b(open\s*terrace|terrace\s*slab|roof)\b/i.test(r.name)));
+
+  for (const r of rooms) {
+    const isStairOrCabin = /\b(stair|lift|mumty|cabin|machine|toilet|bath|wc)\b/i.test(r.name);
+    if (
+      /\b(open\s*terrace|terrace|roof)\b/i.test(r.name) ||
+      (isTerraceSheet && !isStairOrCabin)
+    ) {
+      r.floorFinish = 'concrete';
+      r.isParapetEnclosed = true;
+      r.dimensionText =
+        r.widthM && r.lengthM
+          ? `Terrace Waterproofing & China Mosaic (${r.widthM}m × ${r.lengthM}m)`
+          : 'Terrace Waterproofing & China Mosaic';
+    }
+  }
+
   const paramPatch: Partial<ArchitecturalParameters> = {};
   if (extWallLengthM > 0 || intWallLengthM > 0 || ribbon.hadWallEntities) {
     paramPatch.extWallLengthM = extWallLengthM;
@@ -4170,7 +4477,12 @@ export function inferArchitecturalFromCad(
     paramPatch.parapetWallLengthM = parapetWallLengthM;
     paramPatch.railingLengthM = railingLengthM;
   }
-  if (hasRccFrame) {
+  if (openingNotes.parapetHeightM) {
+    paramPatch.parapetWallHeightM = openingNotes.parapetHeightM;
+  }
+  if (isTerraceSheet) {
+    paramPatch.beamDepthM = 0;
+  } else if (hasRccFrame) {
     paramPatch.beamDepthM = 0.45;
   }
 
@@ -4267,7 +4579,44 @@ export function inferElectricalFromCad(
     }
   }
 
+  // Scan CAD INSERT fixture blocks (LIGHTS, SWITCH BOARD, FAN, AC, DB)
+  for (const ins of rawData?.inserts || []) {
+    const pos = ins.pos || ins.insert || [ins.x, ins.y];
+    if (typeof pos?.[0] !== 'number' || typeof pos?.[1] !== 'number' || !inBox(pos[0], pos[1], box)) {
+      continue;
+    }
+    const blk = String(ins.block_name || ins.name || '').toUpperCase();
+    const lyr = String(ins.layer || '0');
+    if (/(LIGHT|LTG|LED|TUBE|DOWNLIGHT|CEILING.*LIGHT)/.test(blk)) {
+      addPoint('light', `Lighting Fixtures (${ins.block_name || lyr})`, 1, 0.4, lyr);
+    } else if (/(FAN|EXHAUST)/.test(blk)) {
+      addPoint('fan', `Fan Fixtures (${ins.block_name || lyr})`, 1, 0.3, lyr);
+    } else if (/(SWITCH\s*BOARD|\bSB\b|SOCKET|RECEPTACLE)/.test(blk)) {
+      addPoint('socket_6a', `Switchboards / Sockets (${ins.block_name || lyr})`, 1, 1.5, lyr);
+    } else if (/(\bDB\b|\bLDB\b|\bMDB\b|DIST.*BOARD)/.test(blk)) {
+      addPoint('distribution_board', `Distribution Boards (${ins.block_name || lyr})`, 1, 1.2, lyr);
+    } else if (/(\bAC\b|SPLIT\s*AC|CASSETTE)/.test(blk)) {
+      addPoint('ac_point', `AC Power Units (${ins.block_name || lyr})`, 1, 0.6, lyr);
+    }
+  }
+
   // Also scan CAD text callouts (SB1..SB30, DB, SDB, MDB, AC, 16A, 6A, CF, EXH, LED, DL)
+  // Scan CAD INSERT sanitary fixture blocks (WC, BASIN, SINK, SHOWER, TRAP)
+  for (const ins of rawData?.inserts || []) {
+    const pos = ins.pos || ins.insert || [ins.x, ins.y];
+    if (typeof pos?.[0] !== 'number' || typeof pos?.[1] !== 'number' || !inBox(pos[0], pos[1], box)) {
+      continue;
+    }
+    const blk = String(ins.block_name || ins.name || '').toUpperCase();
+    const lyr = String(ins.layer || '0');
+    if (/(\bWC\b|WATER\s*CLOSET|COMMODE)/.test(blk)) bumpFix('wc', 'Water Closets (Block)', 1, lyr);
+    else if (/(WASH\s*BASIN|\bBASIN\b|\bWB\b)/.test(blk)) bumpFix('basin', 'Wash Basins (Block)', 1, lyr);
+    else if (/(\bSINK\b)/.test(blk)) bumpFix('sink', 'Kitchen / Lab Sinks (Block)', 1, lyr);
+    else if (/(SHOWER)/.test(blk)) bumpFix('shower', 'Shower Units (Block)', 1, lyr);
+    else if (/(URINAL)/.test(blk)) bumpFix('urinal', 'Urinals (Block)', 1, lyr);
+    else if (/(FLOOR\s*TRAP|NAHANI)/.test(blk)) bumpFix('floor_trap', 'Floor Traps (Block)', 1, lyr);
+  }
+
   const texts = (rawData?.texts || []).filter((t: any) => t.text && inBox(t.x, t.y, box));
   for (const t of texts) {
     const s = String(t.text || '').trim().toUpperCase();
@@ -4352,9 +4701,8 @@ export function inferElectricalFromCad(
     summaryNote:
       measurementMode === 'parametric_allowance'
         ? `No MEP layers found — Parametric allowance (${totalPts} room-based point(s), 0.0m measured conduit)`
-        : `Detected ${totalPts} electrical point(s)${
-            measuredConduitM > 0 ? ` & ${measuredConduitM.toFixed(1)}m conduit runs` : ''
-          }`,
+        : `Detected ${totalPts} electrical point(s)${measuredConduitM > 0 ? ` & ${measuredConduitM.toFixed(1)}m conduit runs` : ''
+        }`,
   };
 }
 
@@ -4396,6 +4744,22 @@ export function inferPlumbingFromCad(
     if (cur) cur.count += n;
     else fixMap.set(type, { name, count: n, layer });
   };
+
+  // Scan CAD INSERT sanitary fixture blocks (WC, BASIN, SINK, SHOWER, TRAP)
+  for (const ins of rawData?.inserts || []) {
+    const pos = ins.pos || ins.insert || [ins.x, ins.y];
+    if (typeof pos?.[0] !== 'number' || typeof pos?.[1] !== 'number' || !inBox(pos[0], pos[1], box)) {
+      continue;
+    }
+    const blk = String(ins.block_name || ins.name || '').toUpperCase();
+    const lyr = String(ins.layer || '0');
+    if (/(\bWC\b|WATER\s*CLOSET|COMMODE)/.test(blk)) bumpFix('wc', 'Water Closets (Block)', 1, lyr);
+    else if (/(WASH\s*BASIN|\bBASIN\b|\bWB\b)/.test(blk)) bumpFix('basin', 'Wash Basins (Block)', 1, lyr);
+    else if (/(\bSINK\b)/.test(blk)) bumpFix('sink', 'Kitchen / Lab Sinks (Block)', 1, lyr);
+    else if (/(SHOWER)/.test(blk)) bumpFix('shower', 'Shower Units (Block)', 1, lyr);
+    else if (/(URINAL)/.test(blk)) bumpFix('urinal', 'Urinals (Block)', 1, lyr);
+    else if (/(FLOOR\s*TRAP|NAHANI)/.test(blk)) bumpFix('floor_trap', 'Floor Traps (Block)', 1, lyr);
+  }
 
   const texts = (rawData?.texts || []).filter((t: any) => t.text && inBox(t.x, t.y, box));
   for (const t of texts) {
@@ -4535,7 +4899,42 @@ export function inferFireFromCad(
     }
   }
 
+  // Scan CAD INSERT fire blocks (PENDENT SPRINKLER, HOSE REEL, HYDRANT, SMOKE DETECTOR / EXTINGUISHER)
+  for (const ins of rawData?.inserts || []) {
+    const pos = ins.pos || ins.insert || [ins.x, ins.y];
+    if (typeof pos?.[0] !== 'number' || typeof pos?.[1] !== 'number' || !inBox(pos[0], pos[1], box)) {
+      continue;
+    }
+    const blk = String(ins.block_name || ins.name || '').toUpperCase();
+    const lyr = String(ins.layer || '0');
+    if (/(SPRINKLER|PENDENT|PENDANT)/.test(blk)) {
+      bump('sprinkler', 'Pendant Sprinklers (Block)', 1, '68°C Glass Bulb K-80', lyr);
+    } else if (/(HOSE\s*REEL|\bFHR\b)/.test(blk)) {
+      bump('hose_reel', 'Fire Hose Reels (Block)', 1, '30m × 20mm IS 884', lyr);
+    } else if (/(LANDING\s*VALVE|HYDRANT)/.test(blk)) {
+      bump('landing_valve', 'Hydrant Landing Valves (Block)', 1, '63mm Gunmetal IS 5290', lyr);
+    } else if (/(EXTINGUISHER|SMOKE.*DETECTOR)/.test(blk)) {
+      bump('extinguisher', 'Fire Extinguishers / Detectors (Block)', 1, 'IS 15683 Marked', lyr);
+    }
+  }
+
   // Scan CAD text tags (SPR, FHC, FHR, HYD, LV, FE, ABC, CO2)
+  // Scan CAD INSERT sanitary fixture blocks (WC, BASIN, SINK, SHOWER, TRAP)
+  for (const ins of rawData?.inserts || []) {
+    const pos = ins.pos || ins.insert || [ins.x, ins.y];
+    if (typeof pos?.[0] !== 'number' || typeof pos?.[1] !== 'number' || !inBox(pos[0], pos[1], box)) {
+      continue;
+    }
+    const blk = String(ins.block_name || ins.name || '').toUpperCase();
+    const lyr = String(ins.layer || '0');
+    if (/(\bWC\b|WATER\s*CLOSET|COMMODE)/.test(blk)) bumpFix('wc', 'Water Closets (Block)', 1, lyr);
+    else if (/(WASH\s*BASIN|\bBASIN\b|\bWB\b)/.test(blk)) bumpFix('basin', 'Wash Basins (Block)', 1, lyr);
+    else if (/(\bSINK\b)/.test(blk)) bumpFix('sink', 'Kitchen / Lab Sinks (Block)', 1, lyr);
+    else if (/(SHOWER)/.test(blk)) bumpFix('shower', 'Shower Units (Block)', 1, lyr);
+    else if (/(URINAL)/.test(blk)) bumpFix('urinal', 'Urinals (Block)', 1, lyr);
+    else if (/(FLOOR\s*TRAP|NAHANI)/.test(blk)) bumpFix('floor_trap', 'Floor Traps (Block)', 1, lyr);
+  }
+
   const texts = (rawData?.texts || []).filter((t: any) => t.text && inBox(t.x, t.y, box));
   for (const t of texts) {
     const s = String(t.text || '').trim().toUpperCase();
