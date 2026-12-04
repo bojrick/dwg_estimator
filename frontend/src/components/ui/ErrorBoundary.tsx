@@ -1,5 +1,6 @@
 import React, { Component, ErrorInfo, ReactNode } from 'react';
 import { AlertTriangle, RotateCcw } from 'lucide-react';
+import { logError } from '../../utils/logger';
 
 interface Props {
   children: ReactNode;
@@ -24,6 +25,11 @@ export class ErrorBoundary extends Component<Props, State> {
 
   public componentDidCatch(error: Error, errorInfo: ErrorInfo) {
     console.error('Uncaught error in component:', error, errorInfo);
+    logError('runtime_error', error?.message || 'React render error', {
+      error_type: error?.name || 'ReactErrorBoundary',
+      stack: error?.stack,
+      extra: errorInfo?.componentStack ? { componentStack: errorInfo.componentStack } : undefined,
+    });
   }
 
   private handleReset = () => {

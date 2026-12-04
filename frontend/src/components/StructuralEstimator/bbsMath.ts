@@ -6,6 +6,7 @@ import {
   LongitudinalSectionDefinition,
   StructuralEstimateState,
   StructuralMemberDefinition,
+  StructuralMemberType,
 } from './types';
 
 export const STANDARD_DIAMETERS = [6, 8, 10, 12, 16, 20, 25, 28, 32, 36, 40];
@@ -236,11 +237,19 @@ export function generateBbsFromMemberDefinitions(
       parameters?.defaultCoverMm?.[m.category as keyof typeof parameters.defaultCoverMm] ??
       (m.category === 'footing' ? 50 : m.category === 'column' ? 40 : m.category === 'beam' ? 25 : 20);
     const cover = m.clearCoverMm || defaultCover;
-    const span = Math.max(500, m.spanMm || (m.category === 'column' ? parameters?.defaultFloorHeightMm || 3000 : 3000));
+    const isUnlinkedBeam = m.category === 'beam' && (!m.spanMm || m.spanMm <= 0);
+    if (isUnlinkedBeam && !parameters?.includeParametricBeamAllowance) {
+      continue;
+    }
+    const span = Math.max(
+      500,
+      m.spanMm || (m.category === 'column' ? parameters?.defaultFloorHeightMm || 3000 : 3000)
+    );
     const width = Math.max(100, m.widthMm || 230);
     const depth = Math.max(100, m.depthMm || 450);
     const thickness = m.thicknessMm || 150;
     const floorLabel = m.floorLevel ? ` [${m.floorLevel}]` : '';
+    const beamParametricNote = isUnlinkedBeam ? ' · Parametric Span Allowance (3.0m)' : '';
 
     // 1. Beams
     if (m.category === 'beam') {
@@ -472,8 +481,22 @@ export function generateBbsFromMemberDefinitions(
       const spacingX = m.stirrups?.spacingMm || 150;
       const spacingY = 200;
 
-      const countX = Math.max(3, Math.round((depth - 2 * cover) / spacingX) + 1);
-      const countY = Math.max(3, Math.round((span - 2 * cover) / spacingY) + 1);
+      // Resolve Lx (shortSpan) and Ly (longSpan) without ever falling back to 450mm beam depth
+      const rawLx =
+        m.shortSpanMm ||
+        m.detectedGeometry?.widthMm ||
+        m.spanMm ||
+        (m.widthMm && m.widthMm > 500 ? m.widthMm : 3500);
+      const rawLy =
+        m.longSpanMm ||
+        m.detectedGeometry?.lengthMm ||
+        (m.depthMm && m.depthMm > 500 ? m.depthMm : 0) ||
+        rawLx;
+      const shortSpan = Math.max(500, Math.min(rawLx, rawLy));
+      const longSpan = Math.max(shortSpan, Math.max(rawLx, rawLy));
+
+      const countX = Math.max(3, Math.round((longSpan - 2 * cover) / spacingX) + 1);
+      const countY = Math.max(3, Math.round((shortSpan - 2 * cover) / spacingY) + 1);
 
       result.push(
         recalculateBarItem(
@@ -484,7 +507,7 @@ export function generateBbsFromMemberDefinitions(
             mark: `Short Span Main (Cranked)${floorLabel}`,
             diameter: mainDia,
             shape: 'crank',
-            dimA: span - 2 * cover,
+            dimA: shortSpan - 2 * cover,
             dimB: 200,
             dimC: 200,
             dimD: Math.max(60, thickness - 2 * cover),
@@ -505,7 +528,7 @@ export function generateBbsFromMemberDefinitions(
             mark: `Long Span Distribution${floorLabel}`,
             diameter: secDia,
             shape: 'straight',
-            dimA: depth - 2 * cover,
+            dimA: longSpan - 2 * cover,
             numMembers,
             barsPerMember: countY,
             notes: `Distribution @ ${spacingY}mm c/c`,
@@ -515,7 +538,7 @@ export function generateBbsFromMemberDefinitions(
       );
 
       // Chair bars (1 per m2 of slab area)
-      const areaM2 = (span / 1000) * (depth / 1000);
+      const areaM2 = (shortSpan / 1000) * (longSpan / 1000);
       const chairCount = Math.max(2, Math.ceil(areaM2));
       result.push(
         recalculateBarItem(
@@ -532,6 +555,64 @@ export function generateBbsFromMemberDefinitions(
             numMembers,
             barsPerMember: chairCount,
             notes: `1 chair per m² (${areaM2.toFixed(1)} m²)`,
+          },
+          calcOpts
+        )
+      );
+    }
+
+    // 4b. Staircase / Flight (Inclined waist slab + transverse distribution)
+    else if (m.category === 'staircase') {
+      const flightWidth = Math.max(600, m.widthMm || 1200);
+      const runMm = Math.max(1000, m.spanMm || 3000);
+      const riseMm = Math.max(300, m.depthMm || 1500);
+      const waistMm = Math.max(100, m.thicknessMm || 150);
+      const inclinedMm = Math.round(Math.hypot(runMm, riseMm));
+
+      const mainDia = m.mainBars?.diameter || 12;
+      const distDia = m.secondaryBars?.diameter || 8;
+      const mainSpacing = m.stirrups?.spacingMm || 150;
+      const distSpacing = 200;
+
+      const mainCount =
+        m.mainBars && m.mainBars.count > 2
+          ? m.mainBars.count
+          : Math.max(3, Math.round((flightWidth - 2 * cover) / mainSpacing) + 1);
+      const distCount = Math.max(3, Math.round((inclinedMm - 2 * cover) / distSpacing) + 1);
+      const anchorLen = Math.round(lapMult * mainDia * 0.5);
+
+      result.push(
+        recalculateBarItem(
+          {
+            memberId: m.mark,
+            memberType: 'staircase',
+            floorLevel: m.floorLevel,
+            mark: `Waist Slab Main (Inclined)${floorLabel}`,
+            diameter: mainDia,
+            shape: 'l_bend',
+            dimA: inclinedMm + anchorLen,
+            dimB: Math.max(100, waistMm - 2 * cover),
+            numMembers,
+            barsPerMember: mainCount,
+            notes: `Run ${runMm}mm × Rise ${riseMm}mm (Inclined ${inclinedMm}mm) @ ${mainSpacing}mm c/c`,
+          },
+          calcOpts
+        )
+      );
+
+      result.push(
+        recalculateBarItem(
+          {
+            memberId: m.mark,
+            memberType: 'staircase',
+            floorLevel: m.floorLevel,
+            mark: `Waist Slab Distribution${floorLabel}`,
+            diameter: distDia,
+            shape: 'straight',
+            dimA: flightWidth - 2 * cover,
+            numMembers,
+            barsPerMember: distCount,
+            notes: `Width ${flightWidth}mm @ ${distSpacing}mm c/c`,
           },
           calcOpts
         )
@@ -960,5 +1041,124 @@ export function runLocalIs456Audit(
 
   return anomalies;
 }
+
+export interface MemberConcreteFormworkItem {
+  memberId: string;
+  mark: string;
+  category: StructuralMemberType;
+  count: number;
+  dimensionsLabel: string;
+  concreteM3: number;
+  formworkM2: number;
+}
+
+export interface ConcreteFormworkSummary {
+  items: MemberConcreteFormworkItem[];
+  totalConcreteM3: number;
+  totalFormworkM2: number;
+  concreteCost: number;
+  formworkCost: number;
+}
+
+/**
+ * Computes Concrete volume (m³) and Formwork/Shuttering area (m²) per structural member.
+ */
+export function calculateConcreteAndFormwork(
+  members: StructuralMemberDefinition[],
+  parameters?: Partial<StructuralEstimateState['parameters']>
+): ConcreteFormworkSummary {
+  const items: MemberConcreteFormworkItem[] = [];
+  let totalConcreteM3 = 0;
+  let totalFormworkM2 = 0;
+  const floorH = parameters?.defaultFloorHeightMm || 3000;
+
+  for (const m of members) {
+    const count = Math.max(1, m.countOnLayout || 1);
+    if (m.category === 'beam' && (!m.spanMm || m.spanMm <= 0) && !parameters?.includeParametricBeamAllowance) {
+      continue;
+    }
+
+    let concretePerUnit = 0;
+    let formworkPerUnit = 0;
+    let dimensionsLabel = '';
+
+    if (m.category === 'beam') {
+      const b = (m.widthMm || 230) / 1000;
+      const d = (m.depthMm || 450) / 1000;
+      const l = (m.spanMm || 3000) / 1000;
+      concretePerUnit = b * d * l;
+      formworkPerUnit = (b + 2 * d) * l;
+      dimensionsLabel = `${m.widthMm || 230}×${m.depthMm || 450} × ${m.spanMm || 3000}mm`;
+    } else if (m.category === 'column') {
+      const b = (m.widthMm || 300) / 1000;
+      const d = (m.depthMm || 450) / 1000;
+      const h = (m.spanMm || floorH) / 1000;
+      concretePerUnit = b * d * h;
+      formworkPerUnit = 2 * (b + d) * h;
+      dimensionsLabel = `${m.widthMm || 300}×${m.depthMm || 450} × ${m.spanMm || floorH}mm`;
+    } else if (m.category === 'footing') {
+      const l = (m.widthMm || 1500) / 1000;
+      const w = (m.depthMm || 1500) / 1000;
+      const d = (m.thicknessMm || 450) / 1000;
+      concretePerUnit = l * w * d;
+      formworkPerUnit = 2 * (l + w) * d;
+      dimensionsLabel = `${m.widthMm || 1500}×${m.depthMm || 1500} × ${m.thicknessMm || 450}mm`;
+    } else if (m.category === 'slab') {
+      const rawLx = m.shortSpanMm || m.detectedGeometry?.widthMm || m.spanMm || (m.widthMm > 500 ? m.widthMm : 3500);
+      const rawLy = m.longSpanMm || m.detectedGeometry?.lengthMm || (m.depthMm > 500 ? m.depthMm : 0) || rawLx;
+      const lx = Math.min(rawLx, rawLy) / 1000;
+      const ly = Math.max(rawLx, rawLy) / 1000;
+      const thk = (m.thicknessMm || 150) / 1000;
+      concretePerUnit = lx * ly * thk;
+      formworkPerUnit = lx * ly + 2 * (lx + ly) * thk;
+      dimensionsLabel = `${Math.round(lx * 1000)}×${Math.round(ly * 1000)} × ${m.thicknessMm || 150}mm`;
+    } else if (m.category === 'staircase') {
+      const w = (m.widthMm || 1200) / 1000;
+      const run = (m.spanMm || 3000) / 1000;
+      const rise = (m.depthMm || 1500) / 1000;
+      const waist = (m.thicknessMm || 150) / 1000;
+      const inclined = Math.hypot(run, rise);
+      concretePerUnit = w * inclined * waist + 0.5 * run * rise * w;
+      formworkPerUnit = w * inclined + 2 * waist * inclined + w * rise;
+      dimensionsLabel = `W ${m.widthMm || 1200} × Run ${m.spanMm || 3000} × Rise ${m.depthMm || 1500}mm`;
+    } else {
+      const b = (m.widthMm || 230) / 1000;
+      const d = (m.depthMm || 300) / 1000;
+      const l = (m.spanMm || 3000) / 1000;
+      concretePerUnit = b * d * l;
+      formworkPerUnit = 2 * (b + d) * l;
+      dimensionsLabel = `${m.widthMm || 230}×${m.depthMm || 300} × ${m.spanMm || 3000}mm`;
+    }
+
+    const concreteM3 = Math.round(concretePerUnit * count * 1000) / 1000;
+    const formworkM2 = Math.round(formworkPerUnit * count * 100) / 100;
+    totalConcreteM3 += concreteM3;
+    totalFormworkM2 += formworkM2;
+
+    items.push({
+      memberId: m.id,
+      mark: m.mark,
+      category: m.category,
+      count,
+      dimensionsLabel,
+      concreteM3,
+      formworkM2,
+    });
+  }
+
+  totalConcreteM3 = Math.round(totalConcreteM3 * 100) / 100;
+  totalFormworkM2 = Math.round(totalFormworkM2 * 100) / 100;
+  const concreteRate = parameters?.concreteRatePerM3 ?? 6500;
+  const formworkRate = parameters?.formworkRatePerM2 ?? 450;
+
+  return {
+    items,
+    totalConcreteM3,
+    totalFormworkM2,
+    concreteCost: Math.round(totalConcreteM3 * concreteRate),
+    formworkCost: Math.round(totalFormworkM2 * formworkRate),
+  };
+}
+
 
 

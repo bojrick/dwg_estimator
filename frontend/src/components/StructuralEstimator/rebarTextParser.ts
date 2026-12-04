@@ -11,6 +11,51 @@ const REBAR_COMBINED_CALLOUT =
   /(\d+)\s*[-xX]?\s*(?:[tTyY#]|dia|mm)?\s*(\d{1,2})\s*(?:\+|and|\/)\s*(\d+)\s*[-xX]?\s*(?:[tTyY#]|dia|mm)?\s*(\d{1,2})/i;
 
 /**
+ * Splits multi-group rebar expressions (e.g. "4-T32+24-T25", "3-16T", "2-T20 + 2-T16")
+ * into distinct { count, diameter } bar groups.
+ */
+export function parseMultiGroupRebar(raw: string): { count: number; diameter: number }[] {
+  if (!raw || !raw.trim()) return [];
+  const groups: { count: number; diameter: number }[] = [];
+  const parts = raw.split(/\+|&|\band\b|\//i);
+  const groupRe = /(\d{1,3})\s*[-xX×]?\s*(?:[tTyY#]|dia|mm|[\u03A6\u03C6\u2300\u00D8])?\s*(\d{1,2})\s*(?:[tTyY#]|dia|mm|[\u03A6\u03C6\u2300\u00D8])?/i;
+
+  for (const part of parts) {
+    const clean = part.trim();
+    if (!clean || /@|\bat\b/i.test(clean)) continue;
+    const m = clean.match(groupRe);
+    if (!m) continue;
+    const count = parseInt(m[1], 10);
+    const diameter = parseInt(m[2], 10);
+    if (count >= 1 && count <= 100 && diameter >= 6 && diameter <= 40) {
+      groups.push({ count, diameter });
+    }
+  }
+  return groups;
+}
+
+/**
+ * Parses spacing-based bar notation (e.g. "T8@150", "2L-T8@150 c/c", "Ø10 @ 200").
+ */
+export function parseSpacingRebar(
+  raw: string
+): { diameter: number; spacingMm: number; legs?: number } | null {
+  if (!raw || !raw.trim()) return null;
+  const m = raw.match(
+    /(?:(\d+)\s*L(?:egs?)?[- ]?)?(?:[tTyY#]|dia|mm|[\u03A6\u03C6\u2300\u00D8])?\s*(\d{1,2})\s*(?:[tTyY#]|dia|mm|[\u03A6\u03C6\u2300\u00D8])?\s*(?:@|at)\s*(\d{2,4})/i
+  );
+  if (!m) return null;
+  const diameter = parseInt(m[2], 10);
+  const spacingMm = parseInt(m[3], 10);
+  if (diameter < 6 || diameter > 32 || spacingMm < 50 || spacingMm > 600) return null;
+  return {
+    diameter,
+    spacingMm,
+    legs: m[1] ? parseInt(m[1], 10) : /4\s*l/i.test(raw) ? 4 : 2,
+  };
+}
+
+/**
  * Scans an array of CAD text entities and extracts rebar callouts.
  * If bbox is provided, only texts within the bounding box are scanned.
  */

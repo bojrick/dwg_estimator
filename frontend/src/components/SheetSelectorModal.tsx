@@ -15,6 +15,7 @@ import {
   CheckSquare,
 } from 'lucide-react';
 import { authFetch } from '../auth';
+import { logWarn } from '../utils/logger';
 
 export interface SheetConfig {
   id: string;
@@ -1291,7 +1292,7 @@ export function cropRawDataToSheet(fullRaw: any, targetSheet: SheetConfig) {
     (pl: any) =>
       Array.isArray(pl?.points) &&
       pl.points.length > 0 &&
-      pl.points.every((pt: any) => pt?.length >= 2 && inBox(pt[0], pt[1]))
+      pl.points.some((pt: any) => pt?.length >= 2 && inBox(pt[0], pt[1]))
   );
   const arcs_circles = (fullRaw.arcs_circles || []).filter(
     (ac: any) => ac?.center?.length >= 2 && inBox(ac.center[0], ac.center[1])
@@ -1306,12 +1307,29 @@ export function cropRawDataToSheet(fullRaw: any, targetSheet: SheetConfig) {
       h.points[0]?.length >= 2 &&
       inBox(h.points[0][0], h.points[0][1])
   );
-  const inserts = (fullRaw.inserts || []).filter(
-    (ins: any) => ins?.pos?.length >= 2 && inBox(ins.pos[0], ins.pos[1])
-  );
+  const inserts = (fullRaw.inserts || []).filter((ins: any) => {
+    const pos = ins?.pos || ins?.insert || [ins?.x, ins?.y];
+    return typeof pos?.[0] === 'number' && typeof pos?.[1] === 'number' && inBox(pos[0], pos[1]);
+  });
+
+  // Guard single-sheet already-cropped payload whose active_sheet matches targetSheet
+  const croppedCount =
+    lines.length + polylines.length + arcs_circles.length + texts.length + hatches.length + inserts.length;
+  const origCount =
+    (fullRaw.lines?.length || 0) +
+    (fullRaw.polylines?.length || 0) +
+    (fullRaw.arcs_circles?.length || 0) +
+    (fullRaw.texts?.length || 0) +
+    (fullRaw.inserts?.length || 0);
+  if (croppedCount === 0 && origCount > 0 && fullRaw.active_sheet?.id === targetSheet.id) {
+    logWarn('cad_render', `Sheet crop fallback used for ${targetSheet.id}`, {
+      extra: { sheetId: targetSheet.id, origCount },
+    });
+    return fullRaw;
+  }
 
   const layerCounts: Record<string, number> = {};
-  for (const item of [...lines, ...polylines, ...arcs_circles, ...texts, ...hatches]) {
+  for (const item of [...lines, ...polylines, ...arcs_circles, ...texts, ...hatches, ...inserts]) {
     if (item.layer) layerCounts[item.layer] = (layerCounts[item.layer] || 0) + 1;
   }
   const filteredLayers = (fullRaw.layers || [])

@@ -1140,7 +1140,7 @@ def clean_raw_data_to_sheet(
     ]
     polylines = [
         pl for pl in full_raw.get("polylines", [])
-        if pl.get("points") and all(in_box(pt[0], pt[1]) for pt in pl["points"])
+        if pl.get("points") and any(in_box(pt[0], pt[1]) for pt in pl["points"])
     ]
     arcs_circles = [
         ac for ac in full_raw.get("arcs_circles", [])
@@ -1448,11 +1448,29 @@ def merge_dwg_views_to_single_plan(
             })
 
         for ins in cropped.get("inserts", []):
-            new_inserts.append({
+            pos = ins.get("pos") or [0.0, 0.0]
+            tx = pos[0] * scale_to_m + dx
+            ty = pos[1] * scale_to_m + dy
+            new_ins: Dict[str, Any] = {
                 "layer": ins.get("layer", "0"),
                 "name": ins.get("name", ""),
-                "pos": [ins["pos"][0] * scale_to_m + dx, ins["pos"][1] * scale_to_m + dy],
-            })
+                "block_name": ins.get("block_name") or ins.get("name", ""),
+                "pos": [tx, ty],
+            }
+            if ins.get("rotation") is not None:
+                new_ins["rotation"] = ins["rotation"]
+            if ins.get("width_raw") is not None:
+                new_ins["width_raw"] = ins["width_raw"] * scale_to_m
+            if ins.get("depth_raw") is not None:
+                new_ins["depth_raw"] = ins["depth_raw"] * scale_to_m
+            if isinstance(ins.get("bbox"), list) and len(ins["bbox"]) >= 4:
+                new_ins["bbox"] = [
+                    ins["bbox"][0] * scale_to_m + dx,
+                    ins["bbox"][1] * scale_to_m + dy,
+                    ins["bbox"][2] * scale_to_m + dx,
+                    ins["bbox"][3] * scale_to_m + dy,
+                ]
+            new_inserts.append(new_ins)
 
         sheet_id = s.get("id") or f"sheet_{idx + 1}"
         merged_sheets.append({

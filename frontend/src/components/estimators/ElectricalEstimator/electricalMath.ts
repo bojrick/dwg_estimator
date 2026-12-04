@@ -9,7 +9,7 @@ export function calculateElectricalTakeoff(
   points: ElectricalPointItem[]
 ): ElectricalTakeoffSummary {
   const avgRun = params.averageRunBetweenPointsM || 3.5;
-  const loopFactor = 1 + (params.loopingWastagePct || 15) / 100;
+  const loopFactor = 1 + (params.loopingWastagePct ?? 15) / 100;
 
   let totalPoints = 0;
   let lightFanPoints = 0;
@@ -31,18 +31,30 @@ export function calculateElectricalTakeoff(
     }
   }
 
-  // Conduit: Horizontal slab runs between points + vertical wall drops
-  const horizontalConduitM = totalPoints * avgRun;
-  const totalConduitLengthM = Math.round((horizontalConduitM + totalDropHeightM) * 10) / 10;
+  // Conduit: honor explicit CAD-measured conduit (+ vertical drops & looping) when present
+  const rawMeasuredConduit = Math.max(0, Number(params.measuredConduitM) || 0);
+  const usedMeasuredConduit = params.useMeasuredConduit !== false && rawMeasuredConduit > 0;
+  const baseHorizontalM = usedMeasuredConduit ? rawMeasuredConduit : totalPoints * avgRun;
+  const totalConduitLengthM =
+    Math.round(
+      (usedMeasuredConduit
+        ? baseHorizontalM * loopFactor + totalDropHeightM
+        : baseHorizontalM + totalDropHeightM) * 10
+    ) / 10;
+
+  const wireRunM =
+    usedMeasuredConduit && totalPoints > 0
+      ? Math.max(2.0, baseHorizontalM / totalPoints)
+      : avgRun;
 
   // 1.5 sq.mm: Lighting & fan points (3 wires: Phase, Neutral, Earth/Switch)
-  const wire1_5M = Math.round((lightFanPoints * avgRun * 2.8 + totalDropHeightM * 2) * loopFactor);
+  const wire1_5M = Math.round((lightFanPoints * wireRunM * 2.8 + totalDropHeightM * 2) * loopFactor);
 
   // 2.5 sq.mm: 6A convenience sockets (3 wires: Phase, Neutral, Earth)
-  const wire2_5M = Math.round((socket6aPoints * avgRun * 2.5 + socket6aPoints * 1.5) * loopFactor);
+  const wire2_5M = Math.round((socket6aPoints * wireRunM * 2.5 + socket6aPoints * 1.5) * loopFactor);
 
   // 4.0 sq.mm: 16A power / AC points
-  const wire4_0M = Math.round((powerAcPoints * avgRun * 3.0 + powerAcPoints * 2.0) * loopFactor);
+  const wire4_0M = Math.round((powerAcPoints * wireRunM * 3.0 + powerAcPoints * 2.0) * loopFactor);
 
   // Continuous earth wire
   const earthWireM = Math.round(totalConduitLengthM * 0.9 * loopFactor);
@@ -61,6 +73,7 @@ export function calculateElectricalTakeoff(
   return {
     totalPoints,
     totalConduitLengthM,
+    usedMeasuredConduit,
     wire1_5M,
     wire2_5M,
     wire4_0M,
@@ -70,4 +83,3 @@ export function calculateElectricalTakeoff(
     totalCost,
   };
 }
-

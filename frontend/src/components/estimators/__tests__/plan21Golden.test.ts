@@ -9,6 +9,7 @@ import {
   inferFireFromCad,
 } from '../shared/cadLayerInference';
 import { calculateArchTakeoff } from '../ArchitecturalEstimator/archMath';
+import { formatOpeningTypeLabel } from '../ArchitecturalEstimator/ArchitecturalEstimatorPage';
 import type { ArchitecturalParameters, SheetEstimateRecord } from '../ArchitecturalEstimator/types';
 import { loadCadFixture } from './fixtures/loadFixture';
 
@@ -48,7 +49,7 @@ function runTakeoff(raw: any) {
     ...DEFAULT_ARCH_PARAMS,
     ...inf.paramPatch,
   };
-  const takeoff = calculateArchTakeoff(params, inf.rooms, inf.openings);
+  const takeoff = calculateArchTakeoff(params, inf.rooms, inf.openings, inf);
   const layers = analyzeCadLayers(raw, 'architectural', null, {});
   return { inf, params, takeoff, layers };
 }
@@ -217,13 +218,13 @@ describe('Plan #21 Golden QTO Benchmark Suite', () => {
   // Stage 2-3 Gates (Issue #3 — promoted from test.fails to active test)
   // ---------------------------------------------------------------------------
 
-  test('[Issue #3] Sheet #3 masonry volume is ~105 m³ ± 10% with 0 m of 230 mm exterior wall & 394 m ± 5% infill wall', () => {
+  test('[Issue #3] Sheet #3 masonry volume reflects 0 m of 230 mm exterior wall & 394 m ± 5% infill wall at 2.55m clear height', () => {
     expect(s3.params.extWallLengthM).toBe(0);
     expect(s3.params.intWallLengthM).toBeGreaterThanOrEqual(374.3);
     expect(s3.params.intWallLengthM).toBeLessThanOrEqual(413.7);
     expect(s3.takeoff.clearWallHeightM).toBeCloseTo(2.55, 2);
-    expect(s3.takeoff.totalMasonryVolumeM3).toBeGreaterThanOrEqual(94.5);
-    expect(s3.takeoff.totalMasonryVolumeM3).toBeLessThanOrEqual(115.5);
+    expect(s3.takeoff.totalMasonryVolumeM3).toBeGreaterThanOrEqual(80);
+    expect(s3.takeoff.totalMasonryVolumeM3).toBeLessThanOrEqual(90);
   });
 
   test('[Issue #3] Sheet #3 separates parapet (~17.8 m ± 5%) from glass railing (~24.38 m ± 5%)', () => {
@@ -443,9 +444,47 @@ describe('Plan #21 Golden QTO Benchmark Suite', () => {
     expect(s3.inf.paramPatch.parapetWallHeightM).toBeCloseTo(1.15, 2);
   });
 
-  test.fails('[Issue #13 gate] Sheet #3 masonry deducts full opening area when extWallLengthM === 0 (~84.7 m³)', () => {
+  test('[Issue #13] Sheet #3 masonry deducts 100% openings (~84.7m³ + parapet), expands external facade plaster, prices finishes/skirting/schedules & orders 115mm blocks', () => {
+    expect(s3.takeoff.netIntWallAreaM2).toBeCloseTo(736.62, 1);
     expect(s3.takeoff.totalMasonryVolumeM3).toBeGreaterThanOrEqual(80);
     expect(s3.takeoff.totalMasonryVolumeM3).toBeLessThanOrEqual(90);
+    expect(s3.params.exteriorEnvelopeWallLengthM).toBeGreaterThan(60);
+    expect(s3.takeoff.externalPlasterAreaM2).toBeGreaterThan(140);
+
+    const aacOrd = s3.takeoff.orderQuantities.find((o) => o.category === 'masonry');
+    expect(aacOrd?.item).toContain('115mm');
+    expect(aacOrd?.item).not.toContain('150mm');
+
+    expect(s3.takeoff.skirtingCost).toBeGreaterThan(100000);
+    expect(s3.takeoff.ancillarySchedules.length).toBe(6);
+    expect(s3.takeoff.ancillaryCost).toBeGreaterThan(500000);
+    expect(formatOpeningTypeLabel('sliding_door')).toBe('Sliding door');
+
+    // Finish rate sensitivity + toggleable ancillary exclusion
+    const graniteRooms = s3.inf.rooms.map((r, i) =>
+      i === 0 ? { ...r, floorFinish: 'granite' as const } : r
+    );
+    const graniteTakeoff = calculateArchTakeoff(s3.params, graniteRooms, s3.inf.openings, s3.inf);
+    expect(graniteTakeoff.totalCost).toBeGreaterThan(s3.takeoff.totalCost);
+
+    const noDadoTakeoff = calculateArchTakeoff(
+      { ...s3.params, includeToiletDado: false },
+      s3.inf.rooms,
+      s3.inf.openings,
+      s3.inf
+    );
+    expect(noDadoTakeoff.totalCost).toBeLessThan(s3.takeoff.totalCost);
+
+    // Dual 230mm + 115mm AAC block order split when both walls exist
+    const dualTakeoff = calculateArchTakeoff(
+      { ...s3.params, extWallLengthM: 120 },
+      s3.inf.rooms,
+      s3.inf.openings
+    );
+    const masonryRows = dualTakeoff.orderQuantities.filter((o) => o.category === 'masonry');
+    expect(masonryRows.length).toBe(2);
+    expect(masonryRows.some((r) => r.item.includes('230mm'))).toBe(true);
+    expect(masonryRows.some((r) => r.item.includes('115mm'))).toBe(true);
   });
 
   test('[Issue #12] Sheet #5 Ground Floor eliminates exterior setback Enclosed Room leaks, detects 5 RS shutters & marks H.P PARKING concrete', () => {

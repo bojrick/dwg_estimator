@@ -197,6 +197,52 @@ def test_imperial_unitless_uccs_inches_scale_inference():
         assert payload["unit_name"] == "in"
 
 
+def test_merge_dwg_views_preserves_inserts_and_border_polylines():
+    from app.services.dxf_parser import merge_dwg_views_to_single_plan
+
+    files_data = {
+        "file_0": {
+            "filename": "first_floor.dwg",
+            "raw_data": {
+                "scale_to_m": 1.0,
+                "sheets": [{"id": "sheet_1", "name": "FIRST FLOOR", "bbox": {"min_x": 0, "min_y": 0, "max_x": 20, "max_y": 15, "width": 20, "height": 15}}],
+                "layers": [{"name": "E-CONDUIT", "color": "#22d3ee"}],
+                "lines": [{"layer": "E-CONDUIT", "start": [2, 2], "end": [12, 2]}],
+                "polylines": [{"layer": "E-CONDUIT", "closed": False, "points": [[1, 1], [21.5, 1]]}],
+                "arcs_circles": [],
+                "texts": [],
+                "hatches": [],
+                "inserts": [{"layer": "E-LTG", "name": "LIGHTS", "block_name": "CEILING :: LIGHTS", "pos": [5, 5], "width_raw": 0.4, "depth_raw": 0.4, "bbox": [4.8, 4.8, 5.2, 5.2]}],
+            },
+        },
+        "file_1": {
+            "filename": "ground_floor.dwg",
+            "raw_data": {
+                "scale_to_m": 1.0,
+                "sheets": [{"id": "sheet_1", "name": "GROUND FLOOR", "bbox": {"min_x": -50, "min_y": -40, "max_x": -30, "max_y": -25, "width": 20, "height": 15}}],
+                "layers": [{"name": "E-AC", "color": "#f43f5e"}],
+                "lines": [{"layer": "E-AC", "start": [-45, -35], "end": [-44, -35]}],
+                "polylines": [],
+                "arcs_circles": [],
+                "texts": [],
+                "hatches": [],
+                "inserts": [{"layer": "E-SB", "name": "SB", "block_name": "SWITCH BOARD", "pos": [-40, -32], "width_raw": 0.3, "depth_raw": 0.2, "bbox": [-40.15, -32.1, -39.85, -31.9]}],
+            },
+        },
+    }
+    selected = [
+        {"id": "file_0__sheet_1", "name": "FIRST FLOOR", "file_id": "file_0", "bbox": {"min_x": 0, "min_y": 0, "max_x": 20, "max_y": 15, "width": 20, "height": 15}},
+        {"id": "file_1__sheet_1", "name": "GROUND FLOOR", "file_id": "file_1", "bbox": {"min_x": -50, "min_y": -40, "max_x": -30, "max_y": -25, "width": 20, "height": 15}},
+    ]
+    merged = merge_dwg_views_to_single_plan(selected, files_data)
+    assert len(merged["sheets"]) == 2
+    assert len(merged["polylines"]) == 1  # border-straddling polyline preserved
+    assert len(merged["inserts"]) == 2
+    assert merged["inserts"][0]["block_name"] == "CEILING :: LIGHTS"
+    assert merged["inserts"][1]["block_name"] == "SWITCH BOARD"
+    assert "bbox" in merged["inserts"][1]
+
+
 if __name__ == "__main__":
     test_extract_dxf_raw_entities_preserves_sheets_hatches_and_inserts()
     test_extract_dxf_raw_entities_scale_override()

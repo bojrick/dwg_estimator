@@ -1,4 +1,11 @@
-export type PlumbingFixtureType = 'wc' | 'basin' | 'sink' | 'shower' | 'urinal' | 'floor_trap';
+export type PlumbingFixtureType =
+  | 'wc'
+  | 'basin'
+  | 'sink'
+  | 'shower'
+  | 'urinal'
+  | 'floor_trap'
+  | 'bib_cock';
 
 export interface PlumbingFixtureItem {
   id: string;
@@ -20,6 +27,8 @@ export interface PlumbingParameters {
   rateCpvcPerM: number;
   ratePvcPerM: number;
   ratePerFixtureLabor: number;
+  includeBuildingTanks?: boolean;
+  fixtureSupplyRates?: Partial<Record<PlumbingFixtureType, number>>;
   currency: string;
 }
 
@@ -30,6 +39,9 @@ export interface PlumbingTakeoffSummary {
   ugtCapacityLiters: number;
   totalSupplyPipeM: number;
   totalDrainPipeM: number;
+  tankCost: number;
+  fixtureSupplyCost: number;
+  tanksIncluded: boolean;
   materialCost: number;
   laborCost: number;
   totalCost: number;

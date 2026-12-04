@@ -697,6 +697,11 @@ describe('CAD Core Pure Logic Smoke Tests', () => {
           estimatedCost: masonry * 4500,
         },
       ],
+      flooringCost: 0,
+      skirtingCost: 0,
+      ancillaryCost: 0,
+      flooringBreakdown: [],
+      ancillarySchedules: [],
       totalCost: cost,
     });
 

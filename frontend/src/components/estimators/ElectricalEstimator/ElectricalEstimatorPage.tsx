@@ -13,10 +13,30 @@ import {
   X,
 } from 'lucide-react';
 import {
+  CURRENT_ELEC_INFERENCE_VERSION,
   ElectricalParameters,
   ElectricalPointItem,
   ElectricalPointType,
 } from './types';
+
+export function isElecCacheStale(record: any): boolean {
+  if (!record) return false;
+  const hasData = Array.isArray(record.points) && record.points.length > 0;
+  return hasData && (Number(record.inferenceVersion) || 0) < CURRENT_ELEC_INFERENCE_VERSION;
+}
+
+const ELEC_MARKER_META: Record<
+  ElectricalPointType,
+  { color: string; fill: string; short: string; label: string }
+> = {
+  light: { color: '#34d399', fill: 'rgba(52, 211, 153, 0.25)', short: 'L', label: 'Lights' },
+  fan: { color: '#22d3ee', fill: 'rgba(34, 211, 238, 0.25)', short: 'F', label: 'Fans' },
+  socket_6a: { color: '#fbbf24', fill: 'rgba(251, 191, 36, 0.25)', short: '6A', label: '6A / Aux' },
+  switchboard: { color: '#f59e0b', fill: 'rgba(245, 158, 11, 0.30)', short: 'SB', label: 'Switchboards' },
+  socket_16a: { color: '#fb7185', fill: 'rgba(251, 113, 133, 0.28)', short: '16A', label: '16A Power' },
+  ac_point: { color: '#f43f5e', fill: 'rgba(244, 63, 94, 0.32)', short: 'AC', label: 'AC Units' },
+  distribution_board: { color: '#a78bfa', fill: 'rgba(167, 139, 250, 0.35)', short: 'DB', label: 'MCB DB' },
+};
 import { calculateElectricalTakeoff } from './electricalMath';
 import { cropRawDataToSheet } from '../../SheetSelectorModal';
 import { CadEstimatorCanvas, WorldBBox } from '../shared/CadEstimatorCanvas';
@@ -71,7 +91,6 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
   showToast,
 }) => {
   const savedState = plan?.discipline_estimates?.electrical || plan?.electrical_estimate || {};
-  const hasSavedEstimate = Boolean(savedState.points && savedState.points.length > 0);
 
   const sheets = useMemo<any[]>(
     () => plan?.sheets || fullRawData?.sheets || rawData?.sheets || [],
@@ -81,29 +100,38 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
     const initialSheets = plan?.sheets || fullRawData?.sheets || rawData?.sheets || [];
     return savedState.active_sheet_id || plan?.active_sheet_id || initialSheets[0]?.id || 'all';
   });
+  const initialRecord = savedState.by_sheet?.[activeSheetId] || savedState;
+  const isInitialCacheStale = isElecCacheStale(initialRecord);
+  const hasSavedEstimate = Boolean(
+    !isInitialCacheStale && initialRecord?.points && initialRecord.points.length > 0
+  );
+
   const [step, setStep] = useState<ElecStep>('scope');
-  const [notes, setNotes] = useState<string>(() => savedState.notes || '');
+  const [notes, setNotes] = useState<string>(() => initialRecord?.notes || savedState.notes || '');
   const [bySheet, setBySheet] = useState<Record<string, any>>(() => savedState.by_sheet || {});
   const [versions, setVersions] = useState<any[]>(() => savedState.versions || []);
 
   const [params, setParams] = useState<ElectricalParameters>(() => ({
     ...DEFAULT_PARAMS,
-    ...(savedState.parameters || {}),
+    ...(initialRecord?.parameters || savedState.parameters || {}),
   }));
   const [points, setPoints] = useState<(ElectricalPointItem & { sourceLayer?: string })[]>(
-    () => savedState.points || []
+    () => (hasSavedEstimate ? initialRecord?.points || [] : [])
   );
   const [roleOverrides, setRoleOverrides] = useState<Record<string, string>>(
-    () => savedState.roleOverrides || {}
+    () => initialRecord?.roleOverrides || savedState.roleOverrides || {}
   );
-  const [scanBox, setScanBox] = useState<WorldBBox | null>(() => savedState.scanBox || null);
+  const [scanBox, setScanBox] = useState<WorldBBox | null>(
+    () => initialRecord?.scanBox || savedState.scanBox || null
+  );
   const [measurementMode, setMeasurementMode] = useState<MepMeasurementMode>(
-    () => savedState.measurementMode || 'measured'
+    () => initialRecord?.measurementMode || savedState.measurementMode || 'measured'
   );
   const [lastScanNote, setLastScanNote] = useState<string>('');
 
   const [highlightedLayers, setHighlightedLayers] = useState<string[]>([]);
   const [highlightedMark, setHighlightedMark] = useState<string | null>(null);
+  const [pointFilterType, setPointFilterType] = useState<ElectricalPointType | 'all'>('all');
   const [isSelectingBox, setIsSelectingBox] = useState(false);
   const [pickingAvgRun, setPickingAvgRun] = useState(false);
   const [isSaving, setIsSaving] = useState(false);
@@ -141,25 +169,79 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
       },
     }));
     const target = bySheet[newSheetId];
+    const targetStale = isElecCacheStale(target);
     setActiveSheetId(newSheetId);
-    if (target) {
+    if (newSheetId === 'all' && sheets.length > 1 && masterRawData) {
+      setScanBox(null);
+      const mergedByType = new Map<ElectricalPointType, ElectricalPointItem>();
+      let totalConduit = 0;
+      let anyMeasured = false;
+      for (const sh of sheets) {
+        const savedSh = sh.id === activeSheetId ? { points, parameters: params, measurementMode } : bySheet[sh.id];
+        const useSaved = savedSh && !isElecCacheStale(savedSh) && savedSh.points?.length > 0;
+        const shPts: ElectricalPointItem[] = useSaved
+          ? savedSh.points
+          : (() => {
+              const r = inferElectricalFromCad(cropRawDataToSheet(masterRawData, sh), null, roleOverrides);
+              if (r.measurementMode === 'measured') anyMeasured = true;
+              totalConduit += r.measuredConduitM || 0;
+              return r.points;
+            })();
+        if (useSaved) {
+          if (savedSh.measurementMode === 'measured') anyMeasured = true;
+          totalConduit += Number(savedSh.parameters?.measuredConduitM) || 0;
+        }
+        for (const p of shPts) {
+          const cur = mergedByType.get(p.type);
+          if (cur) {
+            cur.count += p.count;
+            cur.coords = [...(cur.coords || []), ...(p.coords || [])];
+          } else {
+            mergedByType.set(p.type, { ...p, coords: [...(p.coords || [])] });
+          }
+        }
+      }
+      const combinedPts = Array.from(mergedByType.values());
+      const roundedCond = Math.round(totalConduit * 10) / 10;
+      setPoints(combinedPts);
+      setMeasurementMode(anyMeasured ? 'measured' : 'parametric_allowance');
+      setParams((prev) => ({
+        ...prev,
+        measuredConduitM: roundedCond,
+        useMeasuredConduit: roundedCond > 0,
+      }));
+      setLastScanNote(
+        `Combined ${sheets.length} sheet(s): ${combinedPts.reduce((a, p) => a + p.count, 0)} points · ${roundedCond} m measured conduit`
+      );
+      return;
+    }
+
+    if (target && !targetStale) {
       setParams({ ...DEFAULT_PARAMS, ...(target.parameters || {}) });
       setPoints(target.points || []);
       setRoleOverrides(target.roleOverrides || {});
       setScanBox(target.scanBox || null);
       setMeasurementMode(target.measurementMode || 'measured');
       setNotes(target.notes || '');
-    } else {
-      setScanBox(null);
+    } else if (masterRawData) {
+      const targetBox = targetStale ? target?.scanBox || null : null;
+      const targetOv = targetStale ? target?.roleOverrides || roleOverrides : roleOverrides;
+      setScanBox(targetBox);
+      setRoleOverrides(targetOv);
       const nextSheet = sheets.find((s) => s.id === newSheetId);
       const nextRaw =
-        !masterRawData || !nextSheet || newSheetId === 'all'
+        !nextSheet || newSheetId === 'all'
           ? masterRawData
           : cropRawDataToSheet(masterRawData, nextSheet);
       if (nextRaw) {
-        const res = inferElectricalFromCad(nextRaw, null, roleOverrides);
+        const res = inferElectricalFromCad(nextRaw, targetBox, targetOv);
         setPoints(res.points);
         setMeasurementMode(res.measurementMode);
+        setParams((prev) => ({
+          ...DEFAULT_PARAMS,
+          currency: prev.currency,
+          ...res.paramPatch,
+        }));
         setLastScanNote(res.summaryNote);
       }
     }
@@ -179,10 +261,8 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
         overridesOverride || roleOverrides
       );
       setMeasurementMode(res.measurementMode);
-      if (res.points.length > 0) setPoints(res.points);
-      if (Object.keys(res.paramPatch).length > 0) {
-        setParams((prev) => ({ ...prev, ...res.paramPatch }));
-      }
+      setPoints(res.points);
+      setParams((prev) => ({ ...prev, ...res.paramPatch }));
       setLastScanNote(res.summaryNote);
       if (!silent) showToast(res.summaryNote);
     },
@@ -192,6 +272,9 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
   useEffect(() => {
     if (!hasSavedEstimate && activeRaw && points.length === 0) {
       runCadInference(scanBox, roleOverrides, true);
+      if (isInitialCacheStale) {
+        showToast('Refreshed outdated electrical takeoff to v2 CAD engine');
+      }
     }
   }, [hasSavedEstimate, activeRaw]); // eslint-disable-line react-hooks/exhaustive-deps
 
@@ -221,6 +304,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
         [activeSheetId]: {
           sheetId: activeSheetId,
           sheetName: activeSheetName,
+          inferenceVersion: CURRENT_ELEC_INFERENCE_VERSION,
           parameters: params,
           points,
           roleOverrides,
@@ -242,6 +326,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
         snapshot: {
           activeSheetId,
           sheetName: activeSheetName,
+          inferenceVersion: CURRENT_ELEC_INFERENCE_VERSION,
           parameters: params,
           points,
           roleOverrides,
@@ -259,6 +344,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
         electrical_estimate: {
           active_sheet_id: activeSheetId,
           sheetName: activeSheetName,
+          inferenceVersion: CURRENT_ELEC_INFERENCE_VERSION,
           notes,
           parameters: params,
           points,
@@ -376,6 +462,55 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
     ];
   }, [points, summary]);
 
+  const renderElecOverlay = useCallback(
+    (
+      ctx: CanvasRenderingContext2D,
+      worldToScreen: (wx: number, wy: number) => [number, number],
+      zoom: number
+    ) => {
+      for (const pt of points) {
+        if (!pt.coords || pt.coords.length === 0) continue;
+        if (pointFilterType !== 'all' && pt.type !== pointFilterType) continue;
+        const meta = ELEC_MARKER_META[pt.type];
+        const isHi =
+          Boolean(pt.sourceLayer && highlightedLayers.includes(pt.sourceLayer)) ||
+          pointFilterType === pt.type ||
+          (highlightedMark === 'DB' && pt.type === 'distribution_board');
+
+        const baseRadius = pt.type === 'distribution_board' || pt.type === 'ac_point' ? 7 : 5.5;
+        const rad = Math.max(4, Math.min(13, baseRadius + Math.log10(Math.max(1, zoom)) * 2.5));
+
+        ctx.save();
+        ctx.strokeStyle = meta.color;
+        ctx.fillStyle = meta.fill;
+        ctx.lineWidth = isHi ? 2.4 : 1.5;
+
+        for (const [wx, wy] of pt.coords) {
+          const [sx, sy] = worldToScreen(wx, wy);
+          ctx.beginPath();
+          if (pt.type === 'distribution_board' || pt.type === 'switchboard') {
+            ctx.rect(sx - rad, sy - rad, rad * 2, rad * 2);
+          } else {
+            ctx.arc(sx, sy, rad, 0, Math.PI * 2);
+          }
+          ctx.fill();
+          ctx.stroke();
+
+          if (zoom >= 8 || isHi) {
+            ctx.font = '600 9px ui-monospace, monospace';
+            ctx.textAlign = 'center';
+            ctx.textBaseline = 'bottom';
+            ctx.fillStyle = meta.color;
+            ctx.fillText(meta.short, sx, sy - rad - 2);
+            ctx.fillStyle = meta.fill;
+          }
+        }
+        ctx.restore();
+      }
+    },
+    [points, pointFilterType, highlightedLayers, highlightedMark]
+  );
+
   return (
     <EstimatorWorkstationShell
       onBack={onBack}
@@ -444,6 +579,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
             setPickingAvgRun(false);
             showToast(`Set average point run to ${distM.toFixed(2)} m`);
           }}
+          renderCustomOverlay={renderElecOverlay}
           onCancelExternalTool={() => {
             setIsSelectingBox(false);
             setPickingAvgRun(false);
@@ -520,6 +656,48 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
                 {lastScanNote && (
                   <div className="text-[11px] text-zinc-300 bg-zinc-950/80 border border-white/[0.06] rounded-lg px-3 py-2 tabular-nums">
                     {lastScanNote}
+                  </div>
+                )}
+                {points.some((p) => p.coords && p.coords.length > 0) && (
+                  <div className="flex flex-wrap items-center gap-1.5 pt-0.5 text-[11px]">
+                    <span className="text-zinc-500 mr-0.5">Overlay:</span>
+                    <button
+                      onClick={() => setPointFilterType('all')}
+                      className={`px-2 py-0.5 rounded border ${
+                        pointFilterType === 'all'
+                          ? 'bg-zinc-800 text-zinc-100 border-white/20'
+                          : 'bg-zinc-950 text-zinc-400 border-white/[0.06]'
+                      }`}
+                    >
+                      All pts
+                    </button>
+                    {(Object.keys(ELEC_MARKER_META) as ElectricalPointType[]).map((tKey) => {
+                      const count = points
+                        .filter((p) => p.type === tKey)
+                        .reduce((a, p) => a + p.count, 0);
+                      if (count === 0) return null;
+                      const m = ELEC_MARKER_META[tKey];
+                      const active = pointFilterType === tKey;
+                      return (
+                        <button
+                          key={tKey}
+                          onClick={() => setPointFilterType(active ? 'all' : tKey)}
+                          className={`inline-flex items-center gap-1 px-2 py-0.5 rounded border tabular-nums ${
+                            active
+                              ? 'bg-zinc-800 text-zinc-100 border-white/25'
+                              : 'bg-zinc-950 text-zinc-300 border-white/[0.06]'
+                          }`}
+                        >
+                          <span
+                            className="w-2 h-2 rounded-full"
+                            style={{ backgroundColor: m.color }}
+                          />
+                          <span>
+                            {m.label} ({count})
+                          </span>
+                        </button>
+                      );
+                    })}
                   </div>
                 )}
               </div>
@@ -747,6 +925,32 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
                       className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
                     />
                   </label>
+                  <label className="space-y-1 sm:col-span-2">
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="text-zinc-400">CAD-measured horizontal conduit (m)</span>
+                      <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
+                        <input
+                          type="checkbox"
+                          checked={params.useMeasuredConduit !== false && (params.measuredConduitM || 0) > 0}
+                          onChange={(e) => updateParam('useMeasuredConduit', e.target.checked)}
+                          className="rounded border-white/20 bg-zinc-950 accent-amber-400"
+                        />
+                        <span>Use CAD conduit run</span>
+                      </label>
+                    </div>
+                    <input
+                      type="number"
+                      step="0.5"
+                      min="0"
+                      value={params.measuredConduitM ?? 0}
+                      onChange={(e) => {
+                        const v = Math.max(0, Number(e.target.value) || 0);
+                        updateParam('measuredConduitM', v);
+                        if (v > 0) updateParam('useMeasuredConduit', true);
+                      }}
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
                 </div>
               </div>
 
@@ -838,7 +1042,12 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
                     </thead>
                     <tbody className="divide-y divide-white/[0.05]">
                       <tr>
-                        <td className="py-2 px-3 text-zinc-200">25mm HMS PVC conduit</td>
+                        <td className="py-2 px-3 text-zinc-200">
+                          25mm HMS PVC conduit{' '}
+                          <span className="text-[10px] text-zinc-400">
+                            ({summary.usedMeasuredConduit ? 'Measured CAD' : 'Parametric'})
+                          </span>
+                        </td>
                         <td className="py-2 px-2 text-right text-zinc-300">
                           {summary.totalConduitLengthM} m
                         </td>

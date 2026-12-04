@@ -94,10 +94,41 @@ const DEFAULT_PARAMS: ArchitecturalParameters = {
   plasterRatePerM2: 180,
   paintRatePerM2: 140,
   flooringRatePerM2: 750,
+  vitrifiedRatePerM2: 750,
+  graniteRatePerM2: 1450,
+  marbleRatePerM2: 1850,
+  woodenRatePerM2: 1350,
+  concreteFloorRatePerM2: 420,
+  skirtingRatePerM: 180,
   doorRatePerM2: 4200,
   windowRatePerM2: 3600,
+  slidingDoorRatePerM2: 5200,
+  shutterRatePerM2: 3800,
+  waterproofingRatePerM2: 650,
+  cobaRatePerM3: 4200,
+  chajjaRatePerM2: 1850,
+  stairRailingRatePerM: 2400,
+  toiletDadoHeightM: 2.1,
+  dadoRatePerM2: 850,
+  kitchenCounterLengthPerUnitM: 3.0,
+  kitchenCounterRatePerM: 5500,
+  includeShaftPlaster: true,
+  includeSunkenWaterproofing: true,
+  includeChajja: true,
+  includeStaircaseFinishes: true,
+  includeToiletDado: true,
+  includeKitchenCounter: true,
   currency: '₹',
 };
+
+export function formatOpeningTypeLabel(type: string): string {
+  if (type === 'sliding_door') return 'Sliding door';
+  if (type === 'opening') return 'Cased opening';
+  if (type === 'ventilator') return 'Ventilator';
+  if (type === 'window') return 'Window';
+  if (type === 'door') return 'Door';
+  return type;
+}
 
 export const ARCH_ROLE_OPTIONS: { value: string; label: string }[] = [
   { value: 'ext_wall', label: 'External wall' },
@@ -379,8 +410,14 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
   }, [hasSavedForInitialSheet, activeRaw, sheetViewInfo]); // eslint-disable-line react-hooks/exhaustive-deps
 
   const summary = useMemo(
-    () => calculateArchTakeoff(params, rooms, openings),
-    [params, rooms, openings]
+    () =>
+      calculateArchTakeoff(params, rooms, openings, {
+        sunkSlabs,
+        projections,
+        staircases,
+        excludedVoids,
+      }),
+    [params, rooms, openings, sunkSlabs, projections, staircases, excludedVoids]
   );
 
   // Snapshot current sheet into `bySheet` whenever user switches sheets
@@ -516,6 +553,94 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
     [allSheetRecords]
   );
 
+  const handleScanAllFloorSheets = useCallback(() => {
+    const masterRaw = fullRawData || rawData;
+    if (!masterRaw || sheets.length === 0) return;
+
+    const nextBySheet: Record<string, SheetEstimateRecord> = {
+      ...bySheet,
+      [activeSheetId]: currentSheetRecord,
+    };
+    let scannedCount = 0;
+
+    for (const sh of sheets) {
+      if (!sh?.id || sh.id === 'all' || sh.id === activeSheetId) continue;
+      const existing = nextBySheet[sh.id];
+      const hasFreshData =
+        existing &&
+        !isArchCacheStale(existing) &&
+        ((existing.rooms?.length || 0) > 0 || (existing.openings?.length || 0) > 0);
+      if (hasFreshData) continue;
+
+      const cropped = cropRawDataToSheet(masterRaw, sh);
+      const res = inferArchitecturalFromCad(cropped, existing?.scanBox || null, existing?.roleOverrides || roleOverrides, {
+        forceFloorPlan: false,
+      });
+      if (res.viewType !== 'floor_plan') continue;
+
+      const sheetName = sh.name || 'sheet';
+      const patched = applyStackHeightsToPatch(res.paramPatch, sheetName, true);
+      const sheetParams: ArchitecturalParameters = {
+        ...DEFAULT_PARAMS,
+        currency: params.currency,
+        ...(existing?.parameters || {}),
+        ...patched,
+      };
+      const mult =
+        existing?.floorMultiplier ??
+        inferFloorMultiplierForSheet(sheetName, allSheetNames, buildingStack);
+      const sheetSummary = calculateArchTakeoff(sheetParams, res.rooms, res.openings, {
+        sunkSlabs: res.sunkSlabs,
+        projections: res.projections,
+        staircases: res.staircases,
+        excludedVoids: res.excludedVoids,
+      });
+
+      nextBySheet[sh.id] = {
+        sheetId: sh.id,
+        sheetName,
+        updatedAt: new Date().toISOString(),
+        inferenceVersion: CURRENT_ARCH_INFERENCE_VERSION,
+        parameters: sheetParams,
+        rooms: res.rooms,
+        openings: res.openings,
+        roleOverrides: existing?.roleOverrides || roleOverrides,
+        scanBox: existing?.scanBox || null,
+        summary: sheetSummary,
+        notes: existing?.notes,
+        wallSegments: res.wallSegments || [],
+        excludedVoids: res.excludedVoids || [],
+        columns: res.columns || [],
+        sunkSlabs: res.sunkSlabs || [],
+        projections: res.projections || [],
+        staircases: res.staircases || [],
+        floorMultiplier: mult,
+        lastScanNote: res.summaryNote,
+      };
+      scannedCount++;
+    }
+
+    setBySheet(nextBySheet);
+    showToast(
+      scannedCount > 0
+        ? `Scanned ${scannedCount} floor sheet(s) for Combined Plan`
+        : 'All floor-plan sheets are already populated'
+    );
+  }, [
+    fullRawData,
+    rawData,
+    sheets,
+    bySheet,
+    activeSheetId,
+    currentSheetRecord,
+    roleOverrides,
+    applyStackHeightsToPatch,
+    params.currency,
+    allSheetNames,
+    buildingStack,
+    showToast,
+  ]);
+
   const updateParam = <K extends keyof ArchitecturalParameters>(
     key: K,
     val: ArchitecturalParameters[K]
@@ -628,7 +753,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       for (const op of combinedReport.openings) {
         rows.push([
           op.mark,
-          op.type,
+          formatOpeningTypeLabel(op.type),
           op.sizeLabel,
           String(op.count),
           op.totalAreaM2.toFixed(2),
@@ -690,13 +815,24 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
           )
         ),
       ]);
-      rows.push([
-        'Flooring & skirting',
-        summary.totalFlooringAreaM2.toFixed(2),
-        'm2',
-        String(params.flooringRatePerM2),
-        String(Math.round(summary.totalFlooringAreaM2 * params.flooringRatePerM2)),
-      ]);
+      for (const fb of summary.flooringBreakdown) {
+        rows.push([
+          `Flooring — ${fb.label}`,
+          fb.areaM2.toFixed(2),
+          'm2',
+          String(fb.ratePerM2),
+          String(fb.amount),
+        ]);
+      }
+      if (summary.totalSkirtingLengthM > 0) {
+        rows.push([
+          'Floor skirting (100mm matching)',
+          summary.totalSkirtingLengthM.toFixed(2),
+          'm',
+          String(params.skirtingRatePerM ?? 180),
+          String(summary.skirtingCost),
+        ]);
+      }
       if (summary.railingLengthM > 0) {
         rows.push([
           'Glass / SS balustrade railing',
@@ -706,12 +842,16 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
           String(summary.railingCost),
         ]);
       }
+      for (const anc of summary.ancillarySchedules) {
+        if (!anc.included) continue;
+        rows.push([anc.label, anc.qtyLabel, '-', '-', String(anc.amount)]);
+      }
       rows.push([]);
       rows.push(['Door & Window Schedule', 'Type', 'Size', 'Count', 'Total Area (m2)', 'Unit Rate', 'Amount']);
       for (const op of summary.openingSchedule) {
         rows.push([
           op.mark,
-          op.type,
+          formatOpeningTypeLabel(op.type),
           op.sizeLabel,
           String(op.count),
           op.totalAreaM2.toFixed(2),
@@ -2608,12 +2748,69 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                     />
                   </label>
                   <label className="space-y-1">
-                    <span className="text-zinc-400">Flooring / m²</span>
+                    <span className="text-zinc-400">Vitrified tile / m²</span>
                     <input
                       type="number"
-                      value={params.flooringRatePerM2}
+                      value={params.vitrifiedRatePerM2 ?? params.flooringRatePerM2}
+                      onChange={(e) => {
+                        const v = Number(e.target.value) || 0;
+                        updateParam('vitrifiedRatePerM2', v);
+                        updateParam('flooringRatePerM2', v);
+                      }}
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Granite / m²</span>
+                    <input
+                      type="number"
+                      value={params.graniteRatePerM2 ?? 1450}
                       onChange={(e) =>
-                        updateParam('flooringRatePerM2', Number(e.target.value) || 0)
+                        updateParam('graniteRatePerM2', Number(e.target.value) || 0)
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Marble / m²</span>
+                    <input
+                      type="number"
+                      value={params.marbleRatePerM2 ?? 1850}
+                      onChange={(e) =>
+                        updateParam('marbleRatePerM2', Number(e.target.value) || 0)
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Wooden floor / m²</span>
+                    <input
+                      type="number"
+                      value={params.woodenRatePerM2 ?? 1350}
+                      onChange={(e) =>
+                        updateParam('woodenRatePerM2', Number(e.target.value) || 0)
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">IPS / Concrete floor / m²</span>
+                    <input
+                      type="number"
+                      value={params.concreteFloorRatePerM2 ?? 420}
+                      onChange={(e) =>
+                        updateParam('concreteFloorRatePerM2', Number(e.target.value) || 0)
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Skirting / m</span>
+                    <input
+                      type="number"
+                      value={params.skirtingRatePerM ?? 180}
+                      onChange={(e) =>
+                        updateParam('skirtingRatePerM', Number(e.target.value) || 0)
                       }
                       className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
                     />
@@ -2624,6 +2821,17 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                       type="number"
                       value={params.doorRatePerM2 ?? 4200}
                       onChange={(e) => updateParam('doorRatePerM2', Number(e.target.value) || 0)}
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Sliding door / m²</span>
+                    <input
+                      type="number"
+                      value={params.slidingDoorRatePerM2 ?? 5200}
+                      onChange={(e) =>
+                        updateParam('slidingDoorRatePerM2', Number(e.target.value) || 0)
+                      }
                       className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
                     />
                   </label>
@@ -2639,12 +2847,78 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                     />
                   </label>
                   <label className="space-y-1">
+                    <span className="text-zinc-400">Rolling shutter / m²</span>
+                    <input
+                      type="number"
+                      value={params.shutterRatePerM2 ?? 3800}
+                      onChange={(e) =>
+                        updateParam('shutterRatePerM2', Number(e.target.value) || 0)
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
                     <span className="text-zinc-400">Glass / SS railing / m</span>
                     <input
                       type="number"
                       value={params.railingRatePerM ?? 3200}
                       onChange={(e) =>
                         updateParam('railingRatePerM', Number(e.target.value) || 0)
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Sunken WP / m²</span>
+                    <input
+                      type="number"
+                      value={params.waterproofingRatePerM2 ?? 650}
+                      onChange={(e) =>
+                        updateParam('waterproofingRatePerM2', Number(e.target.value) || 0)
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Brick-bat coba / m³</span>
+                    <input
+                      type="number"
+                      value={params.cobaRatePerM3 ?? 4200}
+                      onChange={(e) =>
+                        updateParam('cobaRatePerM3', Number(e.target.value) || 0)
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Chajja / m²</span>
+                    <input
+                      type="number"
+                      value={params.chajjaRatePerM2 ?? 1850}
+                      onChange={(e) =>
+                        updateParam('chajjaRatePerM2', Number(e.target.value) || 0)
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Toilet dado / m²</span>
+                    <input
+                      type="number"
+                      value={params.dadoRatePerM2 ?? 850}
+                      onChange={(e) =>
+                        updateParam('dadoRatePerM2', Number(e.target.value) || 0)
+                      }
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Kitchen counter / m</span>
+                    <input
+                      type="number"
+                      value={params.kitchenCounterRatePerM ?? 5500}
+                      onChange={(e) =>
+                        updateParam('kitchenCounterRatePerM', Number(e.target.value) || 0)
                       }
                       className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
                     />
@@ -2770,20 +3044,36 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                               ).toLocaleString()}
                             </td>
                           </tr>
-                          <tr>
-                            <td className="py-2 px-3 text-zinc-200">
-                              Flooring ({activeRoomsCount} rooms) + {summary.totalSkirtingLengthM.toFixed(1)}m skirting
-                            </td>
-                            <td className="py-2 px-2 text-right text-zinc-300">
-                              {summary.totalFlooringAreaM2.toFixed(1)} m²
-                            </td>
-                            <td className="py-2 px-3 text-right text-zinc-100">
-                              {params.currency}
-                              {Math.round(
-                                summary.totalFlooringAreaM2 * params.flooringRatePerM2
-                              ).toLocaleString()}
-                            </td>
-                          </tr>
+                          {summary.flooringBreakdown.map((fb) => (
+                            <tr key={fb.finish}>
+                              <td className="py-2 px-3 text-zinc-200">
+                                Flooring — {fb.label} ({params.currency}
+                                {fb.ratePerM2}/m²)
+                              </td>
+                              <td className="py-2 px-2 text-right text-zinc-300">
+                                {fb.areaM2.toFixed(1)} m²
+                              </td>
+                              <td className="py-2 px-3 text-right text-zinc-100">
+                                {params.currency}
+                                {fb.amount.toLocaleString()}
+                              </td>
+                            </tr>
+                          ))}
+                          {summary.totalSkirtingLengthM > 0 && (
+                            <tr>
+                              <td className="py-2 px-3 text-zinc-200">
+                                Floor skirting ({params.currency}
+                                {params.skirtingRatePerM ?? 180}/m)
+                              </td>
+                              <td className="py-2 px-2 text-right text-zinc-300">
+                                {summary.totalSkirtingLengthM.toFixed(1)} m
+                              </td>
+                              <td className="py-2 px-3 text-right text-zinc-100">
+                                {params.currency}
+                                {summary.skirtingCost.toLocaleString()}
+                              </td>
+                            </tr>
+                          )}
                           {summary.railingLengthM > 0 && (
                             <tr>
                               <td className="py-2 px-3 text-zinc-200">
@@ -2834,7 +3124,9 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                                 <span className="font-mono font-medium text-amber-300 mr-1.5">
                                   {op.mark}
                                 </span>
-                                <span className="text-zinc-400 capitalize">{op.type}</span>
+                                <span className="text-zinc-400">
+                                  {formatOpeningTypeLabel(op.type)}
+                                </span>
                               </td>
                               <td className="py-2 px-2 text-zinc-300 font-mono">{op.sizeLabel}</td>
                               <td className="py-2 px-2 text-right text-zinc-100 font-medium">
@@ -2854,113 +3146,80 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                     </div>
                   </div>
 
-                  {(columns.length > 0 ||
-                    sunkSlabs.length > 0 ||
-                    projections.length > 0 ||
-                    staircases.length > 0 ||
-                    excludedVoids.length > 0) && (
+                  {(columns.length > 0 || summary.ancillarySchedules.length > 0) && (
                     <div className="rounded-xl border border-white/[0.08] bg-zinc-900/50 overflow-hidden">
                       <div className="px-3.5 py-2.5 border-b border-white/[0.08] flex items-center justify-between">
                         <span className="text-xs font-medium text-zinc-200">
-                          Extracted CAD structural & wet-area schedules (sheet reference)
+                          Wet-area, facade & ancillary finishes (toggled in Sheet BOQ)
                         </span>
-                        <span className="text-[11px] text-zinc-400">Excluded from masonry/floor totals</span>
+                        <span className="text-xs font-mono text-zinc-200 tabular-nums">
+                          {params.currency}
+                          {summary.ancillaryCost.toLocaleString()}
+                        </span>
                       </div>
                       <div className="overflow-x-auto">
-                        <table className="w-full min-w-[400px] text-xs tabular-nums">
+                        <table className="w-full min-w-[420px] text-xs tabular-nums">
                           <thead className="text-zinc-400 border-b border-white/[0.06] text-left">
                             <tr>
                               <th className="py-2 px-3 font-normal">Component</th>
-                              <th className="py-2 px-2 font-normal text-right">Count / Run</th>
-                              <th className="py-2 px-3 font-normal text-right">Measured QTO</th>
+                              <th className="py-2 px-2 font-normal text-right">Measured QTO</th>
+                              <th className="py-2 px-3 font-normal text-right">Amount</th>
                             </tr>
                           </thead>
                           <tbody className="divide-y divide-white/[0.05]">
-                            {sunkSlabs.length > 0 && (
-                              <tr
-                                onMouseEnter={() => setHoveredOverlayKey('sunkSlabs')}
-                                onMouseLeave={() => setHoveredOverlayKey(null)}
-                                onClick={() =>
-                                  setOverlayOverride((prev) => ({ ...prev, sunkSlabs: true }))
-                                }
-                                className="hover:bg-zinc-800/50 cursor-pointer transition-colors"
-                              >
-                                <td className="py-2 px-3 text-zinc-200">
-                                  Sunken slabs waterproofing & brick-bat coba
-                                </td>
-                                <td className="py-2 px-2 text-right text-zinc-300">
-                                  {sunkSlabs.length} boxes
-                                </td>
-                                <td className="py-2 px-3 text-right text-zinc-100">
-                                  {sunkSlabs.reduce((a, s) => a + s.areaM2, 0).toFixed(1)} m² ·{' '}
-                                  {sunkSlabs.reduce((a, s) => a + s.cobaVolumeM3, 0).toFixed(2)} m³
-                                </td>
-                              </tr>
-                            )}
-                            {projections.length > 0 && (
-                              <tr
-                                onMouseEnter={() => setHoveredOverlayKey('projections')}
-                                onMouseLeave={() => setHoveredOverlayKey(null)}
-                                onClick={() =>
-                                  setOverlayOverride((prev) => ({ ...prev, projections: true }))
-                                }
-                                className="hover:bg-zinc-800/50 cursor-pointer transition-colors"
-                              >
-                                <td className="py-2 px-3 text-zinc-200">
-                                  Chajja / sunshade projections & drip-mould
-                                </td>
-                                <td className="py-2 px-2 text-right text-zinc-300">
-                                  {projections.reduce((a, p) => a + p.lengthM, 0).toFixed(1)} m run
-                                </td>
-                                <td className="py-2 px-3 text-right text-zinc-100">
-                                  {projections.reduce((a, p) => a + p.areaM2, 0).toFixed(2)} m² slab
-                                </td>
-                              </tr>
-                            )}
-                            {staircases.length > 0 && (
-                              <tr
-                                onMouseEnter={() => setHoveredOverlayKey('stairs')}
-                                onMouseLeave={() => setHoveredOverlayKey(null)}
-                                onClick={() =>
-                                  setOverlayOverride((prev) => ({ ...prev, stairs: true }))
-                                }
-                                className="hover:bg-zinc-800/50 cursor-pointer transition-colors"
-                              >
-                                <td className="py-2 px-3 text-zinc-200">
-                                  Dog-legged staircase finishes & SS handrail
-                                </td>
-                                <td className="py-2 px-2 text-right text-zinc-300">
-                                  {staircases.length} cores ·{' '}
-                                  {staircases.reduce((a, s) => a + s.riserCount, 0)} risers
-                                </td>
-                                <td className="py-2 px-3 text-right text-zinc-100">
-                                  {staircases.reduce((a, s) => a + s.areaM2, 0).toFixed(1)} m² ·{' '}
-                                  {staircases.reduce((a, s) => a + s.railingLengthM, 0).toFixed(1)} m rail
-                                </td>
-                              </tr>
-                            )}
-                            {excludedVoids.length > 0 && (
-                              <tr
-                                onMouseEnter={() => setHoveredOverlayKey('voids')}
-                                onMouseLeave={() => setHoveredOverlayKey(null)}
-                                onClick={() =>
-                                  setOverlayOverride((prev) => ({ ...prev, voids: true }))
-                                }
-                                className="hover:bg-zinc-800/50 cursor-pointer transition-colors"
-                              >
-                                <td className="py-2 px-3 text-zinc-200">
-                                  Lift shafts & OTS cutouts (voids + shaft plaster)
-                                </td>
-                                <td className="py-2 px-2 text-right text-zinc-300">
-                                  {excludedVoids.filter((v) => v.kind === 'lift').length} lifts ·{' '}
-                                  {excludedVoids.filter((v) => v.kind === 'cutout').length} cutouts
-                                </td>
-                                <td className="py-2 px-3 text-right text-zinc-100">
-                                  {excludedVoids.reduce((a, v) => a + v.areaM2, 0).toFixed(1)} m² void ·{' '}
-                                  {excludedVoids.reduce((a, v) => a + (v.shaftPlasterM2 || 0), 0).toFixed(1)} m² plaster
-                                </td>
-                              </tr>
-                            )}
+                            {summary.ancillarySchedules.map((row) => {
+                              const overlayKey =
+                                row.id === 'sunken_wp'
+                                  ? 'sunkSlabs'
+                                  : row.id === 'chajja'
+                                  ? 'projections'
+                                  : row.id === 'staircase'
+                                  ? 'stairs'
+                                  : row.id === 'shaft_plaster'
+                                  ? 'voids'
+                                  : null;
+                              return (
+                                <tr
+                                  key={row.id}
+                                  onMouseEnter={() => overlayKey && setHoveredOverlayKey(overlayKey)}
+                                  onMouseLeave={() => overlayKey && setHoveredOverlayKey(null)}
+                                  onClick={() =>
+                                    overlayKey &&
+                                    setOverlayOverride((prev) => ({ ...prev, [overlayKey]: true }))
+                                  }
+                                  className="hover:bg-zinc-800/50 cursor-pointer transition-colors"
+                                >
+                                  <td className="py-2 px-3 text-zinc-200">
+                                    <label
+                                      className="inline-flex items-center gap-2 cursor-pointer"
+                                      onClick={(e) => e.stopPropagation()}
+                                    >
+                                      <input
+                                        type="checkbox"
+                                        checked={row.included}
+                                        onChange={(e) =>
+                                          updateParam(row.toggleKey, e.target.checked as any)
+                                        }
+                                        className="rounded border-white/20 bg-zinc-950 accent-amber-400"
+                                      />
+                                      <span className={row.included ? 'text-zinc-200' : 'text-zinc-500 line-through'}>
+                                        {row.label}
+                                      </span>
+                                    </label>
+                                  </td>
+                                  <td className="py-2 px-2 text-right text-zinc-300">
+                                    {row.countLabel} · {row.qtyLabel}
+                                  </td>
+                                  <td className="py-2 px-3 text-right text-zinc-100">
+                                    {row.included ? (
+                                      `${params.currency}${row.amount.toLocaleString()}`
+                                    ) : (
+                                      <span className="text-zinc-500">Excluded</span>
+                                    )}
+                                  </td>
+                                </tr>
+                              );
+                            })}
                             {columns.length > 0 && (
                               <tr
                                 onMouseEnter={() => setHoveredOverlayKey('columns')}
@@ -2970,15 +3229,14 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                                 }
                                 className="hover:bg-zinc-800/50 cursor-pointer transition-colors"
                               >
-                                <td className="py-2 px-3 text-zinc-200">
+                                <td className="py-2 px-3 text-zinc-400">
                                   RCC columns (structural takeoff reference)
                                 </td>
-                                <td className="py-2 px-2 text-right text-zinc-300">
+                                <td className="py-2 px-2 text-right text-zinc-400">
                                   {columns.length} cols ({columns.reduce((a, c) => a + c.areaM2, 0).toFixed(2)} m²)
                                 </td>
-                                <td className="py-2 px-3 text-right text-zinc-100">
-                                  {columns.reduce((a, c) => a + c.volumeM3, 0).toFixed(2)} m³ ·{' '}
-                                  {columns.reduce((a, c) => a + c.shutteringM2, 0).toFixed(1)} m² shutt.
+                                <td className="py-2 px-3 text-right text-zinc-500">
+                                  {columns.reduce((a, c) => a + c.volumeM3, 0).toFixed(2)} m³ · Structural BOQ
                                 </td>
                               </tr>
                             )}
@@ -3087,13 +3345,22 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                         Aggregates every sheet estimate saved in this plan into one consolidated takeoff
                       </p>
                     </div>
-                    <button
-                      onClick={() => handleExportCsv(true)}
-                      className="inline-flex items-center justify-center gap-1.5 min-h-[38px] sm:min-h-0 px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-400 hover:bg-amber-300 text-zinc-950 shrink-0"
-                    >
-                      <Download className="w-3.5 h-3.5" />
-                      <span>Export combined CSV</span>
-                    </button>
+                    <div className="flex flex-wrap items-center gap-2 shrink-0">
+                      <button
+                        onClick={handleScanAllFloorSheets}
+                        className="inline-flex items-center justify-center gap-1.5 min-h-[38px] sm:min-h-0 px-3 py-1.5 rounded-lg text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-100 border border-white/[0.1]"
+                      >
+                        <Scan className="w-3.5 h-3.5" />
+                        <span>Scan all floor sheets</span>
+                      </button>
+                      <button
+                        onClick={() => handleExportCsv(true)}
+                        className="inline-flex items-center justify-center gap-1.5 min-h-[38px] sm:min-h-0 px-3 py-1.5 rounded-lg text-xs font-medium bg-amber-400 hover:bg-amber-300 text-zinc-950"
+                      >
+                        <Download className="w-3.5 h-3.5" />
+                        <span>Export combined CSV</span>
+                      </button>
+                    </div>
                   </div>
 
                   {/* Sheet-by-Sheet & Multi-Floor Building Stack Breakdown */}

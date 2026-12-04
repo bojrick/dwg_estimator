@@ -168,7 +168,10 @@ def _call_deepinfra_json(
                 session.commit()
             return parsed
     except Exception as exc:
-        logger.warning(f"DeepInfra call ({task_name}) fallback to deterministic: {exc}")
+        logger.warning(
+            f"DeepInfra call ({task_name}) fallback to deterministic: {exc}",
+            extra={"category": "ai"},
+        )
         return None
 
 

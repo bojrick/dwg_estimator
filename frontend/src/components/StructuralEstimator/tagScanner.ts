@@ -562,7 +562,7 @@ export function scanGeneralNotesAndSections(fullRawData: any, sheets: any[] = []
 
   const noteRegex = /\b(concrete\s+grade|steel\s+grade|clear\s+cover|lap\s+length|development\s+length|fe\s*500|fe\s*415|m\s*20|m\s*25|m\s*30|is\s*:\s*456|is\s*:\s*13920)\b/i;
   const sectionHeaderRegex =
-    /\b(sec(?:tion)?\s*[a-z0-9]{1,4}\s*[-–]\s*[a-z0-9]{1,4}|sec(?:tion)?\s*[:\-]?\s*[a-z0-9\-]+|detail\s+of\s+(?:beam|col|footing|continuous\s*beam)s?|typical\s+(?:beam|col)\s+(?:sec|detail)s?|cross\s*section|c\/s\s+of\s+beam|beam\s+(?:details|sections|elevation))\b/i;
+    /\b(?:sec(?:tion)?\s*[a-z0-9]{1,4}\s*[-–]\s*[a-z0-9]{1,4}|sec(?:tion)?\s*[:\-]?\s*[a-z0-9\-]+|detail\s+of\s+(?:beam|col|footing|continuous\s*beam|staircase|flight)s?|typical\s+(?:beam|col)\s+(?:sec|detail)s?|cross\s*section|c\/s\s+of\s+beam|beam\s+(?:details|sections|elevation|no\.?\s*[a-z0-9\-]+)|[1-9]?[NPFTBGRCSLWMDU]?B\s*-?\s*\d{1,4}(?:-\d{1,4})?(?:\s*[,/&]\s*[1-9]?[NPFTBGRCSLWMDU]?B\s*-?\s*\d{1,4}(?:-\d{1,4})?)*\s*\(\s*\d{2,4}\s*[*xX×]\s*\d{2,4}\s*\)|mid\s*landing\s*beam\s*[a-z0-9\-]+)/i;
 
   for (const t of texts) {
     if (!t || !t.text) continue;
@@ -570,7 +570,7 @@ export function scanGeneralNotesAndSections(fullRawData: any, sheets: any[] = []
     if (noteRegex.test(str) && generalNotesTexts.length < 60) {
       generalNotesTexts.push(str);
     }
-    if (sectionHeaderRegex.test(str) && sectionClusters.length < 30) {
+    if (sectionHeaderRegex.test(str) && sectionClusters.length < 250) {
       const ht = t.height || 0.25;
       const radius = Math.max(ht * 25, 4.0);
       const nearby = texts.filter(
@@ -625,7 +625,7 @@ export function scanGeneralNotesAndSections(fullRawData: any, sheets: any[] = []
       }
 
       if (!bottomBars || !topBars) {
-        const barMatches = Array.from(joined.matchAll(/(\d+)\s*[-#T](\d{1,2})\b/gi));
+        const barMatches = Array.from(joined.matchAll(/(\d+)\s*[-#T]?\s*(\d{1,2})\s*[T#]?\b/gi));
         for (const bm of barMatches) {
           const cnt = parseInt(bm[1], 10);
           const dia = parseInt(bm[2], 10);

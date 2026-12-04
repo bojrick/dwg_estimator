@@ -201,6 +201,9 @@ export function extractTableFromBoundingBox(
   } else if (/slab/i.test(combinedText)) {
     detectedType = 'slab';
     category = 'structural';
+  } else if (/stair|flight|waist\s*slab|landing/i.test(combinedText)) {
+    detectedType = 'staircase';
+    category = 'structural';
   } else if (/(door|win(dow)?|glaz|opening|shutter|vent)/i.test(combinedText)) {
     category = 'door_window';
   } else if (/(finish|flooring|skirting|ceiling|plaster|paint)/i.test(combinedText)) {
@@ -253,7 +256,7 @@ export function autoDetectScheduleTables(
 
   const tables: ExtractedCadTable[] = [];
   const scheduleHeaderRegex =
-    /\b(column|beam|footing|foundation|slab|lintel|pile|rebar|reinforcement|r\.?c\.?c\.?)\s*(schedule|details|table|specification|of\s+beams|of\s+columns)\b/i;
+    /\b(column|beam|footing|foundation|slab|stair(?:case)?|flight|lintel|pile|rebar|reinforcement|r\.?c\.?c\.?)\s*(schedule|details|table|specification|of\s+beams|of\s+columns)\b/i;
 
   const avgHeight =
     texts.reduce((sum, t) => sum + (t.height || 0.25), 0) / texts.length || 0.25;
@@ -319,6 +322,7 @@ export function autoDetectScheduleTables(
     else if (/beam|plinth|girder|\b(?:[1-9]?[NPFTBGRCSLWMDU]?B)-?\d{1,4}\b/i.test(fullText)) detectedType = 'beam';
     else if (/footing|foundation|fnd/i.test(fullText)) detectedType = 'footing';
     else if (/slab/i.test(fullText)) detectedType = 'slab';
+    else if (/stair|flight|waist\s*slab|landing/i.test(fullText)) detectedType = 'staircase';
 
     const { normalizedHeaders } = standardizeScheduleHeaders(latticeResult.headers);
 

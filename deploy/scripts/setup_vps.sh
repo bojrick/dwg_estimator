@@ -200,6 +200,18 @@ sed -e "s|/opt/dwg_estimator|$INSTALL_DIR|g" \
     -e "s|ProtectHome=true|ProtectHome=$PROTECT_HOME|g" \
     "$INSTALL_DIR/deploy/systemd/planvault.service" > /etc/systemd/system/planvault.service
 
+# Install VictoriaLogs binary & systemd unit (bound to 127.0.0.1:9428)
+if "$INSTALL_DIR/scripts/install_victorialogs.sh" /usr/local/bin; then
+    sed -e "s|/opt/dwg_estimator|$INSTALL_DIR|g" \
+        -e "s|ProtectHome=true|ProtectHome=$PROTECT_HOME|g" \
+        "$INSTALL_DIR/deploy/systemd/victorialogs.service" > /etc/systemd/system/victorialogs.service
+    systemctl daemon-reload
+    systemctl enable victorialogs
+    systemctl restart victorialogs
+else
+    echo "WARNING: VictoriaLogs installation failed; falling back to JSONL file logs only."
+fi
+
 systemctl daemon-reload
 systemctl enable planvault
 systemctl restart planvault
@@ -258,6 +270,7 @@ echo ""
 echo "Useful Commands:"
 echo "  Check backend service:  sudo systemctl status planvault"
 echo "  View backend logs:      sudo journalctl -u planvault -f"
+echo "  View VictoriaLogs UI:   ssh -L 9428:127.0.0.1:9428 <user>@$DOMAIN  (then open http://127.0.0.1:9428/select/vmui/)"
 echo "  Test SSL auto-renewal:  sudo certbot renew --dry-run"
 echo "  Reload Nginx:           sudo systemctl reload nginx"
 echo "=============================================================================="

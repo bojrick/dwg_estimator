@@ -32,16 +32,24 @@ describe('Electrical Math Tests (Issue #10 / #14)', () => {
     expect(sum.totalCost).toBe(sum.totalMaterialCost + sum.totalLaborCost);
   });
 
-  // Strict Issue #14 target gate (promoted once calculateElectricalTakeoff honors measured CAD conduit)
-  test.fails('[Issue #14 gate] Honors explicit measuredConduitM instead of synthesizing solely from averageRunBetweenPointsM', () => {
+  test('[Issue #14] Honors explicit measuredConduitM (+ looping & drops) and supports useMeasuredConduit toggle', () => {
     const points: ElectricalPointItem[] = [
       { id: 'p1', name: 'Lights', type: 'light', count: 10, dropHeightM: 0.4 },
     ];
     const paramsWithMeasured = {
       ...BASE_PARAMS,
       measuredConduitM: 248.6,
+      useMeasuredConduit: true,
     } as ElectricalParameters;
     const sum = calculateElectricalTakeoff(paramsWithMeasured, points);
+    expect(sum.usedMeasuredConduit).toBe(true);
     expect(sum.totalConduitLengthM).toBeGreaterThanOrEqual(248.6);
+
+    const sumFallback = calculateElectricalTakeoff(
+      { ...paramsWithMeasured, useMeasuredConduit: false },
+      points
+    );
+    expect(sumFallback.usedMeasuredConduit).toBe(false);
+    expect(sumFallback.totalConduitLengthM).toBeCloseTo(39, 1);
   });
 });

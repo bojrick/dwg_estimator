@@ -115,6 +115,7 @@ export interface ArchitecturalParameters {
   heightSourceNote?: string;
   extWallLengthM: number;
   intWallLengthM: number;
+  exteriorEnvelopeWallLengthM?: number; // 115mm infill walls facing open exterior sky (1 ext + 1 int plaster face)
   extWallThicknessM: number;
   intWallThicknessM: number;
   blockType: BlockType;
@@ -129,8 +130,16 @@ export interface ArchitecturalParameters {
   plasterRatePerM2: number;
   paintRatePerM2: number;
   flooringRatePerM2: number;
+  vitrifiedRatePerM2?: number;
+  graniteRatePerM2?: number;
+  marbleRatePerM2?: number;
+  woodenRatePerM2?: number;
+  concreteFloorRatePerM2?: number;
+  skirtingRatePerM?: number;
   doorRatePerM2?: number;
   windowRatePerM2?: number;
+  slidingDoorRatePerM2?: number;
+  shutterRatePerM2?: number;
   parapetWallHeightM?: number; // e.g. 1.0m for balcony/terrace parapet
   parapetWallThicknessM?: number; // e.g. 0.115m (4.5")
   parapetWallLengthM?: number; // total parapet length across sheet
@@ -138,7 +147,40 @@ export interface ArchitecturalParameters {
   railingLengthM?: number; // total glass/SS railing length (m)
   railingHeightM?: number; // e.g. 1.15m glass balustrade
   railingRatePerM?: number;
+  // Ancillary wet-area / structural finish rates & toggles (enabled by default when extracted)
+  waterproofingRatePerM2?: number;
+  cobaRatePerM3?: number;
+  chajjaRatePerM2?: number;
+  stairRailingRatePerM?: number;
+  toiletDadoHeightM?: number;
+  dadoRatePerM2?: number;
+  kitchenCounterLengthPerUnitM?: number;
+  kitchenCounterRatePerM?: number;
+  includeShaftPlaster?: boolean;
+  includeSunkenWaterproofing?: boolean;
+  includeChajja?: boolean;
+  includeStaircaseFinishes?: boolean;
+  includeToiletDado?: boolean;
+  includeKitchenCounter?: boolean;
   currency: string;
+}
+
+export interface ArchFlooringBreakdownRow {
+  finish: FloorFinishType;
+  label: string;
+  areaM2: number;
+  ratePerM2: number;
+  amount: number;
+}
+
+export interface ArchAncillaryScheduleRow {
+  id: 'shaft_plaster' | 'sunken_wp' | 'chajja' | 'staircase' | 'toilet_dado' | 'kitchen_counter';
+  label: string;
+  countLabel: string;
+  qtyLabel: string;
+  amount: number;
+  included: boolean;
+  toggleKey: keyof ArchitecturalParameters;
 }
 
 export interface OpeningScheduleRow {
@@ -188,6 +230,11 @@ export interface ArchTakeoffSummary {
   ceilingPlasterAreaM2: number;
   totalFlooringAreaM2: number;
   totalSkirtingLengthM: number;
+  flooringCost: number;
+  skirtingCost: number;
+  ancillaryCost: number;
+  flooringBreakdown: ArchFlooringBreakdownRow[];
+  ancillarySchedules: ArchAncillaryScheduleRow[];
   doorsCount: number;
   windowsCount: number;
   ventilatorsCount: number;
@@ -197,7 +244,7 @@ export interface ArchTakeoffSummary {
   totalCost: number;
 }
 
-export const CURRENT_ARCH_INFERENCE_VERSION = 2;
+export const CURRENT_ARCH_INFERENCE_VERSION = 3;
 
 export interface SheetEstimateRecord {
   sheetId: string;
@@ -220,6 +267,7 @@ export interface SheetEstimateRecord {
     thicknessMm: number;
     kind: 'ext_wall' | 'int_wall' | 'parapet' | 'railing';
     layer: string;
+    isExteriorEnvelope?: boolean;
   }[];
   excludedVoids?: ExcludedVoidPolygon[];
   columns?: DetectedColumnGeometry[];

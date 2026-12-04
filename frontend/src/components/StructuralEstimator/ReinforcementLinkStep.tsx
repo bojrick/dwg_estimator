@@ -636,7 +636,9 @@ export const ReinforcementLinkStep: React.FC<ReinforcementLinkStepProps> = ({
                         coveredLs ? (
                           <span className="text-emerald-400/80">{coveredLs.name}</span>
                         ) : (
-                          <span className="text-zinc-500">No L-Section (takeoff excluded)</span>
+                          <span className="text-zinc-500">
+                            {m.spanMm > 0 ? `CAD Span ${m.spanMm} mm` : 'No L-Section (takeoff excluded)'}
+                          </span>
                         )
                       ) : (
                         `${m.countOnLayout} × ${(m.spanMm / 1000).toFixed(2)}m`

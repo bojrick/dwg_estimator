@@ -12,6 +12,7 @@ import {
   ShieldCheck,
 } from 'lucide-react';
 import {
+  AttachedRebarCallout,
   BbsBarItem,
   BbsMemberGroup,
   CivilAuditAnomaly,
@@ -26,13 +27,15 @@ import {
 } from './types';
 import {
   STANDARD_DIAMETERS,
+  ConcreteFormworkSummary,
+  calculateConcreteAndFormwork,
   calculateDiameterSummary,
   calculateTakeoffTotals,
   generateBbsFromMemberDefinitions,
   generateCompleteBbs,
   runLocalIs456Audit,
 } from './bbsMath';
-import { scanTextsForRebar } from './rebarTextParser';
+import { scanTextsForRebar, parseMultiGroupRebar, parseSpacingRebar } from './rebarTextParser';
 import {
   extractTableFromBoundingBox,
   autoDetectScheduleTables,
@@ -100,7 +103,7 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
   // Guided workflow state
   const [currentStep, setCurrentStep] = useState<GuidedWorkflowStep>('scope');
   const [selectedScope, setSelectedScope] = useState<StructuralMemberType>('beam');
-  const [takeoffTab, setTakeoffTab] = useState<'bbs' | 'diameter' | 'audit'>('bbs');
+  const [takeoffTab, setTakeoffTab] = useState<'bbs' | 'diameter' | 'concrete' | 'audit'>('bbs');
 
   // Estimate state with Step 1 Project & IS Code Assumptions
   const [estimateState, setEstimateState] = useState<StructuralEstimateState>(() => {
@@ -121,6 +124,9 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
           savedParams.steelRatePerKg !== undefined && savedParams.steelRatePerKg !== 0.85
             ? savedParams.steelRatePerKg
             : 68,
+        concreteRatePerM3: savedParams.concreteRatePerM3 ?? 6500,
+        formworkRatePerM2: savedParams.formworkRatePerM2 ?? 450,
+        includeParametricBeamAllowance: savedParams.includeParametricBeamAllowance ?? false,
         currency: savedParams.currency && savedParams.currency !== '$' ? savedParams.currency : '₹',
         maxStockLengthM: savedParams.maxStockLengthM ?? 12.0,
         allowedDiameters: savedParams.allowedDiameters || [8, 10, 12, 16, 20, 25, 28, 32],
@@ -135,6 +141,7 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
           column: 40,
           beam: 25,
           slab: 20,
+          staircase: 20,
         },
       },
       notes: saved.notes || '',
@@ -212,6 +219,11 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
   const pendingMatchCount = useMemo(
     () => definedMembers.filter((m) => m.pendingSectionMatch?.status === 'pending').length,
     [definedMembers]
+  );
+
+  const concreteFormworkSummary = useMemo<ConcreteFormworkSummary>(
+    () => calculateConcreteAndFormwork(definedMembers, estimateState.parameters),
+    [definedMembers, estimateState.parameters]
   );
 
   // Span picking & CAD tool states
@@ -360,7 +372,7 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
     const tablesForScope = activeLegend
       ? [activeLegend]
       : estimateState.scheduleTables.filter(
-        (t) => !t.detectedType || t.detectedType === selectedScope
+        (t) => t.detectedType === selectedScope
       );
 
     for (const tbl of tablesForScope) {
@@ -369,13 +381,15 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
       let mainRebarCol = -1;
       let topRebarCol = -1;
       let stirrupCol = -1;
+      let thkCol = -1;
 
       for (let c = 0; c < tbl.headers.length; c++) {
         const h = tbl.headers[c].toLowerCase();
-        if (/(mark|id|no|col|beam|footing|member)/i.test(h)) markCol = c;
+        if (/(mark|id|no|col|beam|footing|slab|stair|member)/i.test(h)) markCol = c;
+        else if (/(thk|thick|waist)/i.test(h)) thkCol = c;
         else if (/(size|dim|b\s*x\s*d|section|width|depth)/i.test(h)) sizeCol = c;
-        else if (/(top|hanger)/i.test(h)) topRebarCol = c;
-        else if (/(main|bottom|btm|longitudinal|vertical|bar)/i.test(h)) mainRebarCol = c;
+        else if (/(top|hanger|dist)/i.test(h)) topRebarCol = c;
+        else if (/(main|bottom|btm|longitudinal|vertical|bar|short)/i.test(h)) mainRebarCol = c;
         else if (/(stirrup|tie|link|ring|shear)/i.test(h)) stirrupCol = c;
       }
 
@@ -384,8 +398,15 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
         if (!rawMarkCell) continue;
         const expandedMarks = expandGroupedMemberMarks(rawMarkCell, discoveredMarkList);
 
-        let w = selectedScope === 'beam' ? 230 : 300;
-        let d = 450;
+        let w = selectedScope === 'beam' ? 230 : selectedScope === 'slab' ? 3500 : selectedScope === 'staircase' ? 1200 : 300;
+        let d = selectedScope === 'slab' ? 4000 : selectedScope === 'staircase' ? 1500 : 450;
+        let thk = selectedScope === 'slab' || selectedScope === 'staircase' ? 150 : undefined;
+
+        if (thkCol >= 0 && r[thkCol]) {
+          const tVal = parseInt(r[thkCol].replace(/[^\d]/g, ''), 10);
+          if (tVal >= 75 && tVal <= 600) thk = tVal;
+        }
+
         const sizeText = sizeCol >= 0 && r[sizeCol] ? r[sizeCol] : r.join(' ');
         const sMatch = sizeText.match(/(\d{2,4})\s*[*xX/×]\s*(\d{2,4})/);
         if (sMatch) {
@@ -401,36 +422,60 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
           }
         }
 
-        let mainBars = { count: 4, diameter: 16 };
+        let mainBars = selectedScope === 'slab' ? { count: 1, diameter: 10 } : { count: 4, diameter: 16 };
+        let extraGroupBars: AttachedRebarCallout[] = [];
+        let parsedMainSpacing: { diameter: number; spacingMm: number; legs?: number } | null = null;
+
         if (mainRebarCol >= 0 && r[mainRebarCol]) {
-          const mMatch = r[mainRebarCol].match(
-            /(\d+)\s*[-xX/]?\s*(?:[tTyY#]|dia|mm|[\u03A6\u00D8])?\s*(\d{1,2})/i
-          );
-          if (mMatch) {
-            mainBars = { count: parseInt(mMatch[1], 10), diameter: parseInt(mMatch[2], 10) };
+          const sp = parseSpacingRebar(r[mainRebarCol]);
+          if (sp) {
+            mainBars = { count: 1, diameter: sp.diameter };
+            parsedMainSpacing = sp;
+          } else {
+            const groups = parseMultiGroupRebar(r[mainRebarCol]);
+            if (groups.length > 0) {
+              mainBars = { count: groups[0].count, diameter: groups[0].diameter };
+              extraGroupBars = groups.slice(1).map((g, gi) => ({
+                id: `grp_${Date.now()}_${gi}`,
+                text: `${g.count}-Φ${g.diameter}`,
+                role: 'bottom_extra' as const,
+                count: g.count,
+                diameter: g.diameter,
+              }));
+            }
           }
         }
 
-        let secondaryBars = { count: 2, diameter: 12 };
+        let secondaryBars = selectedScope === 'slab' ? { count: 1, diameter: 8 } : { count: 2, diameter: 12 };
         if (topRebarCol >= 0 && r[topRebarCol]) {
-          const tMatch = r[topRebarCol].match(
-            /(\d+)\s*[-xX/]?\s*(?:[tTyY#]|dia|mm|[\u03A6\u00D8])?\s*(\d{1,2})/i
-          );
-          if (tMatch) {
-            secondaryBars = { count: parseInt(tMatch[1], 10), diameter: parseInt(tMatch[2], 10) };
+          const sp = parseSpacingRebar(r[topRebarCol]);
+          if (sp) {
+            secondaryBars = { count: 1, diameter: sp.diameter };
+          } else {
+            const groups = parseMultiGroupRebar(r[topRebarCol]);
+            if (groups.length > 0) {
+              secondaryBars = { count: groups[0].count, diameter: groups[0].diameter };
+              extraGroupBars.push(
+                ...groups.slice(1).map((g, gi) => ({
+                  id: `top_grp_${Date.now()}_${gi}`,
+                  text: `${g.count}-Φ${g.diameter}`,
+                  role: 'top_extra' as const,
+                  count: g.count,
+                  diameter: g.diameter,
+                }))
+              );
+            }
           }
         }
 
-        let stirrups = { diameter: 8, spacingMm: 150, legs: 2 };
+        let stirrups = parsedMainSpacing || { diameter: 8, spacingMm: 150, legs: 2 };
         if (stirrupCol >= 0 && r[stirrupCol]) {
-          const stMatch = r[stirrupCol].match(
-            /(?:[tTyY#]|dia|mm|[\u03A6\u00D8])?\s*(\d{1,2})\s*(?:@|at)\s*(\d{2,4})/i
-          );
-          if (stMatch) {
+          const stParsed = parseSpacingRebar(r[stirrupCol]);
+          if (stParsed) {
             stirrups = {
-              diameter: parseInt(stMatch[1], 10),
-              spacingMm: parseInt(stMatch[2], 10),
-              legs: /4\s*l/i.test(r[stirrupCol]) ? 4 : 2,
+              diameter: stParsed.diameter,
+              spacingMm: stParsed.spacingMm,
+              legs: stParsed.legs || 2,
             };
           }
         }
@@ -445,7 +490,10 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
             countOnLayout: 1,
             widthMm: w,
             depthMm: d,
-            spanMm: existing?.spanMm || fallbackSpan,
+            thicknessMm: existing?.thicknessMm || thk,
+            spanMm: existing?.spanMm || (selectedScope === 'beam' ? 0 : fallbackSpan),
+            shortSpanMm: selectedScope === 'slab' ? Math.min(w, d) : existing?.shortSpanMm,
+            longSpanMm: selectedScope === 'slab' ? Math.max(w, d) : existing?.longSpanMm,
             clearCoverMm: defaultCover,
             sizeSource: 'schedule',
             isVerifiedInLegend: true,
@@ -453,6 +501,7 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
             mainBars: existing?.mainBars || mainBars,
             secondaryBars: existing?.secondaryBars || secondaryBars,
             stirrups: existing?.stirrups || stirrups,
+            extraBars: existing?.extraBars || (extraGroupBars.length > 0 ? extraGroupBars : undefined),
           });
         }
       }
@@ -464,7 +513,15 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
       if (memberMap.has(disc.mark)) {
         const mem = memberMap.get(disc.mark)!;
         mem.countOnLayout = disc.countOnLayout;
-        if (selectedScope !== 'beam' && detectedSpan) mem.spanMm = detectedSpan;
+        if (selectedScope === 'slab' && disc.detectedGeometry?.widthMm && disc.detectedGeometry?.lengthMm) {
+          mem.shortSpanMm = Math.min(disc.detectedGeometry.widthMm, disc.detectedGeometry.lengthMm);
+          mem.longSpanMm = Math.max(disc.detectedGeometry.widthMm, disc.detectedGeometry.lengthMm);
+          mem.spanMm = mem.shortSpanMm;
+        } else if (selectedScope === 'beam' && detectedSpan && detectedSpan >= 800 && !mem.spanMm) {
+          mem.spanMm = detectedSpan;
+        } else if (selectedScope !== 'beam' && detectedSpan) {
+          mem.spanMm = detectedSpan;
+        }
         if (disc.detectedGeometry) mem.detectedGeometry = disc.detectedGeometry;
         if (disc.layers[0]) mem.layerName = disc.layers[0];
         if (disc.sizeSource === 'inline_text' && disc.suggestedWidthMm && disc.suggestedDepthMm) {
@@ -475,18 +532,29 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
         }
       } else {
         const existing = definedMembers.find((m) => m.mark === disc.mark);
+        const slabLx =
+          selectedScope === 'slab' && disc.detectedGeometry?.widthMm && disc.detectedGeometry?.lengthMm
+            ? Math.min(disc.detectedGeometry.widthMm, disc.detectedGeometry.lengthMm)
+            : undefined;
+        const slabLy =
+          selectedScope === 'slab' && disc.detectedGeometry?.widthMm && disc.detectedGeometry?.lengthMm
+            ? Math.max(disc.detectedGeometry.widthMm, disc.detectedGeometry.lengthMm)
+            : undefined;
         memberMap.set(disc.mark, {
           id: existing?.id || `mem_${Date.now()}_${Math.random().toString(36).slice(2, 6)}`,
           mark: disc.mark,
           category: selectedScope,
           floorLevel: existing?.floorLevel || activeSheet?.name || 'Ground Floor',
           countOnLayout: disc.countOnLayout,
-          widthMm: disc.suggestedWidthMm || existing?.widthMm || (selectedScope === 'beam' ? 230 : 300),
-          depthMm: disc.suggestedDepthMm || existing?.depthMm || 450,
+          widthMm: disc.suggestedWidthMm || existing?.widthMm || (selectedScope === 'beam' ? 230 : selectedScope === 'staircase' ? 1200 : 300),
+          depthMm: disc.suggestedDepthMm || existing?.depthMm || (selectedScope === 'staircase' ? 1500 : selectedScope === 'slab' ? 4000 : 450),
+          thicknessMm: existing?.thicknessMm || (selectedScope === 'slab' || selectedScope === 'staircase' ? 150 : undefined),
           spanMm:
             selectedScope === 'beam'
-              ? existing?.spanMm || 0
-              : detectedSpan || existing?.spanMm || fallbackSpan,
+              ? existing?.spanMm || (detectedSpan && detectedSpan >= 800 ? detectedSpan : 0)
+              : slabLx || detectedSpan || existing?.spanMm || fallbackSpan,
+          shortSpanMm: slabLx || existing?.shortSpanMm,
+          longSpanMm: slabLy || existing?.longSpanMm,
           clearCoverMm: defaultCover,
           sizeSource: disc.sizeSource || 'manual',
           scheduleConflict: disc.scheduleConflict,
@@ -494,9 +562,9 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
           layerName: disc.layers[0],
           detectedGeometry: disc.detectedGeometry || undefined,
           linkedLegendMark: disc.isVerifiedInLegend ? disc.mark : undefined,
-          mainBars: disc.scheduleMainBars || existing?.mainBars || { count: 4, diameter: 16 },
+          mainBars: disc.scheduleMainBars || existing?.mainBars || (selectedScope === 'slab' ? { count: 1, diameter: 10 } : { count: 4, diameter: 16 }),
           secondaryBars:
-            disc.scheduleSecondaryBars || existing?.secondaryBars || { count: 2, diameter: 12 },
+            disc.scheduleSecondaryBars || existing?.secondaryBars || (selectedScope === 'slab' ? { count: 1, diameter: 8 } : { count: 2, diameter: 12 }),
           stirrups:
             disc.scheduleStirrups || existing?.stirrups || { diameter: 8, spacingMm: 150, legs: 2 },
         });
@@ -1254,6 +1322,7 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
           {currentStep === 'takeoff' && (
             <TakeoffSummaryStep
               takeoffTotals={takeoffTotals}
+              concreteFormworkSummary={concreteFormworkSummary}
               params={params}
               takeoffTab={takeoffTab}
               setTakeoffTab={setTakeoffTab}
@@ -1265,6 +1334,9 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
               onSaveAll={handleSaveAll}
               isSaving={isSaving}
               onBackToStep3={() => setCurrentStep('reinforcement')}
+              onToggleParametricBeamAllowance={(enabled) =>
+                updateParameters({ includeParametricBeamAllowance: enabled })
+              }
               longitudinalSections={estimateState.longitudinalSections || []}
               definedMembers={definedMembers}
             />

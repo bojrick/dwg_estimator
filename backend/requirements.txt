@@ -6,3 +6,4 @@ sqlmodel>=0.0.16
 psycopg2-binary>=2.9.9
 ezdxf>=1.2.0
 python-dotenv>=1.0.0
+structlog>=24.1.0

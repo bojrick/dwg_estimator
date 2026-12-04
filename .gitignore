@@ -49,6 +49,7 @@ storage/
 *.sqlite3
 
 # Temporary drawing & PDF processing caches
+.cache/
 sample_plans/
 tmp/
 *.dxf.tmp

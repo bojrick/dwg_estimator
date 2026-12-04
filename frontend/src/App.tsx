@@ -34,6 +34,7 @@ import {
 } from './components/modals/ProjectPlanModals';
 import { UploadProgressOverlay } from './components/ui/UploadProgressOverlay';
 import { ErrorBoundary } from './components/ui/ErrorBoundary';
+import { logError, logInfo } from './utils/logger';
 import {
   PlanDiscipline,
   DISCIPLINES,
@@ -176,6 +177,7 @@ export function App() {
     async (planId: number, startMeasure = false, skipHistoryPush = false) => {
       setOpeningPlan(true);
       setViewerInitialMeasure(startMeasure);
+      const t0 = typeof performance !== 'undefined' ? performance.now() : Date.now();
       try {
         const res = await authFetch(`/api/plans/${planId}`);
         if (res.status === 401) {
@@ -189,6 +191,11 @@ export function App() {
         if (res.ok) {
           const data = await res.json();
           setActivePlanPayload(data);
+          logInfo('cad_render', `Opened plan ${planId}`, {
+            plan_id: planId,
+            duration_ms: Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0),
+            extra: { sheet: data?.plan?.active_sheet_name },
+          });
           if (!skipHistoryPush) {
             const params = new URLSearchParams(window.location.search);
             params.set('planId', String(planId));
@@ -197,10 +204,18 @@ export function App() {
           }
           return data;
         } else {
+          logError('cad_render', `Failed to open plan ${planId}: HTTP ${res.status}`, {
+            plan_id: planId,
+            status_code: res.status,
+          });
           showToast('Failed to load plan');
           return null;
         }
       } catch (err: any) {
+        logError('cad_render', `Error opening plan ${planId}: ${err?.message || 'unknown'}`, {
+          plan_id: planId,
+          error_type: err?.name || 'Error',
+        });
         showToast(err.message || 'Error opening plan');
         return null;
       } finally {

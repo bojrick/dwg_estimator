@@ -216,7 +216,9 @@ async function capturePlan18Arch(page, args, captureView) {
 }
 
 async function capturePlan20Elec(page, args, captureView) {
-  await openShareView(page, args.baseUrl, args.plan20Share, 'electrical', true);
+  await openShareView(page, args.baseUrl, args.plan20Share, 'electrical', false);
+  await page.getByText('Electrical layer & symbol detection').waitFor({ timeout: 25000 }).catch(() => {});
+  await page.waitForTimeout(800);
   await captureView(path.join(args.out, '08_plan20_electrical_step1.png'));
 
   const boqStep = page.locator('button', { hasText: /BOQ\s*&\s*audit/i }).first();

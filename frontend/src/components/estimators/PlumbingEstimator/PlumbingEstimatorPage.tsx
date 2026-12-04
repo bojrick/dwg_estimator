@@ -17,7 +17,11 @@ import {
   PlumbingFixtureItem,
   PlumbingFixtureType,
 } from './types';
-import { calculatePlumbingTakeoff } from './plumbingMath';
+import {
+  calculatePlumbingTakeoff,
+  DEFAULT_FIXTURE_SUPPLY_RATES,
+  isTypicalFloorSheetName,
+} from './plumbingMath';
 import { cropRawDataToSheet } from '../../SheetSelectorModal';
 import { CadEstimatorCanvas, WorldBBox } from '../shared/CadEstimatorCanvas';
 import {
@@ -52,6 +56,8 @@ const DEFAULT_PARAMS: PlumbingParameters = {
   rateCpvcPerM: 95,
   ratePvcPerM: 160,
   ratePerFixtureLabor: 1200,
+  includeBuildingTanks: true,
+  fixtureSupplyRates: { ...DEFAULT_FIXTURE_SUPPLY_RATES },
   currency: '₹',
 };
 
@@ -90,10 +96,21 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
   const [bySheet, setBySheet] = useState<Record<string, any>>(() => savedState.by_sheet || {});
   const [versions, setVersions] = useState<any[]>(() => savedState.versions || []);
 
-  const [params, setParams] = useState<PlumbingParameters>(() => ({
-    ...DEFAULT_PARAMS,
-    ...(savedState.parameters || {}),
-  }));
+  const [params, setParams] = useState<PlumbingParameters>(() => {
+    const initialSheets = plan?.sheets || fullRawData?.sheets || rawData?.sheets || [];
+    const initId = savedState.active_sheet_id || plan?.active_sheet_id || initialSheets[0]?.id || 'all';
+    const initSheet = initialSheets.find((s: any) => s.id === initId);
+    const defaultTanks = initId === 'all' ? true : !isTypicalFloorSheetName(initSheet?.name);
+    return {
+      ...DEFAULT_PARAMS,
+      includeBuildingTanks: defaultTanks,
+      ...(savedState.parameters || {}),
+      fixtureSupplyRates: {
+        ...DEFAULT_FIXTURE_SUPPLY_RATES,
+        ...(savedState.parameters?.fixtureSupplyRates || {}),
+      },
+    };
+  });
   const [fixtures, setFixtures] = useState<(PlumbingFixtureItem & { sourceLayer?: string })[]>(
     () => savedState.fixtures || []
   );
@@ -169,10 +186,19 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
         const res = inferPlumbingFromCad(nextRaw, null, roleOverrides);
         setFixtures(res.fixtures);
         setMeasurementMode(res.measurementMode);
-        if (Object.keys(res.paramPatch).length > 0) {
-          setParams((prev) => ({ ...prev, ...res.paramPatch }));
-        }
+        const nextName = newSheetId === 'all' ? 'All sheets combined' : nextSheet?.name || '';
+        setParams((prev) => ({
+          ...prev,
+          ...(res.paramPatch || {}),
+          includeBuildingTanks: !isTypicalFloorSheetName(nextName),
+        }));
         setLastScanNote(res.summaryNote);
+      } else {
+        const nextName = newSheetId === 'all' ? 'All sheets combined' : nextSheet?.name || '';
+        setParams((prev) => ({
+          ...prev,
+          includeBuildingTanks: !isTypicalFloorSheetName(nextName),
+        }));
       }
     }
   };
@@ -322,6 +348,13 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
       ['Overhead tank (OHT)', String(summary.ohtCapacityLiters), 'L', '6.5', String(Math.round(summary.ohtCapacityLiters * 6.5))],
       ['Underground sump (UGT)', String(summary.ugtCapacityLiters), 'L', '5.0', String(Math.round(summary.ugtCapacityLiters * 5.0))],
       [
+        'Sanitaryware fixture supply',
+        String(summary.totalFixtures),
+        'nos',
+        '-',
+        String(summary.fixtureSupplyCost),
+      ],
+      [
         'Sanitary fixture installation labor',
         String(summary.totalFixtures),
         'nos',
@@ -352,9 +385,11 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
         detail: `${params.numOccupants} occupants × ${params.dailyDemandLitersPerHead} LPCD = ${summary.dailyWaterDemandLpd.toLocaleString()} L/day`,
       },
       {
-        ok: summary.ohtCapacityLiters >= summary.dailyWaterDemandLpd * 0.5,
+        ok: !summary.tanksIncluded || summary.ohtCapacityLiters >= summary.dailyWaterDemandLpd * 0.5,
         title: 'OHT & UGT storage reserve sizing',
-        detail: `OHT ${summary.ohtCapacityLiters.toLocaleString()} L (${params.ohtReserveDays}d) · UGT ${summary.ugtCapacityLiters.toLocaleString()} L (${params.ugtReserveDays}d)`,
+        detail: summary.tanksIncluded
+          ? `OHT ${summary.ohtCapacityLiters.toLocaleString()} L (${params.ohtReserveDays}d) · UGT ${summary.ugtCapacityLiters.toLocaleString()} L (${params.ugtReserveDays}d)`
+          : 'Building OHT/UGT excluded on Typical Floor sheet',
       },
       {
         ok: wcCount === 0 || (params.drainPvc110M > 0 && trapCount >= wcCount),
@@ -751,6 +786,55 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
                     />
                   </label>
                 </div>
+
+                <label className="flex items-center gap-2 pt-2 border-t border-white/[0.06] text-zinc-200 cursor-pointer">
+                  <input
+                    type="checkbox"
+                    checked={params.includeBuildingTanks !== false}
+                    onChange={(e) => updateParam('includeBuildingTanks', e.target.checked)}
+                    className="rounded border-zinc-700 bg-zinc-950"
+                  />
+                  <span>Include building OHT &amp; UGT tanks (disable for Typical Floor sheets)</span>
+                </label>
+
+                <div className="pt-2 border-t border-white/[0.06] space-y-2">
+                  <div className="text-zinc-300 font-medium">Sanitaryware supply rates / unit ({params.currency})</div>
+                  <div className="grid grid-cols-2 sm:grid-cols-3 gap-2">
+                    {(
+                      [
+                        { type: 'wc', label: 'WC / Commode' },
+                        { type: 'basin', label: 'Wash Basin' },
+                        { type: 'sink', label: 'Kitchen Sink' },
+                        { type: 'shower', label: 'Shower Unit' },
+                        { type: 'urinal', label: 'Urinal' },
+                        { type: 'floor_trap', label: 'Floor Trap' },
+                        { type: 'bib_cock', label: 'Bib Cock / WS' },
+                      ] as const
+                    ).map((item) => (
+                      <label key={item.type} className="space-y-1">
+                        <span className="text-[11px] text-zinc-400">{item.label}</span>
+                        <input
+                          type="number"
+                          value={
+                            params.fixtureSupplyRates?.[item.type] ??
+                            DEFAULT_FIXTURE_SUPPLY_RATES[item.type]
+                          }
+                          onChange={(e) => {
+                            const val = Math.max(0, Number(e.target.value) || 0);
+                            setParams((prev) => ({
+                              ...prev,
+                              fixtureSupplyRates: {
+                                ...(prev.fixtureSupplyRates || {}),
+                                [item.type]: val,
+                              },
+                            }));
+                          }}
+                          className="w-full bg-zinc-950 px-2 py-1 rounded-lg border border-white/[0.08]"
+                        />
+                      </label>
+                    ))}
+                  </div>
+                </div>
               </div>
             </div>
           )}
@@ -810,7 +894,12 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
                         </td>
                       </tr>
                       <tr>
-                        <td className="py-2 px-3 text-zinc-200">Overhead water tank (OHT)</td>
+                        <td className="py-2 px-3 text-zinc-200">
+                          Overhead water tank (OHT){' '}
+                          {!summary.tanksIncluded && (
+                            <span className="text-[10px] text-zinc-500">(Building-level excluded)</span>
+                          )}
+                        </td>
                         <td className="py-2 px-2 text-right text-zinc-300">
                           {summary.ohtCapacityLiters.toLocaleString()} L
                         </td>
@@ -820,13 +909,28 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
                         </td>
                       </tr>
                       <tr>
-                        <td className="py-2 px-3 text-zinc-200">Underground sump (UGT)</td>
+                        <td className="py-2 px-3 text-zinc-200">
+                          Underground sump (UGT){' '}
+                          {!summary.tanksIncluded && (
+                            <span className="text-[10px] text-zinc-500">(Building-level excluded)</span>
+                          )}
+                        </td>
                         <td className="py-2 px-2 text-right text-zinc-300">
                           {summary.ugtCapacityLiters.toLocaleString()} L
                         </td>
                         <td className="py-2 px-3 text-right text-zinc-100">
                           {params.currency}
                           {Math.round(summary.ugtCapacityLiters * 5.0).toLocaleString()}
+                        </td>
+                      </tr>
+                      <tr>
+                        <td className="py-2 px-3 text-zinc-200">Sanitaryware fixture supply</td>
+                        <td className="py-2 px-2 text-right text-zinc-300">
+                          {summary.totalFixtures} nos
+                        </td>
+                        <td className="py-2 px-3 text-right text-zinc-100">
+                          {params.currency}
+                          {summary.fixtureSupplyCost.toLocaleString()}
                         </td>
                       </tr>
                       <tr>

@@ -490,19 +490,19 @@ export function inferLayerRole(
     if (/(?:^|[^A-Z0-9])(COND|CONDUIT|WIRE|WIRING|CABLE|CIRC|CIRCUIT|LOOP|TRAY)(?:$|[^A-Z0-9])/.test(s)) {
       return 'conduit';
     }
-    if (/(?:^|[^A-Z0-9])(LIGHT|LTG|LED|LAMP|FIXT|LUM|CHANDELIER)(?:$|[^A-Z0-9])/.test(s)) {
+    if (/(?:^|[^A-Z0-9])(LIGHT|LTG|LTGG|LED|LAMP|FIXT|LUM|T5|BRACKET|CHANDELIER)(?:$|[^A-Z0-9])/.test(s)) {
       return 'light';
     }
-    if (/(?:^|[^A-Z0-9])(FAN|CEILING[\s_-]*FAN|EXH|EXHAUST)(?:$|[^A-Z0-9])/.test(s)) {
+    if (/(?:^|[^A-Z0-9])(FAN|EX[\s_.-]*FAN|CEILING[\s_-]*FAN|EXH|EXHAUST)(?:$|[^A-Z0-9])/.test(s)) {
       return 'fan';
     }
-    if (/(?:^|[^A-Z0-9])(16A|20A|POWER|PWR|RAW[\s_-]*POWER|AC[\s_-]*PT|AC[\s_-]*UNIT|HVAC|GEYSER)(?:$|[^A-Z0-9])/.test(s)) {
+    if (/(?:^|[^A-Z0-9])(15A|16A|20A|5-15A|5_15A|POWER|PWR|RAW[\s_-]*POWER|AC|AC[\s_-]*PT|AC[\s_-]*UNIT|HVAC|GEYSER|CHIMNEY|HOB)(?:$|[^A-Z0-9])/.test(s)) {
       return 'power';
     }
-    if (/(?:^|[^A-Z0-9])(6A|SOCK|SOCKET|PLUG|SW|SWITCH|SB|SWITCHBOARD)(?:$|[^A-Z0-9])/.test(s)) {
+    if (/(?:^|[^A-Z0-9])(5A|6A|SOCK|SOCKET|PLUG|RAW|SW|SWITCH|SB|SWITCHBOARD|TV|DATA|RJ45|CAMERA|CCTV|BELL|CALLBELL|JUNCTION|JUNC|MTR|METER|TELE|WIFI)(?:$|[^A-Z0-9])/.test(s)) {
       return 'socket';
     }
-    if (/(?:^|[^A-Z0-9])(DB|PANEL|MDB|SDB|DIST)(?:$|[^A-Z0-9])/.test(s)) {
+    if (/(?:^|[^A-Z0-9])(DB|LDB|PDB|FDB|CDB|MDB|SDB|PANEL|DIST|SFU|BUSBAR)(?:$|[^A-Z0-9])/.test(s)) {
       return 'db';
     }
     return 'general';
@@ -1058,6 +1058,7 @@ export interface DetectedWallSegment {
   thicknessMm: number;
   kind: 'ext_wall' | 'int_wall' | 'parapet' | 'railing';
   layer: string;
+  isExteriorEnvelope?: boolean;
 }
 
 export interface ArchInferenceResult {
@@ -4505,6 +4506,47 @@ export function inferArchitecturalFromCad(
     };
   });
 
+  // Identify outer building-envelope perimeter walls among int_wall/ext_wall segments
+  // (1 normal side inside enclosed room/void/staircase, opposite side open exterior sky)
+  const enclosedPolys: [number, number][][] = [];
+  for (const r of rooms) {
+    if (r.boundaryPolygon && r.boundaryPolygon.length >= 3) enclosedPolys.push(r.boundaryPolygon);
+  }
+  for (const v of enrichedVoids) {
+    if (v.boundaryPolygon && v.boundaryPolygon.length >= 3) enclosedPolys.push(v.boundaryPolygon);
+  }
+  const pointInEnclosed = (px: number, py: number): boolean => {
+    if (enclosedPolys.some((poly) => pointInPoly(px, py, poly))) return true;
+    return staircases.some(
+      (sc) =>
+        px >= sc.bbox.min_x && px <= sc.bbox.max_x && py >= sc.bbox.min_y && py <= sc.bbox.max_y
+    );
+  };
+  let exteriorEnvelopeLenM = 0;
+  if (enclosedPolys.length > 0) {
+    const probeDists = [0.35 / Math.max(scaleToM, 1e-5), 0.75 / Math.max(scaleToM, 1e-5)];
+    for (const seg of ribbon.wallSegments) {
+      if (seg.kind !== 'int_wall' && seg.kind !== 'ext_wall') continue;
+      const dx = seg.x2 - seg.x1;
+      const dy = seg.y2 - seg.y1;
+      const wLen = Math.hypot(dx, dy);
+      if (wLen < 1e-6) continue;
+      const nx = -dy / wLen;
+      const ny = dx / wLen;
+      const mx = (seg.x1 + seg.x2) * 0.5;
+      const my = (seg.y1 + seg.y2) * 0.5;
+      const plusIn = probeDists.some((d) => pointInEnclosed(mx + d * nx, my + d * ny));
+      const minusIn = probeDists.some((d) => pointInEnclosed(mx - d * nx, my - d * ny));
+      if (plusIn !== minusIn) {
+        seg.isExteriorEnvelope = true;
+        if (seg.kind === 'int_wall') exteriorEnvelopeLenM += seg.lengthM;
+      }
+    }
+  }
+  if (exteriorEnvelopeLenM > 0) {
+    paramPatch.exteriorEnvelopeWallLengthM = Math.round(exteriorEnvelopeLenM * 10) / 10;
+  }
+
   return {
     rooms,
     openings,
@@ -4538,103 +4580,220 @@ export interface ElectricalInferenceResult {
   summaryNote: string;
 }
 
+function clusterLayerSymbolCoords(
+  rawData: any,
+  layerName: string,
+  box: WorldBBox | null | undefined,
+  fence: TitleBlockFence,
+  scaleToM: number,
+  radiusM = 0.55
+): [number, number][] {
+  const s = Math.max(scaleToM, 1e-5);
+  const pts: [number, number][] = [];
+  const target = layerName.toUpperCase();
+
+  for (const ln of rawData?.lines || []) {
+    if (String(ln.layer || '0').toUpperCase() !== target || !ln.start || !ln.end) continue;
+    const lenM = Math.hypot(ln.end[0] - ln.start[0], ln.end[1] - ln.start[1]) * s;
+    if (lenM > 1.6) continue;
+    const mx = (ln.start[0] + ln.end[0]) * 0.5;
+    const my = (ln.start[1] + ln.end[1]) * 0.5;
+    if (inBox(mx, my, box) && !isPointInExcludedZones(mx, my, fence)) pts.push([mx, my]);
+  }
+
+  for (const pl of rawData?.polylines || []) {
+    if (String(pl.layer || '0').toUpperCase() !== target || !pl.points?.length) continue;
+    const b = bboxOfPoints(pl.points);
+    const spanM = Math.max((b.width || 0) * s, (b.height || 0) * s);
+    if (spanM > 1.6) continue;
+    const cx = (b.min_x + b.max_x) * 0.5;
+    const cy = (b.min_y + b.max_y) * 0.5;
+    if (inBox(cx, cy, box) && !isPointInExcludedZones(cx, cy, fence)) pts.push([cx, cy]);
+  }
+
+  for (const ac of rawData?.arcs_circles || []) {
+    if (String(ac.layer || '0').toUpperCase() !== target || !ac.center) continue;
+    if ((Number(ac.radius) || 0) * s > 1.0) continue;
+    const [cx, cy] = ac.center;
+    if (inBox(cx, cy, box) && !isPointInExcludedZones(cx, cy, fence)) pts.push([cx, cy]);
+  }
+
+  for (const h of rawData?.hatches || []) {
+    if (String(h.layer || '0').toUpperCase() !== target || !h.points?.length) continue;
+    const b = bboxOfPoints(h.points);
+    const spanM = Math.max((b.width || 0) * s, (b.height || 0) * s);
+    if (spanM > 1.8) continue;
+    const cx = (b.min_x + b.max_x) * 0.5;
+    const cy = (b.min_y + b.max_y) * 0.5;
+    if (inBox(cx, cy, box) && !isPointInExcludedZones(cx, cy, fence)) pts.push([cx, cy]);
+  }
+
+  const rWorld = radiusM / s;
+  const clusters: { x: number; y: number; n: number }[] = [];
+  for (const [px, py] of pts) {
+    let hit = false;
+    for (const c of clusters) {
+      if (Math.hypot(px - c.x, py - c.y) <= rWorld) {
+        const nextN = c.n + 1;
+        c.x = (c.x * c.n + px) / nextN;
+        c.y = (c.y * c.n + py) / nextN;
+        c.n = nextN;
+        hit = true;
+        break;
+      }
+    }
+    if (!hit) clusters.push({ x: px, y: py, n: 1 });
+  }
+  return clusters.map((c) => [c.x, c.y]);
+}
+
 export function inferElectricalFromCad(
   rawData: any,
   box?: WorldBBox | null,
   roleOverrides: Record<string, string> = {}
 ): ElectricalInferenceResult {
   const scaleToM = Number(rawData?.scale_to_m) || 1.0;
-  const layerStats = analyzeCadLayers(rawData, 'electrical', box, roleOverrides);
+  const sInv = 1 / Math.max(scaleToM, 1e-5);
+  const fence = detectTitleBlockZones(rawData, box);
+  const layerStats = analyzeCadLayers(rawData, 'electrical', box, roleOverrides, fence);
 
   let measuredConduitM = 0;
   const bucket = new Map<
     ElectricalPointType,
-    { name: string; count: number; dropHeightM: number; layers: Set<string> }
+    { name: string; count: number; dropHeightM: number; layers: Set<string>; coords: [number, number][] }
   >();
 
-  const addPoint = (type: ElectricalPointType, name: string, count: number, dropH: number, layer: string) => {
-    if (count <= 0) return;
-    const cur = bucket.get(type);
-    if (cur) {
-      cur.count += count;
-      cur.layers.add(layer);
+  const dedupRadWorld = 0.45 * sInv;
+  const addPointCoord = (
+    type: ElectricalPointType,
+    name: string,
+    coord: [number, number] | null,
+    countFallback: number,
+    dropH: number,
+    layer: string
+  ) => {
+    let cur = bucket.get(type);
+    if (!cur) {
+      cur = { name, count: 0, dropHeightM: dropH, layers: new Set([layer]), coords: [] };
+      bucket.set(type, cur);
     } else {
-      bucket.set(type, { name, count, dropHeightM: dropH, layers: new Set([layer]) });
+      cur.layers.add(layer);
+    }
+    if (coord) {
+      const dup = cur.coords.some(
+        ([ex, ey]) => Math.hypot(ex - coord[0], ey - coord[1]) <= dedupRadWorld
+      );
+      if (!dup) {
+        cur.coords.push(coord);
+        cur.count++;
+      }
+    } else if (countFallback > 0) {
+      cur.count += countFallback;
     }
   };
 
   for (const st of layerStats) {
     if (st.inferredRole === 'conduit') {
       measuredConduitM += st.lineLengthM;
-    } else if (st.inferredRole === 'light' && st.circleArcCount > 0) {
-      addPoint('light', `LED Light Fixtures (${st.name})`, st.circleArcCount, 0.4, st.name);
-    } else if (st.inferredRole === 'fan' && st.circleArcCount > 0) {
-      addPoint('fan', `Ceiling / Exhaust Fans (${st.name})`, st.circleArcCount, 0.3, st.name);
-    } else if (st.inferredRole === 'socket' && st.circleArcCount > 0) {
-      addPoint('socket_6a', `6A Convenience Sockets (${st.name})`, st.circleArcCount, 1.8, st.name);
-    } else if (st.inferredRole === 'power' && st.circleArcCount > 0) {
-      addPoint('socket_16a', `16A Heavy Power Points (${st.name})`, st.circleArcCount, 1.5, st.name);
+      continue;
+    }
+    if (!['light', 'fan', 'socket', 'power', 'db'].includes(st.inferredRole)) continue;
+
+    const coords = clusterLayerSymbolCoords(rawData, st.name, box, fence, scaleToM, 0.55);
+    const upper = st.name.toUpperCase();
+    let ptType: ElectricalPointType = 'socket_6a';
+    let label = `Fixtures (${st.name})`;
+    let dropH = 1.5;
+
+    if (st.inferredRole === 'light') {
+      ptType = 'light';
+      label = `LED Light Fixtures (${st.name})`;
+      dropH = 0.4;
+    } else if (st.inferredRole === 'fan') {
+      ptType = 'fan';
+      label = `Ceiling / Exhaust Fans (${st.name})`;
+      dropH = 0.3;
+    } else if (st.inferredRole === 'power') {
+      if (/(?:^|[^A-Z0-9])(AC|HVAC)(?:$|[^A-Z0-9])/.test(upper)) {
+        ptType = 'ac_point';
+        label = `AC Power Units (${st.name})`;
+        dropH = 0.6;
+      } else {
+        ptType = 'socket_16a';
+        label = `16A Heavy Power Points (${st.name})`;
+        dropH = 1.5;
+      }
+    } else if (st.inferredRole === 'socket') {
+      if (/(?:^|[^A-Z0-9])(SB|SWITCHBOARD)(?:$|[^A-Z0-9])/.test(upper)) {
+        ptType = 'switchboard';
+        label = `Modular Switchboards (${st.name})`;
+        dropH = 1.5;
+      } else {
+        ptType = 'socket_6a';
+        label = `6A Convenience & Low-Current Points (${st.name})`;
+        dropH = 1.8;
+      }
+    } else if (st.inferredRole === 'db') {
+      ptType = 'distribution_board';
+      label = `Distribution Boards (${st.name})`;
+      dropH = 1.2;
+    }
+
+    if (coords.length > 0) {
+      for (const c of coords) addPointCoord(ptType, label, c, 0, dropH, st.name);
     } else if (st.inferredRole === 'db' && st.entityCount > 0) {
-      addPoint('distribution_board', `Distribution Boards (${st.name})`, Math.max(1, Math.min(8, st.textCount || 1)), 1.2, st.name);
+      addPointCoord(ptType, label, null, Math.max(1, Math.min(8, st.textCount || 1)), dropH, st.name);
     }
   }
 
   // Scan CAD INSERT fixture blocks (LIGHTS, SWITCH BOARD, FAN, AC, DB)
   for (const ins of rawData?.inserts || []) {
     const pos = ins.pos || ins.insert || [ins.x, ins.y];
-    if (typeof pos?.[0] !== 'number' || typeof pos?.[1] !== 'number' || !inBox(pos[0], pos[1], box)) {
+    if (
+      typeof pos?.[0] !== 'number' ||
+      typeof pos?.[1] !== 'number' ||
+      !inBox(pos[0], pos[1], box) ||
+      isPointInExcludedZones(pos[0], pos[1], fence)
+    ) {
       continue;
     }
+    const coord: [number, number] = [pos[0], pos[1]];
     const blk = String(ins.block_name || ins.name || '').toUpperCase();
     const lyr = String(ins.layer || '0');
     if (/(LIGHT|LTG|LED|TUBE|DOWNLIGHT|CEILING.*LIGHT)/.test(blk)) {
-      addPoint('light', `Lighting Fixtures (${ins.block_name || lyr})`, 1, 0.4, lyr);
+      addPointCoord('light', `Lighting Fixtures (${ins.block_name || lyr})`, coord, 0, 0.4, lyr);
     } else if (/(FAN|EXHAUST)/.test(blk)) {
-      addPoint('fan', `Fan Fixtures (${ins.block_name || lyr})`, 1, 0.3, lyr);
+      addPointCoord('fan', `Fan Fixtures (${ins.block_name || lyr})`, coord, 0, 0.3, lyr);
     } else if (/(SWITCH\s*BOARD|\bSB\b|SOCKET|RECEPTACLE)/.test(blk)) {
-      addPoint('socket_6a', `Switchboards / Sockets (${ins.block_name || lyr})`, 1, 1.5, lyr);
-    } else if (/(\bDB\b|\bLDB\b|\bMDB\b|DIST.*BOARD)/.test(blk)) {
-      addPoint('distribution_board', `Distribution Boards (${ins.block_name || lyr})`, 1, 1.2, lyr);
+      addPointCoord('socket_6a', `Switchboards / Sockets (${ins.block_name || lyr})`, coord, 0, 1.5, lyr);
+    } else if (/(\bDB\b|\bLDB\b|\bMDB\b|\bPDB\b|DIST.*BOARD)/.test(blk)) {
+      addPointCoord('distribution_board', `Distribution Boards (${ins.block_name || lyr})`, coord, 0, 1.2, lyr);
     } else if (/(\bAC\b|SPLIT\s*AC|CASSETTE)/.test(blk)) {
-      addPoint('ac_point', `AC Power Units (${ins.block_name || lyr})`, 1, 0.6, lyr);
+      addPointCoord('ac_point', `AC Power Units (${ins.block_name || lyr})`, coord, 0, 0.6, lyr);
     }
   }
 
-  // Also scan CAD text callouts (SB1..SB30, DB, SDB, MDB, AC, 16A, 6A, CF, EXH, LED, DL)
-  // Scan CAD INSERT sanitary fixture blocks (WC, BASIN, SINK, SHOWER, TRAP)
-  for (const ins of rawData?.inserts || []) {
-    const pos = ins.pos || ins.insert || [ins.x, ins.y];
-    if (typeof pos?.[0] !== 'number' || typeof pos?.[1] !== 'number' || !inBox(pos[0], pos[1], box)) {
-      continue;
-    }
-    const blk = String(ins.block_name || ins.name || '').toUpperCase();
-    const lyr = String(ins.layer || '0');
-    if (/(\bWC\b|WATER\s*CLOSET|COMMODE)/.test(blk)) bumpFix('wc', 'Water Closets (Block)', 1, lyr);
-    else if (/(WASH\s*BASIN|\bBASIN\b|\bWB\b)/.test(blk)) bumpFix('basin', 'Wash Basins (Block)', 1, lyr);
-    else if (/(\bSINK\b)/.test(blk)) bumpFix('sink', 'Kitchen / Lab Sinks (Block)', 1, lyr);
-    else if (/(SHOWER)/.test(blk)) bumpFix('shower', 'Shower Units (Block)', 1, lyr);
-    else if (/(URINAL)/.test(blk)) bumpFix('urinal', 'Urinals (Block)', 1, lyr);
-    else if (/(FLOOR\s*TRAP|NAHANI)/.test(blk)) bumpFix('floor_trap', 'Floor Traps (Block)', 1, lyr);
-  }
-
-  const texts = (rawData?.texts || []).filter((t: any) => t.text && inBox(t.x, t.y, box));
+  const texts = (rawData?.texts || []).filter(
+    (t: any) => t.text && inBox(t.x, t.y, box) && !isPointInExcludedZones(t.x, t.y, fence)
+  );
   for (const t of texts) {
-    const s = String(t.text || '').trim().toUpperCase();
+    const s = stripDxfMtext(String(t.text || '')).trim().toUpperCase();
     const lyr = t.layer || '0';
+    const coord: [number, number] = [t.x, t.y];
     if (/^(MDB|SDB|DB[-_\s]?\d*|LDB|PDB)$/.test(s)) {
-      addPoint('distribution_board', 'MCB Distribution Boards (DB)', 1, 1.2, lyr);
+      addPointCoord('distribution_board', 'MCB Distribution Boards (DB)', coord, 0, 1.2, lyr);
     } else if (/^SB[-_\s]?\d+$/.test(s)) {
-      addPoint('switchboard', 'Modular Switchboards (SB)', 1, 1.5, lyr);
+      addPointCoord('switchboard', 'Modular Switchboards (SB)', coord, 0, 1.5, lyr);
     } else if (/^(AC[-_\s]?\d*|SPLIT\s*AC|CASSETTE\s*AC)$/.test(s)) {
-      addPoint('ac_point', 'AC Power Units (20A SPN)', 1, 0.6, lyr);
-    } else if (/^(16A|20A|GEYSER|MW|OVEN|HOB|WM)$/.test(s)) {
-      addPoint('socket_16a', '16A Power Sockets', 1, 1.5, lyr);
-    } else if (/^(6A|5A|TV|DATA|RJ45)$/.test(s)) {
-      addPoint('socket_6a', '6A Convenience Sockets', 1, 1.8, lyr);
+      addPointCoord('ac_point', 'AC Power Units (20A SPN)', coord, 0, 0.6, lyr);
+    } else if (/^(15A|16A|20A|5-15A|GEYSER|MW|OVEN|HOB|WM|CHIMNEY)$/.test(s)) {
+      addPointCoord('socket_16a', '16A Power Sockets', coord, 0, 1.5, lyr);
+    } else if (/^(5A|6A|TV|DATA|RJ45)$/.test(s)) {
+      addPointCoord('socket_6a', '6A Convenience Sockets', coord, 0, 1.8, lyr);
     } else if (/^(CF|FAN|EXH|EF)$/.test(s)) {
-      addPoint('fan', 'Ceiling & Exhaust Fan Points', 1, 0.3, lyr);
+      addPointCoord('fan', 'Ceiling & Exhaust Fan Points', coord, 0, 0.3, lyr);
     } else if (/^(DL\d*|LED|TUBE|BATTEN|CHANDELIER|WL\d*|PL\d*)$/.test(s)) {
-      addPoint('light', 'Lighting Points (Callout Tags)', 1, 0.4, lyr);
+      addPointCoord('light', 'Lighting Points (Callout Tags)', coord, 0, 0.4, lyr);
     }
   }
 
@@ -4660,31 +4819,37 @@ export function inferElectricalFromCad(
         if (/kitchen|toilet|bath|utility/.test(low)) s16 += 2;
         if (/bed|living|office|cabin/.test(low)) ac += 1;
       }
-      addPoint('light', 'Inferred Room Lighting Points', lights, 0.4, archRes.rooms[0]?.sourceLayer || '0');
-      addPoint('fan', 'Inferred Ceiling / Exhaust Fans', fans, 0.3, archRes.rooms[0]?.sourceLayer || '0');
-      addPoint('socket_6a', 'Inferred 6A Convenience Sockets', s6, 1.8, archRes.rooms[0]?.sourceLayer || '0');
-      addPoint('socket_16a', 'Inferred 16A Kitchen / Geyser Sockets', Math.max(1, s16), 1.5, archRes.rooms[0]?.sourceLayer || '0');
-      if (ac > 0) addPoint('ac_point', 'Inferred AC Power Points', ac, 0.6, archRes.rooms[0]?.sourceLayer || '0');
-      addPoint('switchboard', 'Inferred Room Switchboards', archRes.rooms.length, 1.5, archRes.rooms[0]?.sourceLayer || '0');
-      addPoint('distribution_board', 'Main Distribution Board (MCB DB)', 1, 1.2, archRes.rooms[0]?.sourceLayer || '0');
+      const fallbackLayer = archRes.rooms[0]?.sourceLayer || '0';
+      addPointCoord('light', 'Inferred Room Lighting Points', null, lights, 0.4, fallbackLayer);
+      addPointCoord('fan', 'Inferred Ceiling / Exhaust Fans', null, fans, 0.3, fallbackLayer);
+      addPointCoord('socket_6a', 'Inferred 6A Convenience Sockets', null, s6, 1.8, fallbackLayer);
+      addPointCoord('socket_16a', 'Inferred 16A Kitchen / Geyser Sockets', null, Math.max(1, s16), 1.5, fallbackLayer);
+      if (ac > 0) addPointCoord('ac_point', 'Inferred AC Power Points', null, ac, 0.6, fallbackLayer);
+      addPointCoord('switchboard', 'Inferred Room Switchboards', null, archRes.rooms.length, 1.5, fallbackLayer);
+      addPointCoord('distribution_board', 'Main Distribution Board (MCB DB)', null, 1, 1.2, fallbackLayer);
     }
   }
 
-  const points: (ElectricalPointItem & { sourceLayer?: string })[] = Array.from(bucket.entries()).map(
-    ([type, info], idx) => ({
+  const points: (ElectricalPointItem & { sourceLayer?: string })[] = Array.from(bucket.entries())
+    .filter(([, info]) => info.count > 0)
+    .map(([type, info], idx) => ({
       id: `ep_${idx + 1}_${type}`,
       name: info.name,
       type,
       count: info.count,
       dropHeightM: info.dropHeightM,
       sourceLayer: Array.from(info.layers)[0],
-    })
-  );
+      ...(info.coords.length > 0 ? { coords: info.coords } : {}),
+    }));
 
   const totalPts = points.reduce((a, p) => a + p.count, 0);
-  const paramPatch: Partial<ElectricalParameters> = {};
-  if (measuredConduitM > 5 && totalPts > 0) {
-    paramPatch.averageRunBetweenPointsM = Math.round((measuredConduitM / totalPts) * 100) / 100;
+  const roundedConduit = Math.round(measuredConduitM * 10) / 10;
+  const paramPatch: Partial<ElectricalParameters> = {
+    measuredConduitM: roundedConduit,
+    useMeasuredConduit: roundedConduit > 0,
+  };
+  if (roundedConduit > 0 && totalPts > 0) {
+    paramPatch.averageRunBetweenPointsM = Math.max(1.5, Math.round((roundedConduit / totalPts) * 100) / 100);
   } else if (rawData?.bbox_raw) {
     const b = box || rawData.bbox_raw;
     const spanM = Math.hypot((b.max_x - b.min_x) * scaleToM, (b.max_y - b.min_y) * scaleToM);
@@ -4759,6 +4924,7 @@ export function inferPlumbingFromCad(
     else if (/(SHOWER)/.test(blk)) bumpFix('shower', 'Shower Units (Block)', 1, lyr);
     else if (/(URINAL)/.test(blk)) bumpFix('urinal', 'Urinals (Block)', 1, lyr);
     else if (/(FLOOR\s*TRAP|NAHANI)/.test(blk)) bumpFix('floor_trap', 'Floor Traps (Block)', 1, lyr);
+    else if (/(BIB[\s_-]*COCK|ANGLE[\s_-]*VALVE|STOP[\s_-]*COCK|\bTAP\b|FAUCET|GEYSER|WASHING[\s_-]*MACHINE|\bWM\b|\bBC\d*\b)/.test(blk)) bumpFix('bib_cock', 'Bib Cocks / WS Valves (Block)', 1, lyr);
   }
 
   const texts = (rawData?.texts || []).filter((t: any) => t.text && inBox(t.x, t.y, box));
@@ -4771,6 +4937,7 @@ export function inferPlumbingFromCad(
     else if (/^(SH|SHOWER)$/.test(s)) bumpFix('shower', 'Shower Mixer Units', 1, lyr);
     else if (/^(UR|URINAL)$/.test(s)) bumpFix('urinal', 'Wall-Hung Urinals', 1, lyr);
     else if (/^(FT|FD|NT|NAHANI|FLOOR\s*TRAP|GULLY|GT)$/.test(s)) bumpFix('floor_trap', 'Nahani / Floor Traps', 1, lyr);
+    else if (/^(BC\d*|BIB\s*COCK|AV|ANGLE\s*VALVE|SC|STOP\s*COCK|TAP|GEYSER|WM)$/.test(s)) bumpFix('bib_cock', 'Bib Cocks / WS Points', 1, lyr);
   }
 
   const measuredPipeM = Math.round((cpvc15 + cpvc20 + cpvc25 + pvc75 + pvc110) * 10) / 10;
@@ -4913,28 +5080,16 @@ export function inferFireFromCad(
       bump('hose_reel', 'Fire Hose Reels (Block)', 1, '30m × 20mm IS 884', lyr);
     } else if (/(LANDING\s*VALVE|HYDRANT)/.test(blk)) {
       bump('landing_valve', 'Hydrant Landing Valves (Block)', 1, '63mm Gunmetal IS 5290', lyr);
+    } else if (/(ALARM\s*VALVE|\bICV\b)/.test(blk)) {
+      bump('alarm_valve', 'Installation Alarm Valves (Block)', 1, '150mm Wet Alarm Valve', lyr);
+    } else if (/(FIRE\s*PUMP|JOCKEY\s*PUMP|HYDRANT\s*PUMP)/.test(blk)) {
+      bump('fire_pump', 'Fire & Jockey Pump Set (Block)', 1, 'Main + Jockey Pump', lyr);
     } else if (/(EXTINGUISHER|SMOKE.*DETECTOR)/.test(blk)) {
       bump('extinguisher', 'Fire Extinguishers / Detectors (Block)', 1, 'IS 15683 Marked', lyr);
     }
   }
 
-  // Scan CAD text tags (SPR, FHC, FHR, HYD, LV, FE, ABC, CO2)
-  // Scan CAD INSERT sanitary fixture blocks (WC, BASIN, SINK, SHOWER, TRAP)
-  for (const ins of rawData?.inserts || []) {
-    const pos = ins.pos || ins.insert || [ins.x, ins.y];
-    if (typeof pos?.[0] !== 'number' || typeof pos?.[1] !== 'number' || !inBox(pos[0], pos[1], box)) {
-      continue;
-    }
-    const blk = String(ins.block_name || ins.name || '').toUpperCase();
-    const lyr = String(ins.layer || '0');
-    if (/(\bWC\b|WATER\s*CLOSET|COMMODE)/.test(blk)) bumpFix('wc', 'Water Closets (Block)', 1, lyr);
-    else if (/(WASH\s*BASIN|\bBASIN\b|\bWB\b)/.test(blk)) bumpFix('basin', 'Wash Basins (Block)', 1, lyr);
-    else if (/(\bSINK\b)/.test(blk)) bumpFix('sink', 'Kitchen / Lab Sinks (Block)', 1, lyr);
-    else if (/(SHOWER)/.test(blk)) bumpFix('shower', 'Shower Units (Block)', 1, lyr);
-    else if (/(URINAL)/.test(blk)) bumpFix('urinal', 'Urinals (Block)', 1, lyr);
-    else if (/(FLOOR\s*TRAP|NAHANI)/.test(blk)) bumpFix('floor_trap', 'Floor Traps (Block)', 1, lyr);
-  }
-
+  // Scan CAD text tags (SPR, FHC, FHR, HYD, LV, ICV, FE, ABC, CO2)
   const texts = (rawData?.texts || []).filter((t: any) => t.text && inBox(t.x, t.y, box));
   for (const t of texts) {
     const s = String(t.text || '').trim().toUpperCase();
@@ -4942,6 +5097,8 @@ export function inferFireFromCad(
     if (/^(SPR\d*|SPRINKLER)$/.test(s)) bump('sprinkler', 'Pendant Sprinklers (68°C)', 1, 'K-80 Quartzoid Bulb', lyr);
     else if (/^(FHR\d*|FHC\d*|HOSE\s*REEL)$/.test(s)) bump('hose_reel', 'Fire Hose Reel Drums', 1, '30m Rubber Hose', lyr);
     else if (/^(HYD\d*|LV\d*|LANDING\s*VALVE)$/.test(s)) bump('landing_valve', 'Hydrant Landing Valves (63mm)', 1, 'IS 5290 Type A', lyr);
+    else if (/^(ICV\d*|ALARM\s*VALVE)$/.test(s)) bump('alarm_valve', 'Installation Alarm Valves', 1, '150mm Wet Alarm Valve', lyr);
+    else if (/^(FP\d*|FIRE\s*PUMP|JOCKEY\s*PUMP)$/.test(s)) bump('fire_pump', 'Fire & Jockey Pump Set', 1, 'Main + Jockey Pump', lyr);
     else if (/^(FE\d*|ABC|CO2|EXTINGUISHER)$/.test(s)) bump('extinguisher', 'Portable Fire Extinguishers', 1, 'IS 15683 Marked', lyr);
   }
 
@@ -4951,14 +5108,20 @@ export function inferFireFromCad(
     ? 'measured'
     : 'parametric_allowance';
 
-  // Estimate floor footprint area from cropped box or CAD drawing bounds
+  // Prefer true DCEL architectural floor area over 0.68 * bboxArea heuristic
   let floorAreaM2 = 0;
-  const b = box || rawData?.bbox_raw;
-  if (b) {
-    const bw = Math.abs(b.max_x - b.min_x) * scaleToM;
-    const bh = Math.abs(b.max_y - b.min_y) * scaleToM;
-    if (bw > 3 && bh > 3 && bw < 250 && bh < 250) {
-      floorAreaM2 = Math.round(bw * bh * 0.68);
+  const archRes = inferArchitecturalFromCad(rawData, box);
+  const dcelArea = archRes.rooms.reduce((sum, r) => sum + (r.areaM2 || 0), 0);
+  if (dcelArea > 0) {
+    floorAreaM2 = Math.round(dcelArea);
+  } else {
+    const b = box || rawData?.bbox_raw;
+    if (b) {
+      const bw = Math.abs(b.max_x - b.min_x) * scaleToM;
+      const bh = Math.abs(b.max_y - b.min_y) * scaleToM;
+      if (bw > 3 && bh > 3 && bw < 250 && bh < 250) {
+        floorAreaM2 = Math.round(bw * bh * 0.68);
+      }
     }
   }
   if (floorAreaM2 <= 0) floorAreaM2 = 420;

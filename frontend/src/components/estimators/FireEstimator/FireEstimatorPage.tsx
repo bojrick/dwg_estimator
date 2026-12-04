@@ -50,6 +50,9 @@ const DEFAULT_PARAMS: FireProtectionParameters = {
   rateExtinguisher: 2200,
   rateHoseReel: 8500,
   ratePipePerM: 450,
+  rateLandingValve: 6500,
+  rateAlarmValve: 35000,
+  rateFirePump: 185000,
   currency: '₹',
 };
 
@@ -326,6 +329,39 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
         String(params.rateHoseReel),
         String(summary.hoseReelsCount * params.rateHoseReel),
       ],
+      ...(summary.landingValvesCount > 0
+        ? [
+            [
+              'Hydrant landing valves (IS 5290)',
+              String(summary.landingValvesCount),
+              'nos',
+              String(params.rateLandingValve ?? 6500),
+              String(summary.landingValvesCount * (params.rateLandingValve ?? 6500)),
+            ],
+          ]
+        : []),
+      ...(summary.alarmValvesCount > 0
+        ? [
+            [
+              'Installation alarm control valves',
+              String(summary.alarmValvesCount),
+              'nos',
+              String(params.rateAlarmValve ?? 35000),
+              String(summary.alarmValvesCount * (params.rateAlarmValve ?? 35000)),
+            ],
+          ]
+        : []),
+      ...(summary.firePumpsCount > 0
+        ? [
+            [
+              'Fire & jockey pump set',
+              String(summary.firePumpsCount),
+              'nos',
+              String(params.rateFirePump ?? 185000),
+              String(summary.firePumpsCount * (params.rateFirePump ?? 185000)),
+            ],
+          ]
+        : []),
       [
         'MS C-class heavy piping (IS 1239)',
         summary.totalPipingM.toFixed(1),
@@ -793,6 +829,33 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
                       className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
                     />
                   </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Landing valve / unit</span>
+                    <input
+                      type="number"
+                      value={params.rateLandingValve ?? 6500}
+                      onChange={(e) => updateParam('rateLandingValve', Number(e.target.value) || 0)}
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1">
+                    <span className="text-zinc-400">Alarm valve / unit</span>
+                    <input
+                      type="number"
+                      value={params.rateAlarmValve ?? 35000}
+                      onChange={(e) => updateParam('rateAlarmValve', Number(e.target.value) || 0)}
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
+                  <label className="space-y-1 col-span-2">
+                    <span className="text-zinc-400">Fire pump set / unit</span>
+                    <input
+                      type="number"
+                      value={params.rateFirePump ?? 185000}
+                      onChange={(e) => updateParam('rateFirePump', Number(e.target.value) || 0)}
+                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                    />
+                  </label>
                 </div>
               </div>
             </div>
@@ -865,6 +928,42 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
                           {(summary.extinguishersCount * params.rateExtinguisher).toLocaleString()}
                         </td>
                       </tr>
+                      {summary.landingValvesCount > 0 && (
+                        <tr>
+                          <td className="py-2 px-3 text-zinc-200">Hydrant landing valves (IS 5290)</td>
+                          <td className="py-2 px-2 text-right text-zinc-300">
+                            {summary.landingValvesCount} nos
+                          </td>
+                          <td className="py-2 px-3 text-right text-zinc-100">
+                            {params.currency}
+                            {(summary.landingValvesCount * (params.rateLandingValve ?? 6500)).toLocaleString()}
+                          </td>
+                        </tr>
+                      )}
+                      {summary.alarmValvesCount > 0 && (
+                        <tr>
+                          <td className="py-2 px-3 text-zinc-200">Installation alarm valves</td>
+                          <td className="py-2 px-2 text-right text-zinc-300">
+                            {summary.alarmValvesCount} nos
+                          </td>
+                          <td className="py-2 px-3 text-right text-zinc-100">
+                            {params.currency}
+                            {(summary.alarmValvesCount * (params.rateAlarmValve ?? 35000)).toLocaleString()}
+                          </td>
+                        </tr>
+                      )}
+                      {summary.firePumpsCount > 0 && (
+                        <tr>
+                          <td className="py-2 px-3 text-zinc-200">Fire & jockey pump set</td>
+                          <td className="py-2 px-2 text-right text-zinc-300">
+                            {summary.firePumpsCount} nos
+                          </td>
+                          <td className="py-2 px-3 text-right text-zinc-100">
+                            {params.currency}
+                            {(summary.firePumpsCount * (params.rateFirePump ?? 185000)).toLocaleString()}
+                          </td>
+                        </tr>
+                      )}
                       <tr>
                         <td className="py-2 px-3 text-zinc-200">MS C-class heavy piping (IS 1239)</td>
                         <td className="py-2 px-2 text-right text-zinc-300">

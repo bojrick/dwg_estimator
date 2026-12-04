@@ -56,13 +56,14 @@ export const ProjectScopeStep: React.FC<ProjectScopeStepProps> = ({
     <div className="h-full flex flex-col overflow-hidden">
       {/* Top Bar: Element Scope + Auto-Fill */}
       <div className="p-2.5 sm:p-3 bg-zinc-950 border-b border-zinc-800/80 flex flex-col sm:flex-row sm:flex-wrap sm:items-center sm:justify-between gap-2 shrink-0">
-        <div className="grid grid-cols-4 gap-1 w-full sm:w-auto sm:flex sm:flex-wrap sm:items-center sm:gap-1.5">
+        <div className="grid grid-cols-5 gap-1 w-full sm:w-auto sm:flex sm:flex-wrap sm:items-center sm:gap-1.5">
           <span className="hidden sm:inline text-xs font-medium text-zinc-300 mr-1">Element:</span>
           {[
             { id: 'beam', label: 'Beams' },
             { id: 'column', label: 'Columns' },
             { id: 'footing', label: 'Footings' },
             { id: 'slab', label: 'Slabs' },
+            { id: 'staircase', label: 'Staircase' },
           ].map((item) => (
             <button
               key={item.id}
@@ -184,6 +185,36 @@ export const ProjectScopeStep: React.FC<ProjectScopeStepProps> = ({
                     updateParameters({
                       bindingWirePct: Math.max(0, Number(e.target.value)),
                     })
+                  }
+                  className="w-full min-h-[36px] sm:min-h-0 bg-zinc-900 border border-zinc-800 rounded-lg px-2 py-1 text-zinc-100 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-sans text-zinc-400 mb-1">
+                  Concrete rate / m³ ({params.currency})
+                </label>
+                <input
+                  type="number"
+                  step="100"
+                  value={params.concreteRatePerM3 ?? 6500}
+                  onChange={(e) =>
+                    updateParameters({ concreteRatePerM3: Math.max(0, Number(e.target.value)) })
+                  }
+                  className="w-full min-h-[36px] sm:min-h-0 bg-zinc-900 border border-zinc-800 rounded-lg px-2 py-1 text-zinc-100 text-xs"
+                />
+              </div>
+
+              <div>
+                <label className="block text-[10px] font-sans text-zinc-400 mb-1">
+                  Formwork rate / m² ({params.currency})
+                </label>
+                <input
+                  type="number"
+                  step="25"
+                  value={params.formworkRatePerM2 ?? 450}
+                  onChange={(e) =>
+                    updateParameters({ formworkRatePerM2: Math.max(0, Number(e.target.value)) })
                   }
                   className="w-full min-h-[36px] sm:min-h-0 bg-zinc-900 border border-zinc-800 rounded-lg px-2 py-1 text-zinc-100 text-xs"
                 />

@@ -7,6 +7,9 @@ import {
   inferLayerRole,
 } from '../shared/cadLayerInference';
 import { calculateArchTakeoff } from '../ArchitecturalEstimator/archMath';
+import { calculateElectricalTakeoff } from '../ElectricalEstimator/electricalMath';
+import { isElecCacheStale } from '../ElectricalEstimator/ElectricalEstimatorPage';
+import { CURRENT_ELEC_INFERENCE_VERSION } from '../ElectricalEstimator/types';
 import {
   ARCH_ROLE_OPTIONS,
   isArchCacheStale,
@@ -310,15 +313,75 @@ describe('Round-2 Multi-Plan & Cross-Discipline Golden Suite (Issue #10)', () =>
     ).toBe(false);
   });
 
-  test.fails('[Issue #14 gate] Plan #20 Real Electrical classifies E-AC, E-5A RAW, E-LDB and uses measured E-CONDUIT', () => {
+  test('[Issue #14] Plan #20 classifies E-AC/E-5A RAW/E-LDB, clusters & dedups symbols, honors measured E-CONDUIT & handles NSAC/ChemLab + v2 cache', () => {
     const layers = analyzeCadLayers(plan20ElecRaw, 'electrical', null, {});
     const byName = new Map(layers.map((l) => [l.name, l.inferredRole]));
     expect(byName.get('E-AC')).toBe('power');
     expect(byName.get('E-5A RAW')).toBe('socket');
     expect(byName.get('E-LDB')).toBe('db');
+    expect(byName.get('E-bracket light')).toBe('light');
+    expect(byName.get('E-fan')).toBe('fan');
+    expect(inferLayerRole('E-CAMERA', 'electrical')).toBe('socket');
+    expect(inferLayerRole('E-5-15A RAW', 'electrical')).toBe('power');
+    expect(inferLayerRole('E-CHIMNEY POINT', 'electrical')).toBe('power');
+    expect(inferLayerRole('E-TV POINT', 'electrical')).toBe('socket');
     expect(p20ElecInf.measurementMode).toBe('measured');
     expect(p20ElecInf.measuredConduitM).toBeGreaterThan(100);
-    expect(p20ElecInf.points.some((p) => p.type === 'distribution_board' && p.count > 0)).toBe(true);
-    expect(p20ElecInf.points.some((p) => p.type === 'ac_point' && p.count > 0)).toBe(true);
+    expect(p20ElecInf.points.some((p) => p.type === 'distribution_board' && p.count >= 5)).toBe(true);
+    expect(p20ElecInf.points.some((p) => p.type === 'ac_point' && p.count === 5)).toBe(true);
+    expect(p20ElecInf.points.some((p) => p.type === 'socket_6a' && p.count > 10)).toBe(true);
+    // E-T5 LTGG (33) + E-T5 CIRCLE (33) deduplicate within 0.45m; E-bracket light (30) + E-CEILING LTG (2) = 65 lights (no double-count)
+    const lightItem = p20ElecInf.points.find((p) => p.type === 'light');
+    expect(lightItem?.count).toBeGreaterThanOrEqual(60);
+    expect(lightItem?.count).toBeLessThanOrEqual(70);
+    expect((lightItem?.coords || []).length).toBe(lightItem?.count);
+
+    const boq = calculateElectricalTakeoff(
+      {
+        floorHeightM: 3.0,
+        averageRunBetweenPointsM: 3.5,
+        loopingWastagePct: 15,
+        rateConduitPerM: 110,
+        rateWire1_5PerM: 18,
+        rateWire2_5PerM: 28,
+        rateWire4_0PerM: 45,
+        ratePerPointLabor: 350,
+        currency: '₹',
+        ...p20ElecInf.paramPatch,
+      },
+      p20ElecInf.points
+    );
+    expect(boq.usedMeasuredConduit).toBe(true);
+    expect(boq.wire2_5M).toBeGreaterThan(0);
+    expect(boq.wire4_0M).toBeGreaterThan(0);
+
+    // NSAC rectangular luminaire polylines + ChemLab INSERT electrical blocks (0 arcs)
+    const nsacChemElec = {
+      scale_to_m: 1.0,
+      bbox_raw: { min_x: 0, min_y: 0, max_x: 20, max_y: 12, width: 20, height: 12 },
+      lines: [],
+      polylines: [
+        { layer: 'E-LED-PANEL', closed: true, points: [[2, 2], [2.6, 2], [2.6, 2.6], [2, 2.6]] },
+        { layer: 'E-LED-PANEL', closed: true, points: [[6, 2], [6.6, 2], [6.6, 2.6], [6, 2.6]] },
+      ],
+      arcs_circles: [],
+      texts: [],
+      inserts: [
+        { block_name: 'SWITCH BOARD 12M', layer: 'E-SB', pos: [10, 4] },
+        { block_name: 'CEILING LIGHTS', layer: 'E-LTG', pos: [14, 6] },
+      ],
+    };
+    const nsacRes = inferElectricalFromCad(nsacChemElec, null, {});
+    expect(nsacRes.points.find((p) => p.type === 'light')?.count).toBe(3);
+    expect(nsacRes.points.find((p) => p.type === 'socket_6a' || p.type === 'switchboard')?.count).toBeGreaterThanOrEqual(1);
+
+    expect(isElecCacheStale({} as any)).toBe(false);
+    expect(isElecCacheStale({ points: [{ id: 'p1', count: 5 }] } as any)).toBe(true);
+    expect(
+      isElecCacheStale({
+        points: [{ id: 'p1', count: 5 }],
+        inferenceVersion: CURRENT_ELEC_INFERENCE_VERSION,
+      } as any)
+    ).toBe(false);
   });
 });

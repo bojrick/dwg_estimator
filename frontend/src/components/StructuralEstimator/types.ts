@@ -65,6 +65,7 @@ export interface PendingSectionMatch {
   status: 'pending' | 'confirmed' | 'rejected';
   widthMm?: number;
   depthMm?: number;
+  spanMm?: number;
   topBars?: { count: number; diameter: number };
   topExtraBars?: { count: number; diameter: number; curtailmentRatio?: number };
   bottomBars?: { count: number; diameter: number };
@@ -84,10 +85,12 @@ export interface StructuralMemberDefinition {
   category: StructuralMemberType;
   floorLevel?: string;              // e.g. "Ground to 1st", "1st to 2nd", "All Floors"
   countOnLayout: number;            // Number of instances found on framing layout
-  widthMm: number;                  // Cross-section width (or footing length)
-  depthMm: number;                  // Cross-section depth (or footing width)
-  thicknessMm?: number;             // Slab thickness or footing depth
-  spanMm: number;                   // Clear span of beam / slab, or column floor height
+  widthMm: number;                  // Cross-section width (or footing length / flight width)
+  depthMm: number;                  // Cross-section depth (or footing width / staircase rise)
+  thicknessMm?: number;             // Slab thickness, footing depth, or staircase waist thickness
+  spanMm: number;                   // Clear span of beam / slab, column floor height, or staircase run
+  shortSpanMm?: number;             // Slab short span Lx (mm)
+  longSpanMm?: number;              // Slab long span Ly (mm)
   clearCoverMm: number;             // Concrete cover
   sizeSource?: 'schedule' | 'inline_text' | 'geometry' | 'manual';
   scheduleConflict?: {
@@ -260,6 +263,9 @@ export interface StructuralEstimateState {
     wastagePct: number;               // e.g. 3% - 5%
     bindingWirePct: number;           // e.g. 1%
     steelRatePerKg: number;           // e.g. ₹68 / kg
+    concreteRatePerM3?: number;       // e.g. ₹6,500 / m³
+    formworkRatePerM2?: number;       // e.g. ₹450 / m²
+    includeParametricBeamAllowance?: boolean; // Include unlinked span=0 beams at 3.0m fallback
     currency: string;                 // e.g. "₹", "$", "AED"
     maxStockLengthM?: number;         // Commercial bar length (default 12.0 m)
     allowedDiameters?: number[];      // Project allowed diameters e.g. [8, 10, 12, 16, 20, 25]
@@ -274,6 +280,7 @@ export interface StructuralEstimateState {
       column: number;
       beam: number;
       slab: number;
+      staircase?: number;
     };
   };
   notes?: string;

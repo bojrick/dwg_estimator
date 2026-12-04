@@ -1,3 +1,5 @@
+import { logError, logWarn } from './utils/logger';
+
 export interface AuthConfig {
   enabled: boolean;
   type?: 'foss' | 'supabase';
@@ -180,7 +182,7 @@ export async function signOutSession(cfg?: AuthConfig): Promise<void> {
   localStorage.removeItem('planvault_supabase_session');
 }
 
-export function authFetch(path: string, init: RequestInit = {}): Promise<Response> {
+export async function authFetch(path: string, init: RequestInit = {}): Promise<Response> {
   const session = getStoredSession();
   const headers = new Headers(init.headers || {});
   if (session?.access_token) {
@@ -189,5 +191,60 @@ export function authFetch(path: string, init: RequestInit = {}): Promise<Respons
   if (init.body && typeof init.body === 'string' && !headers.has('Content-Type')) {
     headers.set('Content-Type', 'application/json');
   }
-  return fetch(apiUrl(path), { ...init, headers });
+
+  let requestId = headers.get('X-Request-ID') || '';
+  if (!requestId) {
+    try {
+      requestId =
+        typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function'
+          ? crypto.randomUUID()
+          : `req-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 8)}`;
+    } catch {
+      requestId = `req-${Date.now().toString(36)}`;
+    }
+    headers.set('X-Request-ID', requestId);
+  }
+
+  const start = typeof performance !== 'undefined' ? performance.now() : Date.now();
+  const method = (init.method || 'GET').toUpperCase();
+  const isLogIngest = path.includes('/api/logs/frontend');
+
+  try {
+    const res = await fetch(apiUrl(path), { ...init, headers });
+    const durationMs = Math.round(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start
+    );
+    if (!isLogIngest) {
+      if (!res.ok) {
+        const logFn = res.status >= 500 ? logError : logWarn;
+        logFn('api', `${method} ${path} failed with HTTP ${res.status}`, {
+          request_id: requestId,
+          route: path,
+          status_code: res.status,
+          duration_ms: durationMs,
+        });
+      } else if (durationMs > 2000) {
+        logWarn('api', `Slow API call: ${method} ${path} (${durationMs}ms)`, {
+          request_id: requestId,
+          route: path,
+          status_code: res.status,
+          duration_ms: durationMs,
+        });
+      }
+    }
+    return res;
+  } catch (err: any) {
+    const durationMs = Math.round(
+      (typeof performance !== 'undefined' ? performance.now() : Date.now()) - start
+    );
+    if (!isLogIngest) {
+      logError('api', `${method} ${path} network error: ${err?.message || 'fetch failed'}`, {
+        request_id: requestId,
+        route: path,
+        duration_ms: durationMs,
+        error_type: err?.name || 'NetworkError',
+      });
+    }
+    throw err;
+  }
 }

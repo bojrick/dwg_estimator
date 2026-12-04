@@ -8,6 +8,7 @@ import {
   StructuralEstimateState,
   StructuralMemberDefinition,
 } from './types';
+import type { ConcreteFormworkSummary } from './bbsMath';
 
 interface TakeoffSummaryStepProps {
   takeoffTotals: {
@@ -18,9 +19,10 @@ interface TakeoffSummaryStepProps {
     bindingWireKg: number;
     totalCost: number;
   };
+  concreteFormworkSummary?: ConcreteFormworkSummary;
   params: StructuralEstimateState['parameters'];
-  takeoffTab: 'bbs' | 'diameter' | 'audit';
-  setTakeoffTab: (tab: 'bbs' | 'diameter' | 'audit') => void;
+  takeoffTab: 'bbs' | 'diameter' | 'concrete' | 'audit';
+  setTakeoffTab: (tab: 'bbs' | 'diameter' | 'concrete' | 'audit') => void;
   bbsItems: BbsBarItem[];
   diameterSummary: DiameterSummary[];
   auditAnomalies: CivilAuditAnomaly[];
@@ -29,12 +31,14 @@ interface TakeoffSummaryStepProps {
   onSaveAll: () => void;
   isSaving: boolean;
   onBackToStep3: () => void;
+  onToggleParametricBeamAllowance?: (enabled: boolean) => void;
   longitudinalSections?: LongitudinalSectionDefinition[];
   definedMembers?: StructuralMemberDefinition[];
 }
 
 export const TakeoffSummaryStep: React.FC<TakeoffSummaryStepProps> = ({
   takeoffTotals,
+  concreteFormworkSummary,
   params,
   takeoffTab,
   setTakeoffTab,
@@ -46,6 +50,7 @@ export const TakeoffSummaryStep: React.FC<TakeoffSummaryStepProps> = ({
   onSaveAll,
   isSaving,
   onBackToStep3,
+  onToggleParametricBeamAllowance,
   longitudinalSections = [],
   definedMembers = [],
 }) => {
@@ -74,7 +79,7 @@ export const TakeoffSummaryStep: React.FC<TakeoffSummaryStepProps> = ({
     <div className="h-full flex flex-col overflow-hidden bg-zinc-950">
       {/* Pinned Top Metrics Bar */}
       <div className="p-2.5 sm:p-3 bg-zinc-950 border-b border-zinc-800/80 space-y-2 sm:space-y-2.5 shrink-0">
-        <div className="grid grid-cols-2 sm:grid-cols-4 gap-1.5 sm:gap-2 text-xs font-mono tabular-nums">
+        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-6 gap-1.5 sm:gap-2 text-xs font-mono tabular-nums">
           <div className="bg-zinc-900 border border-zinc-800/80 rounded-lg p-2">
             <div className="text-[10px] font-sans text-zinc-400">Net rebar weight</div>
             <div className="text-xs sm:text-sm font-medium text-zinc-100 mt-0.5 truncate">
@@ -121,24 +126,63 @@ export const TakeoffSummaryStep: React.FC<TakeoffSummaryStepProps> = ({
               {params.steelRatePerKg}/kg
             </div>
           </div>
+
+          <div className="bg-zinc-900 border border-zinc-800/80 rounded-lg p-2">
+            <div className="text-[10px] font-sans text-zinc-400 truncate">
+              Concrete ({params.concreteGrade || 'M25'})
+            </div>
+            <div className="text-xs sm:text-sm font-medium text-sky-300 mt-0.5 truncate">
+              {(concreteFormworkSummary?.totalConcreteM3 ?? 0).toLocaleString('en-IN')} m³
+            </div>
+            <div className="text-[10px] text-zinc-500 truncate">
+              {params.currency} {(concreteFormworkSummary?.concreteCost ?? 0).toLocaleString('en-IN')}
+            </div>
+          </div>
+
+          <div className="bg-zinc-900 border border-zinc-800/80 rounded-lg p-2">
+            <div className="text-[10px] font-sans text-zinc-400 truncate">
+              Formwork / shuttering
+            </div>
+            <div className="text-xs sm:text-sm font-medium text-zinc-100 mt-0.5 truncate">
+              {(concreteFormworkSummary?.totalFormworkM2 ?? 0).toLocaleString('en-IN')} m²
+            </div>
+            <div className="text-[10px] text-zinc-500 truncate">
+              {params.currency} {(concreteFormworkSummary?.formworkCost ?? 0).toLocaleString('en-IN')}
+            </div>
+          </div>
         </div>
 
-        {/* Longitudinal Section Coverage Banner */}
-        {hasLs && (
-          <div className="p-2.5 rounded-lg bg-zinc-900/80 border border-zinc-700/80 flex items-start gap-2.5 text-xs">
-            <div className="p-1 rounded bg-amber-400/10 text-amber-400 shrink-0 mt-0.5">
-              <Layers className="w-3.5 h-3.5" />
-            </div>
-            <div className="min-w-0">
-              <span className="font-medium text-zinc-100">
-                Beam BBS calculated strictly from {longitudinalSections.length} Longitudinal Section{longitudinalSections.length > 1 ? 's' : ''} ({totalSpans} continuous spans per IS 13920 detailing)
-              </span>
-              {excludedBeamCount > 0 && (
+        {/* Unlinked Beam Transparency & Longitudinal Section Coverage Banner */}
+        {(hasLs || excludedBeamCount > 0 || definedMembers.some((m) => m.category === 'beam' && (!m.spanMm || m.spanMm <= 0))) && (
+          <div className="p-2.5 rounded-lg bg-zinc-900/80 border border-zinc-700/80 flex flex-wrap items-center justify-between gap-2 text-xs">
+            <div className="flex items-start gap-2.5 min-w-0">
+              <div className="p-1 rounded bg-amber-400/10 text-amber-400 shrink-0 mt-0.5">
+                <Layers className="w-3.5 h-3.5" />
+              </div>
+              <div className="min-w-0">
+                <span className="font-medium text-zinc-100">
+                  {hasLs
+                    ? `Beam BBS calculated from ${longitudinalSections.length} Longitudinal Section${longitudinalSections.length > 1 ? 's' : ''} (${totalSpans} spans)`
+                    : 'Unlinked beams without L-Section or CAD span'}
+                </span>
                 <p className="text-[11px] text-zinc-400 mt-0.5">
-                  {excludedBeamCount} plan beam mark{excludedBeamCount > 1 ? 's have' : ' has'} no L-Section and {excludedBeamCount > 1 ? 'are' : 'is'} excluded from takeoff.
+                  {params.includeParametricBeamAllowance
+                    ? 'Parametric Span Allowance (3.0m) active for unlinked beams.'
+                    : 'Unlinked span = 0 mm beams are excluded from takeoff totals.'}
                 </p>
-              )}
+              </div>
             </div>
+            {onToggleParametricBeamAllowance && (
+              <label className="flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer shrink-0">
+                <input
+                  type="checkbox"
+                  checked={Boolean(params.includeParametricBeamAllowance)}
+                  onChange={(e) => onToggleParametricBeamAllowance(e.target.checked)}
+                  className="rounded border-zinc-700 bg-zinc-900"
+                />
+                <span>Include Parametric 3.0m Allowance</span>
+              </label>
+            )}
           </div>
         )}
 
@@ -164,6 +208,16 @@ export const TakeoffSummaryStep: React.FC<TakeoffSummaryStepProps> = ({
                 }`}
             >
               By diameter ({diameterSummary.length})
+            </button>
+            <button
+              type="button"
+              onClick={() => setTakeoffTab('concrete')}
+              className={`shrink-0 px-3 py-1 rounded-md font-medium tabular-nums transition ${takeoffTab === 'concrete'
+                ? 'bg-zinc-800 text-zinc-100'
+                : 'text-zinc-400 hover:text-zinc-200'
+                }`}
+            >
+              Concrete & Formwork ({concreteFormworkSummary?.items.length ?? 0})
             </button>
             <button
               type="button"
@@ -325,6 +379,46 @@ export const TakeoffSummaryStep: React.FC<TakeoffSummaryStepProps> = ({
                   <tr>
                     <td colSpan={5} className="py-12 text-center text-zinc-500 font-sans">
                       No rebar diameter summary available yet.
+                    </td>
+                  </tr>
+                )}
+              </tbody>
+            </table>
+          </div>
+        )}
+
+        {takeoffTab === 'concrete' && (
+          <div className="overflow-x-auto">
+            <table className="w-full border-collapse text-xs min-w-[560px]">
+              <thead className="sticky top-0 z-10 bg-zinc-900 border-b border-zinc-800 text-[11px] text-zinc-400">
+                <tr>
+                  <th className="py-2 pl-3 pr-2 text-left font-medium">Member</th>
+                  <th className="py-2 px-2 text-left font-medium">Type</th>
+                  <th className="py-2 px-2 text-left font-medium">Dimensions</th>
+                  <th className="py-2 px-2 text-center font-medium">Qty</th>
+                  <th className="py-2 px-2 text-right font-medium">Concrete (m³)</th>
+                  <th className="py-2 pl-2 pr-3 text-right font-medium">Formwork (m²)</th>
+                </tr>
+              </thead>
+              <tbody className="divide-y divide-zinc-900 font-mono tabular-nums">
+                {(concreteFormworkSummary?.items || []).map((row) => (
+                  <tr
+                    key={row.memberId}
+                    onClick={() => onHighlightMember(row.mark)}
+                    className="hover:bg-zinc-900/50 cursor-pointer transition"
+                  >
+                    <td className="py-2 pl-3 pr-2 font-medium text-zinc-100">{row.mark}</td>
+                    <td className="py-2 px-2 font-sans capitalize text-zinc-400">{row.category}</td>
+                    <td className="py-2 px-2 text-zinc-300">{row.dimensionsLabel}</td>
+                    <td className="py-2 px-2 text-center text-zinc-300">{row.count}</td>
+                    <td className="py-2 px-2 text-right text-sky-300">{row.concreteM3.toFixed(2)}</td>
+                    <td className="py-2 pl-2 pr-3 text-right text-zinc-100">{row.formworkM2.toFixed(2)}</td>
+                  </tr>
+                ))}
+                {(!concreteFormworkSummary || concreteFormworkSummary.items.length === 0) && (
+                  <tr>
+                    <td colSpan={6} className="py-12 text-center text-zinc-500 font-sans">
+                      No concrete or formwork quantities computed yet.
                     </td>
                   </tr>
                 )}

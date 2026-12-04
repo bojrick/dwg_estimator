@@ -556,7 +556,11 @@ async def preview_guest_cad(
     except HTTPException:
         raise
     except Exception as exc:
-        app_logger.exception("Guest CAD preview failed for %s", safe_name)
+        app_logger.exception(
+            "Guest CAD preview failed for %s",
+            safe_name,
+            extra={"category": "cad_pipeline"},
+        )
         raise HTTPException(status_code=400, detail=f"Failed to parse CAD file: {exc}")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -591,7 +595,10 @@ async def preview_multi_cad(
     except HTTPException:
         raise
     except Exception as exc:
-        app_logger.exception("Multi-file guest CAD preview failed")
+        app_logger.exception(
+            "Multi-file guest CAD preview failed",
+            extra={"category": "cad_pipeline"},
+        )
         raise HTTPException(status_code=400, detail=f"Failed to parse CAD files: {exc}")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
@@ -632,7 +639,10 @@ async def merge_preview_cad(
     except HTTPException:
         raise
     except Exception as exc:
-        app_logger.exception("Merge guest CAD preview failed")
+        app_logger.exception(
+            "Merge guest CAD preview failed",
+            extra={"category": "cad_pipeline"},
+        )
         raise HTTPException(status_code=400, detail=f"Failed to merge CAD files: {exc}")
     finally:
         shutil.rmtree(temp_dir, ignore_errors=True)
