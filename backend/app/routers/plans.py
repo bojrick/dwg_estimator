@@ -667,7 +667,7 @@ def _merge_preview_sync(
     return {
         "name": "Merged CAD Plan",
         "raw_data": cleaned_raw,
-        "full_raw_data": merged_full if target_sheet_id != "all" else None,
+        "full_raw_data": merged_full,
         "summary": summary,
         "sheets": merged_sheets,
         "active_sheet_id": target_sheet_id,
