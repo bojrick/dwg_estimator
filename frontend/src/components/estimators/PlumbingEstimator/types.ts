@@ -12,6 +12,7 @@ export interface PlumbingFixtureItem {
   name: string;
   type: PlumbingFixtureType;
   count: number;
+  coords?: [number, number][];
 }
 
 export interface PlumbingParameters {

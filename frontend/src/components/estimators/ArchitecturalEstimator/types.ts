@@ -1,3 +1,5 @@
+import type { TracedLinearRun } from '../shared/CadEstimatorCanvas';
+
 export type FloorFinishType = 'vitrified_tile' | 'marble' | 'granite' | 'wooden' | 'concrete';
 export type BlockType = 'aac' | 'clay_brick' | 'concrete_block';
 export type OpeningType = 'door' | 'sliding_door' | 'window' | 'ventilator' | 'opening';
@@ -274,6 +276,7 @@ export interface SheetEstimateRecord {
   sunkSlabs?: DetectedSunkSlab[];
   projections?: DetectedProjectionRibbon[];
   staircases?: DetectedStaircaseCore[];
+  tracedRuns?: TracedLinearRun[];
   floorMultiplier?: number;
   lastScanNote?: string;
 }

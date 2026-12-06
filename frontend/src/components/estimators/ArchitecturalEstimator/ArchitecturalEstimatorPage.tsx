@@ -1,4 +1,6 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { SiblingPlanOption } from '../shared/revisionOverlay';
+import { isRasterRawData } from '../shared/rasterCalibration';
 import {
   Save,
   Download,
@@ -13,6 +15,8 @@ import {
   ArrowRight,
   X,
   Crosshair,
+  Scissors,
+  MapPin,
   FileSpreadsheet,
   PackageCheck,
 } from 'lucide-react';
@@ -41,9 +45,34 @@ export function isArchCacheStale(record: any): boolean {
     (Array.isArray(record.openings) && record.openings.length > 0);
   return hasData && (Number(record.inferenceVersion) || 0) < CURRENT_ARCH_INFERENCE_VERSION;
 }
+
+function openingPinColor(type: OpeningType): string {
+  if (type === 'door') return '#fbbf24';
+  if (type === 'sliding_door') return '#34d399';
+  if (type === 'opening') return '#c084fc';
+  return '#38bdf8';
+}
 import { calculateArchTakeoff } from './archMath';
 import { cropRawDataToSheet } from '../../SheetSelectorModal';
-import { CadEstimatorCanvas, WorldBBox } from '../shared/CadEstimatorCanvas';
+import {
+  CadEstimatorCanvas,
+  CadEstimatorCanvasHandle,
+  WorldBBox,
+  TracedLinearRun,
+  drawTracedLinearRuns,
+  toggleCountPin,
+  drawCountPins,
+  computePolygonMetrics,
+  computeNetRoomAreaM2,
+} from '../shared/CadEstimatorCanvas';
+import {
+  exportTakeoffReport,
+  ReportExportPayload,
+  ReportLineItem,
+} from '../shared/reportExport';
+import { TracedRunsChip } from '../shared/TracedRunsChip';
+import { RatePresetBar } from '../shared/RatePresetBar';
+import { mergeRatePresetIntoParams, useAutoApplyDefaultPreset } from '../shared/ratePresets';
 import {
   analyzeCadLayers,
   inferArchitecturalFromCad,
@@ -61,6 +90,9 @@ interface ArchitecturalEstimatorPageProps {
   plan: any;
   rawData: any;
   fullRawData?: any;
+  siblingPlans?: SiblingPlanOption[];
+  onLoadSiblingPlanRaw?: (planId: number) => Promise<any>;
+  onCalibrateScale?: (scaleToM: number, applyAllSheets: boolean) => Promise<void> | void;
   isGuest?: boolean;
   onBack: () => void;
   onSaveEstimate: (estimate: any) => Promise<void>;
@@ -149,6 +181,9 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
   plan,
   rawData,
   fullRawData,
+  siblingPlans,
+  onLoadSiblingPlanRaw,
+  onCalibrateScale,
   onBack,
   onSaveEstimate,
   showToast,
@@ -271,6 +306,10 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
   const [highlightedMark, setHighlightedMark] = useState<string | null>(null);
   const [hoveredOpeningMark, setHoveredOpeningMark] = useState<string | null>(null);
   const [selectedRoomId, setSelectedRoomId] = useState<string | null>(null);
+  const [expandedCutoutRoomId, setExpandedCutoutRoomId] = useState<string | null>(null);
+  const [tracedRuns, setTracedRuns] = useState<TracedLinearRun[]>(
+    () => initialSheetRecord?.tracedRuns || savedState.tracedRuns || []
+  );
   const [isSelectingBox, setIsSelectingBox] = useState(false);
   const [pickTarget, setPickTarget] = useState<
     | null
@@ -280,14 +319,26 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       | 'intWall'
       | 'parapetWall'
       | 'roomPerim'
-      | 'verifyRoomRect'
-      | 'newRoomRect'
+      | 'verifyRoomPoly'
+      | 'newRoomPoly'
+      | 'addRoomCutout'
+      | 'countOpening'
       | 'traceWallBoundary';
       roomId?: string;
+      openingId?: string;
       label: string;
     }
   >(null);
+  const activeCountOpening = useMemo(
+    () =>
+      pickTarget?.kind === 'countOpening' && pickTarget.openingId
+        ? openings.find((o) => o.id === pickTarget.openingId) || null
+        : null,
+    [pickTarget, openings]
+  );
   const [isSaving, setIsSaving] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const canvasRef = useRef<CadEstimatorCanvasHandle | null>(null);
 
   const masterRawData = useMemo(() => fullRawData || rawData || null, [fullRawData, rawData]);
   const buildingStack = useMemo<BuildingStackProfile | null>(
@@ -351,7 +402,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       silent?: boolean,
       forceOverride?: boolean
     ) => {
-      if (!targetRaw) return;
+      if (!targetRaw || isRasterRawData(targetRaw)) return;
       const force = forceOverride !== undefined ? forceOverride : forceFloorPlan;
       const res = inferArchitecturalFromCad(
         targetRaw,
@@ -440,6 +491,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       sunkSlabs,
       projections,
       staircases,
+      tracedRuns,
       floorMultiplier,
       lastScanNote,
     }),
@@ -459,6 +511,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       sunkSlabs,
       projections,
       staircases,
+      tracedRuns,
       floorMultiplier,
       lastScanNote,
     ]
@@ -490,6 +543,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       setSunkSlabs(existing.sunkSlabs || []);
       setProjections(existing.projections || []);
       setStaircases(existing.staircases || []);
+      setTracedRuns(existing.tracedRuns || []);
       setFloorMultiplier(
         existing.floorMultiplier ??
           inferFloorMultiplierForSheet(existing.sheetName, allSheetNames, buildingStack)
@@ -522,6 +576,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       setSunkSlabs(res.sunkSlabs || []);
       setProjections(res.projections || []);
       setStaircases(res.staircases || []);
+      setTracedRuns(existing?.tracedRuns || []);
       const nextSheetName = nextSheet?.name || 'sheet';
       const patched = applyStackHeightsToPatch(
         res.paramPatch,
@@ -652,6 +707,10 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
     }));
   };
 
+  useAutoApplyDefaultPreset('architectural', !hasSavedForInitialSheet, (rates) => {
+    setParams((prev) => mergeRatePresetIntoParams(prev, rates, 'architectural'));
+  });
+
   const handleRoleChange = (layerName: string, newRole: string) => {
     const next = { ...roleOverrides, [layerName]: newRole };
     setRoleOverrides(next);
@@ -681,6 +740,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
           roleOverrides,
           scanBox,
           notes,
+          tracedRuns,
           inferenceVersion: CURRENT_ARCH_INFERENCE_VERSION,
           by_sheet: nextBySheet,
         },
@@ -699,6 +759,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
           roleOverrides,
           scanBox,
           notes,
+          tracedRuns,
           summary,
           by_sheet: nextBySheet,
           versions: nextVersions,
@@ -723,6 +784,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
     if (snap.roleOverrides) setRoleOverrides(snap.roleOverrides);
     setScanBox(snap.scanBox || null);
     setNotes(snap.notes || '');
+    setTracedRuns(snap.tracedRuns || snap.by_sheet?.[snap.active_sheet_id || activeSheetId]?.tracedRuns || []);
     if (snap.by_sheet) setBySheet(snap.by_sheet);
     showToast(`Restored v${ver.versionNumber} (${ver.sheetName || 'sheet'})`);
   };
@@ -882,6 +944,209 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       }_BOQ.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportReport = async (format: 'xlsx' | 'pdf') => {
+    let canvasPng: string | null = null;
+    if (format === 'pdf') {
+      canvasPng = canvasRef.current?.captureCanvasPng() ?? null;
+      if (!canvasPng) {
+        showToast('Switch to Drawing or Split view first to capture the CAD snapshot for PDF export');
+        return;
+      }
+    }
+
+    const lineItems: ReportLineItem[] = [
+      {
+        category: 'Masonry',
+        item: `External masonry (${Math.round(params.extWallThicknessM * 1000)}mm ${params.blockType.toUpperCase()})`,
+        qty: summary.extMasonryVolumeM3,
+        unit: 'm³',
+        rate: params.masonryRatePerM3,
+      },
+      {
+        category: 'Masonry',
+        item: `Internal masonry (${Math.round(params.intWallThicknessM * 1000)}mm ${params.blockType.toUpperCase()})`,
+        qty: summary.intMasonryVolumeM3,
+        unit: 'm³',
+        rate: params.masonryRatePerM3,
+      },
+      ...(summary.parapetMasonryVolumeM3 > 0
+        ? [
+            {
+              category: 'Masonry',
+              item: 'Parapet masonry',
+              qty: summary.parapetMasonryVolumeM3,
+              unit: 'm³',
+              rate: params.parapetMasonryRatePerM3 ?? params.masonryRatePerM3,
+            },
+          ]
+        : []),
+      {
+        category: 'Plaster & Paint',
+        item: `Internal & ceiling plaster (${params.internalPlasterThicknessMm}mm)`,
+        qty: summary.internalPlasterAreaM2,
+        unit: 'm²',
+        rate: params.plasterRatePerM2,
+      },
+      {
+        category: 'Plaster & Paint',
+        item: `External plaster (${params.externalPlasterThicknessMm}mm)`,
+        qty: summary.externalPlasterAreaM2,
+        unit: 'm²',
+        rate: params.plasterRatePerM2,
+      },
+      {
+        category: 'Plaster & Paint',
+        item: 'Wall & ceiling paint',
+        qty: summary.internalPlasterAreaM2 + summary.externalPlasterAreaM2,
+        unit: 'm²',
+        rate: params.paintRatePerM2,
+      },
+      ...summary.flooringBreakdown.map((fb) => ({
+        category: 'Flooring',
+        item: fb.label,
+        qty: fb.areaM2,
+        unit: 'm²',
+        rate: fb.ratePerM2,
+      })),
+      ...(summary.totalSkirtingLengthM > 0
+        ? [
+            {
+              category: 'Flooring',
+              item: 'Floor skirting (100mm matching)',
+              qty: summary.totalSkirtingLengthM,
+              unit: 'm',
+              rate: params.skirtingRatePerM ?? 180,
+            },
+          ]
+        : []),
+      ...(summary.railingLengthM > 0
+        ? [
+            {
+              category: 'Railings',
+              item: 'Glass / SS balustrade railing',
+              qty: summary.railingLengthM,
+              unit: 'm',
+              rate: params.railingRatePerM ?? 3200,
+            },
+          ]
+        : []),
+      ...summary.openingSchedule.map((op) => ({
+        category: 'Openings',
+        item: `${op.mark} (${formatOpeningTypeLabel(op.type)} · ${op.sizeLabel})`,
+        qty: op.count,
+        unit: 'nos',
+        rate: op.unitRate,
+      })),
+      ...summary.ancillarySchedules
+        .filter((a) => a.included && a.amount > 0)
+        .map((a) => ({
+          category: 'Ancillary',
+          item: `${a.label} (${a.qtyLabel})`,
+          qty: 1,
+          unit: 'LS',
+          rate: a.amount,
+        })),
+    ];
+
+    const legendItems = [
+      overlayVisibility.rooms ? { label: 'Rooms', color: '#10b981' } : null,
+      overlayVisibility.walls ? { label: 'Walls', color: '#f59e0b' } : null,
+      overlayVisibility.parapetRailings ? { label: 'Parapet & Rail', color: '#38bdf8' } : null,
+      overlayVisibility.openings ? { label: 'Openings', color: '#60a5fa' } : null,
+      overlayVisibility.columns ? { label: 'Columns', color: '#f43f5e' } : null,
+      overlayVisibility.voids ? { label: 'Cutouts / Voids', color: '#fb7185' } : null,
+      tracedRuns.length > 0 ? { label: 'Traced Linear Runs', color: '#f97316' } : null,
+      openings.some((o) => (o.instances?.length || 0) > 0)
+        ? { label: 'Opening Count Pins', color: '#fbbf24' }
+        : null,
+    ].filter(Boolean) as { label: string; color: string }[];
+
+    const payload: ReportExportPayload = {
+      plan_name: plan?.title || plan?.name || 'Architectural Plan',
+      project_name: plan?.project_name || '',
+      sheet_name: activeSheetName,
+      discipline: 'Architectural',
+      currency: params.currency,
+      notes: notes.trim(),
+      summary_metrics: [
+        { label: 'Flooring Area', value: `${summary.totalFlooringAreaM2.toFixed(1)} m²` },
+        { label: 'Masonry Volume', value: `${summary.totalMasonryVolumeM3.toFixed(1)} m³` },
+        { label: 'Rooms Included', value: String(rooms.filter((r) => r.included !== false).length) },
+        {
+          label: 'Openings',
+          value: `${summary.doorsCount} Doors / ${summary.windowsCount} Windows`,
+        },
+      ],
+      line_items: lineItems,
+      schedules: [
+        {
+          title: 'Door & Window Schedule',
+          headers: ['Mark', 'Type', 'Size', 'Count', 'Total Area (m²)', 'Unit Rate', 'Amount'],
+          rows: summary.openingSchedule.map((op) => [
+            op.mark,
+            formatOpeningTypeLabel(op.type),
+            op.sizeLabel,
+            op.count,
+            Number(op.totalAreaM2.toFixed(2)),
+            op.unitRate,
+            op.amount,
+          ]),
+        },
+      ],
+      material_orders: [
+        {
+          title: 'Material Order Quantities',
+          headers: ['Material', 'Net Qty', 'Order Qty', 'Packaging Unit', 'Est. Cost'],
+          rows: summary.orderQuantities.map((ord) => [
+            ord.item,
+            `${ord.netQuantity} ${ord.netUnit}`,
+            ord.orderQuantity,
+            ord.commercialUnit,
+            ord.estimatedCost,
+          ]),
+        },
+      ],
+      per_sheet_tabs:
+        combinedReport.sheetRows.length > 1
+          ? combinedReport.sheetRows.map((sr) => ({
+              sheet_name: sr.sheetName,
+              line_items: [
+                {
+                  category: 'Masonry',
+                  item: `Masonry (×${sr.floorMultiplier} floors)`,
+                  qty: sr.masonryM3,
+                  unit: 'm³',
+                  rate: params.masonryRatePerM3,
+                },
+                {
+                  category: 'Flooring',
+                  item: `Flooring (×${sr.floorMultiplier} floors)`,
+                  qty: sr.flooringM2,
+                  unit: 'm²',
+                  rate: params.vitrifiedRatePerM2 ?? params.flooringRatePerM2,
+                },
+              ],
+            }))
+          : [],
+      legend_items: legendItems,
+      canvas_png_base64: canvasPng,
+    };
+
+    setIsExporting(true);
+    try {
+      await exportTakeoffReport(
+        format,
+        payload,
+        `${plan?.title || plan?.name || 'architectural'}_${activeSheetName}_BOQ`
+      );
+      showToast(`Exported ${format.toUpperCase()} report`);
+    } catch (err: any) {
+      showToast(err?.message || `Failed to export ${format.toUpperCase()}`);
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   // Visual 9-component overlay on CAD canvas + hover/click highlight emphasis
@@ -1102,6 +1367,23 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
               ctx.lineWidth = emphWidth('rooms', 1.2);
               ctx.stroke();
             }
+
+            if (rm.holes && rm.holes.length > 0) {
+              ctx.beginPath();
+              for (const hole of rm.holes) {
+                if (hole.length < 3) continue;
+                hole.forEach(([hx, hy], idx) => {
+                  const [sx, sy] = worldToScreen(hx, hy);
+                  if (idx === 0) ctx.moveTo(sx, sy);
+                  else ctx.lineTo(sx, sy);
+                });
+                ctx.closePath();
+              }
+              ctx.strokeStyle = isSel ? '#fb7185' : 'rgba(244, 63, 94, 0.75)';
+              ctx.setLineDash([4, 3]);
+              ctx.lineWidth = isSel ? 1.5 : 1.1;
+              ctx.stroke();
+            }
             ctx.restore();
             continue;
           }
@@ -1302,6 +1584,28 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
         }
         ctx.restore();
       }
+
+      if (tracedRuns.length > 0) {
+        drawTracedLinearRuns(ctx, worldToScreen, zoom, tracedRuns);
+      }
+
+      if (pickTarget?.kind === 'countOpening' || overlayVisibility.openings) {
+        for (const op of openings) {
+          if (op.included === false || !op.instances?.length) continue;
+          const isCountActive = pickTarget?.kind === 'countOpening' && pickTarget.openingId === op.id;
+          const isMarkActive =
+            highlightedMark === op.mark || hoveredOpeningMark === op.mark;
+          if (isCountActive || isMarkActive) {
+            drawCountPins(
+              ctx,
+              worldToScreen,
+              op.instances.map((i) => i.center),
+              openingPinColor(op.type),
+              isCountActive
+            );
+          }
+        }
+      }
     },
     [
       rooms,
@@ -1318,9 +1622,11 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       sunkSlabs,
       projections,
       staircases,
+      tracedRuns,
       openings,
       highlightedMark,
       hoveredOpeningMark,
+      pickTarget,
     ]
   );
 
@@ -1469,6 +1775,9 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       currency={params.currency}
       onRestoreVersion={handleRestoreVersion}
       onExportCsv={() => handleExportCsv(takeoffSubTab === 'combined')}
+      onExportXlsx={() => handleExportReport('xlsx')}
+      onExportPdf={() => handleExportReport('pdf')}
+      isExporting={isExporting}
       onSave={handleSave}
       isSaving={isSaving}
       steps={[
@@ -1482,10 +1791,16 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
       isCanvasToolActive={isSelectingBox || Boolean(pickTarget)}
       canvas={
         <CadEstimatorCanvas
+          ref={canvasRef}
           rawData={activeRaw}
+          fullRawData={masterRawData}
           sheets={sheets}
           activeSheetId={activeSheetId}
           onSelectSheetId={handleSelectSheet}
+          siblingPlans={siblingPlans}
+          onLoadSiblingPlanRaw={onLoadSiblingPlanRaw}
+          onCalibrateScale={onCalibrateScale}
+          shareToken={plan?.share_token}
           highlightedLayers={highlightedLayers}
           highlightedMark={highlightedMark}
           layoutBox={scanBox}
@@ -1498,29 +1813,142 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
             runCadInference(activeRaw, bbox, roleOverrides, false);
           }}
           twoPointPickLabel={
-            pickTarget && pickTarget.kind !== 'traceWallBoundary' ? pickTarget.label : null
+            pickTarget && pickTarget.kind === 'roomPerim' ? pickTarget.label : null
           }
+          polygonPickLabel={
+            pickTarget &&
+            (pickTarget.kind === 'verifyRoomPoly' ||
+              pickTarget.kind === 'newRoomPoly' ||
+              pickTarget.kind === 'addRoomCutout')
+              ? pickTarget.label
+              : null
+          }
+          polygonPickVariant={pickTarget?.kind === 'addRoomCutout' ? 'subtract' : 'add'}
+          polylinePickLabel={
+            pickTarget &&
+            (pickTarget.kind === 'extWall' ||
+              pickTarget.kind === 'intWall' ||
+              pickTarget.kind === 'parapetWall')
+              ? pickTarget.label
+              : null
+          }
+          polylinePickColor={
+            pickTarget?.kind === 'extWall'
+              ? '#f59e0b'
+              : pickTarget?.kind === 'intWall'
+                ? '#f97316'
+                : pickTarget?.kind === 'parapetWall'
+                  ? '#38bdf8'
+                  : '#f59e0b'
+          }
+          countPickLabel={activeCountOpening ? pickTarget?.label || null : null}
+          countPickCount={activeCountOpening?.count ?? 0}
+          countPickColor={activeCountOpening ? openingPinColor(activeCountOpening.type) : '#f59e0b'}
+          onCountClickWorld={(wx, wy, hitRadiusWorld) => {
+            if (!activeCountOpening) return;
+            const scaleToM = Number(activeRaw?.scale_to_m) || 1.0;
+            const centers = (activeCountOpening.instances || []).map((i) => i.center);
+            const { action, removedIndex } = toggleCountPin(centers, wx, wy, hitRadiusWorld);
+            setOpenings((prev) =>
+              prev.map((o) => {
+                if (o.id !== activeCountOpening.id) return o;
+                const prevInst = o.instances || [];
+                if (action === 'removed' && removedIndex !== undefined) {
+                  const nextInst = prevInst.filter((_, idx) => idx !== removedIndex);
+                  return {
+                    ...o,
+                    instances: nextInst.length > 0 ? nextInst : undefined,
+                    count: Math.max(0, o.count - 1),
+                  };
+                }
+                const half = (o.widthM || 0.9) / (2 * scaleToM);
+                const newInst = {
+                  center: [wx, wy] as [number, number],
+                  bbox: {
+                    min_x: wx - half,
+                    min_y: wy - half,
+                    max_x: wx + half,
+                    max_y: wy + half,
+                  },
+                  widthM: o.widthM || 0.9,
+                  tag: o.mark,
+                };
+                return {
+                  ...o,
+                  instances: [...prevInst, newInst],
+                  count: o.count + 1,
+                };
+              })
+            );
+          }}
+          onCountUndo={() => {
+            if (!activeCountOpening) return;
+            setOpenings((prev) =>
+              prev.map((o) => {
+                if (o.id !== activeCountOpening.id) return o;
+                const prevInst = o.instances || [];
+                if (prevInst.length === 0) return o;
+                const nextInst = prevInst.slice(0, -1);
+                return {
+                  ...o,
+                  instances: nextInst.length > 0 ? nextInst : undefined,
+                  count: Math.max(0, o.count - 1),
+                };
+              })
+            );
+          }}
           singlePointPickLabel={
             pickTarget && pickTarget.kind === 'traceWallBoundary' ? pickTarget.label : null
           }
-          twoPointPickIsRect={
-            pickTarget?.kind === 'verifyRoomRect' || pickTarget?.kind === 'newRoomRect'
-          }
-          onTwoPointPicked={(distM, p1, p2) => {
+          onPolylinePicked={({ points, totalLengthM }) => {
             if (!pickTarget) return;
-            const scaleToM = Number(activeRaw?.scale_to_m) || 1.0;
-            const wM = Math.round(Math.abs(p2[0] - p1[0]) * scaleToM * 100) / 100;
-            const hM = Math.round(Math.abs(p2[1] - p1[1]) * scaleToM * 100) / 100;
-            const rectBbox: WorldBBox = {
-              min_x: Math.min(p1[0], p2[0]),
-              min_y: Math.min(p1[1], p2[1]),
-              max_x: Math.max(p1[0], p2[0]),
-              max_y: Math.max(p1[1], p2[1]),
+            if (points.length < 2 || totalLengthM < 0.05) {
+              showToast('Traced run must be at least 0.05 m — undo or add another corner');
+              return false;
+            }
+            const addedM = Math.round(totalLengthM * 10) / 10;
+            const color =
+              pickTarget.kind === 'extWall'
+                ? '#f59e0b'
+                : pickTarget.kind === 'intWall'
+                  ? '#f97316'
+                  : '#38bdf8';
+            const newRun: TracedLinearRun = {
+              id: `run_${Date.now()}`,
+              category: pickTarget.kind,
+              points,
+              lengthM: addedM,
+              color,
             };
+            setTracedRuns((prev) => [...prev, newRun]);
+            if (pickTarget.kind === 'extWall') {
+              updateParam('extWallLengthM', Math.round((params.extWallLengthM + addedM) * 10) / 10);
+              showToast(`Added ${addedM.toFixed(1)} m external wall run (${points.length - 1} segs)`);
+            } else if (pickTarget.kind === 'intWall') {
+              updateParam('intWallLengthM', Math.round((params.intWallLengthM + addedM) * 10) / 10);
+              showToast(`Added ${addedM.toFixed(1)} m internal wall run (${points.length - 1} segs)`);
+            } else if (pickTarget.kind === 'parapetWall') {
+              updateParam(
+                'parapetWallLengthM',
+                Math.round(((params.parapetWallLengthM || 0) + addedM) * 10) / 10
+              );
+              showToast(`Added ${addedM.toFixed(1)} m parapet wall run (${points.length - 1} segs)`);
+            }
+            setPickTarget(null);
+          }}
+          onPolygonPicked={({ points, areaM2, perimeterM, bbox }) => {
+            if (!pickTarget) return;
+            if (points.length < 3 || areaM2 < 0.05) {
+              showToast('Polygon area must be at least 0.05 m² — undo or add more corners');
+              return false;
+            }
+            const scaleToM = Number(activeRaw?.scale_to_m) || 1.0;
+            const roundedArea = Math.round(areaM2 * 100) / 100;
+            const roundedPerim = Math.round(perimeterM * 100) / 100;
+            const wM = Math.round(Math.abs(bbox.max_x - bbox.min_x) * scaleToM * 100) / 100;
+            const hM = Math.round(Math.abs(bbox.max_y - bbox.min_y) * scaleToM * 100) / 100;
 
-            if (pickTarget.kind === 'verifyRoomRect' && pickTarget.roomId) {
-              const area = Math.round(wM * hM * 100) / 100;
-              const perim = Math.round(2 * (wM + hM) * 100) / 100;
+            if (pickTarget.kind === 'verifyRoomPoly' && pickTarget.roomId) {
               setRooms((prev) =>
                 prev.map((r) =>
                   r.id === pickTarget.roomId
@@ -1528,51 +1956,75 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                       ...r,
                       widthM: wM,
                       lengthM: hM,
-                      areaM2: area > 0.2 ? area : r.areaM2,
-                      perimeterM: perim > 0.5 ? perim : r.perimeterM,
+                      areaM2: roundedArea,
+                      perimeterM: roundedPerim,
+                      boundaryPolygon: points,
+                      holes: undefined,
                       derivationMethod: 'user_picked',
-                      dimensionText: `CAD Picked (${wM.toFixed(2)}m × ${hM.toFixed(2)}m)`,
+                      dimensionText: `CAD Polygon (${points.length} pts)`,
                       isVerified: true,
                       included: true,
-                      bbox: rectBbox,
+                      bbox,
                     }
                     : r
                 )
               );
-              showToast(`Verified room: ${wM.toFixed(2)}m × ${hM.toFixed(2)}m = ${area.toFixed(2)} m²`);
-            } else if (pickTarget.kind === 'newRoomRect') {
-              const area = Math.round(wM * hM * 100) / 100;
-              const perim = Math.round(2 * (wM + hM) * 100) / 100;
+              showToast(
+                `Verified room polygon (${points.length} pts): ${roundedArea.toFixed(2)} m² · P: ${roundedPerim.toFixed(1)} m`
+              );
+            } else if (pickTarget.kind === 'newRoomPoly') {
               const newRm: RoomDefinition = {
                 id: `rm_pick_${Date.now()}`,
                 name: `Room ${rooms.length + 1}`,
                 widthM: wM,
                 lengthM: hM,
-                areaM2: area,
-                perimeterM: perim,
+                areaM2: roundedArea,
+                perimeterM: roundedPerim,
+                boundaryPolygon: points,
                 floorFinish: 'vitrified_tile',
                 included: true,
                 derivationMethod: 'user_picked',
-                dimensionText: `CAD Picked (${wM.toFixed(2)}m × ${hM.toFixed(2)}m)`,
+                dimensionText: `CAD Polygon (${points.length} pts)`,
                 isVerified: true,
-                bbox: rectBbox,
+                bbox,
               };
               setRooms((prev) => [...prev, newRm]);
               setSelectedRoomId(newRm.id);
-              showToast(`Added room from CAD: ${area.toFixed(2)} m²`);
-            } else if (pickTarget.kind === 'extWall') {
-              updateParam('extWallLengthM', Math.round((params.extWallLengthM + distM) * 10) / 10);
-              showToast(`Added ${distM.toFixed(2)} m to external wall length`);
-            } else if (pickTarget.kind === 'intWall') {
-              updateParam('intWallLengthM', Math.round((params.intWallLengthM + distM) * 10) / 10);
-              showToast(`Added ${distM.toFixed(2)} m to internal wall length`);
-            } else if (pickTarget.kind === 'parapetWall') {
-              updateParam(
-                'parapetWallLengthM',
-                Math.round(((params.parapetWallLengthM || 0) + distM) * 10) / 10
+              showToast(`Added room polygon (${points.length} pts): ${roundedArea.toFixed(2)} m²`);
+            } else if (pickTarget.kind === 'addRoomCutout' && pickTarget.roomId) {
+              const targetRm = rooms.find((r) => r.id === pickTarget.roomId);
+              const cx = points.reduce((s, p) => s + p[0], 0) / points.length;
+              const cy = points.reduce((s, p) => s + p[1], 0) / points.length;
+              const isOutsideBbox = Boolean(
+                targetRm?.bbox &&
+                  (cx < targetRm.bbox.min_x ||
+                    cx > targetRm.bbox.max_x ||
+                    cy < targetRm.bbox.min_y ||
+                    cy > targetRm.bbox.max_y)
               );
-              showToast(`Added ${distM.toFixed(2)} m to parapet wall length`);
-            } else if (pickTarget.kind === 'roomPerim' && pickTarget.roomId) {
+              setRooms((prev) =>
+                prev.map((r) => {
+                  if (r.id !== pickTarget.roomId) return r;
+                  const nextHoles = [...(r.holes || []), points];
+                  const nextArea = Math.max(0, Math.round((r.areaM2 - areaM2) * 100) / 100);
+                  return { ...r, holes: nextHoles, areaM2: nextArea };
+                })
+              );
+              if (isOutsideBbox) {
+                showToast(
+                  `Added -${roundedArea.toFixed(2)} m² cutout to "${targetRm?.name || 'room'}" (warning: cutout center is outside room bounds)`
+                );
+              } else {
+                showToast(
+                  `Subtracted ${roundedArea.toFixed(2)} m² cutout from "${targetRm?.name || 'room'}"`
+                );
+              }
+            }
+            setPickTarget(null);
+          }}
+          onTwoPointPicked={(distM) => {
+            if (!pickTarget) return;
+            if (pickTarget.kind === 'roomPerim' && pickTarget.roomId) {
               setRooms((prev) =>
                 prev.map((r) =>
                   r.id === pickTarget.roomId
@@ -1596,6 +2048,11 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
         <>
           {step === 'scope' && (
             <>
+              {isRasterRawData(activeRaw) && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200">
+                  Raster blueprint — calibrate scale on the drawing above, then use Polygon Area, Cutout, Polyline, or Count Pins to digitize quantities.
+                </div>
+              )}
               <div className="p-3.5 rounded-xl bg-zinc-900/70 border border-white/[0.08] space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                   <div className="min-w-0">
@@ -2035,15 +2492,15 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                     <button
                       onClick={() =>
                         setPickTarget({
-                          kind: 'newRoomRect',
-                          label: 'Click 2 opposite room corners on CAD (OSNAP) to add room',
+                          kind: 'newRoomPoly',
+                          label: 'Click 3+ room corners on CAD (OSNAP) to add room',
                         })
                       }
                       className="inline-flex items-center gap-1 min-h-[38px] sm:min-h-0 px-2.5 py-1.5 rounded-lg text-xs font-medium bg-zinc-800 hover:bg-zinc-700 text-zinc-200 border border-white/[0.08]"
-                      title="Pick 2 corners for rectangular room"
+                      title="Trace 3+ room corners with OSNAP"
                     >
                       <Crosshair className="w-3.5 h-3.5" />
-                      <span>2-Point box</span>
+                      <span>Polygon area</span>
                     </button>
                     <button
                       onClick={() =>
@@ -2187,7 +2644,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                               />
                             </div>
 
-                            <div className="flex items-center gap-1.5 shrink-0 ml-auto">
+                            <div className="flex items-center flex-wrap justify-end gap-1.5 shrink-0 ml-auto">
                               <button
                                 type="button"
                                 title="Click inside room on CAD to trace surrounding walls/parapets"
@@ -2206,19 +2663,35 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                               </button>
                               <button
                                 type="button"
-                                title="Verify / Measure exact room corners on CAD (OSNAP)"
+                                title="Verify / measure exact room polygon on CAD (OSNAP)"
                                 onClick={(e) => {
                                   e.stopPropagation();
                                   setPickTarget({
-                                    kind: 'verifyRoomRect',
+                                    kind: 'verifyRoomPoly',
                                     roomId: rm.id,
-                                    label: `Click 2 opposite corners of "${rm.name}" on CAD`,
+                                    label: `Click 3+ corners of "${rm.name}" on CAD (OSNAP)`,
                                   });
                                 }}
                                 className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 sm:px-2 py-1 rounded bg-zinc-800 hover:bg-amber-400 hover:text-zinc-950 text-zinc-200 text-[11px] font-medium transition-colors"
                               >
                                 <Crosshair className="w-3 h-3" />
-                                <span>2-pt box</span>
+                                <span>Polygon</span>
+                              </button>
+                              <button
+                                type="button"
+                                title="Subtract cutout (shaft, stairwell, column, island) from room area"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  setPickTarget({
+                                    kind: 'addRoomCutout',
+                                    roomId: rm.id,
+                                    label: `Trace 3+ cutout corners inside "${rm.name}" (OSNAP)`,
+                                  });
+                                }}
+                                className="inline-flex items-center gap-1 min-h-[36px] sm:min-h-0 px-2.5 sm:px-2 py-1 rounded bg-zinc-800 hover:bg-rose-500 hover:text-white text-zinc-200 text-[11px] font-medium transition-colors"
+                              >
+                                <Scissors className="w-3 h-3" />
+                                <span>Cutout</span>
                               </button>
                               <button
                                 onClick={(e) => {
@@ -2232,26 +2705,117 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                             </div>
                           </div>
 
-                          <div className="flex items-center gap-1.5 flex-wrap pl-6">
-                            {rm.boundaryPolygon && rm.boundaryPolygon.length > 2 && (
-                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-300 border border-zinc-700/80">
-                                {rm.boundaryPolygon.length}-pt poly
-                              </span>
-                            )}
-                            {Boolean(rm.parapetLengthM && rm.parapetLengthM > 0) && (
-                              <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-300 border border-zinc-700/80">
-                                Parapet {rm.parapetLengthM!.toFixed(1)}m
-                              </span>
-                            )}
-                            <span
-                              className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${rm.isVerified
-                                ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
-                                : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
-                                }`}
-                            >
-                              {rm.dimensionText || (rm.isVerified ? 'Verified' : 'Verify on CAD')}
-                            </span>
-                          </div>
+                          {(() => {
+                            const scaleToM = Number(activeRaw?.scale_to_m) || 1.0;
+                            const holes = rm.holes || [];
+                            const holeAreas = holes.map((h) => computePolygonMetrics(h, scaleToM).areaM2);
+                            const totalCutoutArea = holeAreas.reduce((a, b) => a + b, 0);
+                            const isCutoutExpanded = expandedCutoutRoomId === rm.id;
+                            return (
+                              <>
+                                <div className="flex items-center gap-1.5 flex-wrap pl-6">
+                                  {rm.boundaryPolygon && rm.boundaryPolygon.length > 2 && (
+                                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-300 border border-zinc-700/80">
+                                      {rm.boundaryPolygon.length}-pt poly
+                                    </span>
+                                  )}
+                                  {Boolean(rm.parapetLengthM && rm.parapetLengthM > 0) && (
+                                    <span className="text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-300 border border-zinc-700/80">
+                                      Parapet {rm.parapetLengthM!.toFixed(1)}m
+                                    </span>
+                                  )}
+                                  {holes.length > 0 && (
+                                    <button
+                                      type="button"
+                                      onClick={(e) => {
+                                        e.stopPropagation();
+                                        setExpandedCutoutRoomId((prev) => (prev === rm.id ? null : rm.id));
+                                      }}
+                                      className="text-[10px] font-mono px-2 py-1 sm:px-1.5 sm:py-0.5 rounded bg-rose-500/15 hover:bg-rose-500/25 text-rose-300 border border-rose-500/30 transition-colors tabular-nums"
+                                      title="Click to inspect or remove cutouts"
+                                    >
+                                      {holes.length} {holes.length === 1 ? 'cutout' : 'cutouts'} · -{totalCutoutArea.toFixed(2)} m²
+                                    </button>
+                                  )}
+                                  <span
+                                    className={`text-[10px] font-mono px-1.5 py-0.5 rounded border ${rm.isVerified
+                                      ? 'bg-emerald-500/10 text-emerald-300 border-emerald-500/30'
+                                      : 'bg-amber-500/15 text-amber-300 border-amber-500/30'
+                                      }`}
+                                  >
+                                    {rm.dimensionText || (rm.isVerified ? 'Verified' : 'Verify on CAD')}
+                                  </span>
+                                </div>
+
+                                {isCutoutExpanded && holes.length > 0 && (
+                                  <div
+                                    className="pl-6 pt-1 space-y-1"
+                                    onClick={(e) => e.stopPropagation()}
+                                  >
+                                    {holes.map((_, idx) => {
+                                      const removedArea = holeAreas[idx];
+                                      return (
+                                        <div
+                                          key={idx}
+                                          className="flex items-center justify-between gap-2 px-2 py-1 rounded bg-zinc-950/90 border border-rose-500/20 text-[11px] font-mono text-zinc-300 tabular-nums"
+                                        >
+                                          <span>
+                                            Cutout {idx + 1} · -{removedArea.toFixed(2)} m²
+                                          </span>
+                                          <button
+                                            type="button"
+                                            title="Remove cutout and restore room area"
+                                            onClick={(e) => {
+                                              e.stopPropagation();
+                                              const remaining = holes.filter((_, i) => i !== idx);
+                                              let nextArea: number;
+                                              if (rm.boundaryPolygon && rm.boundaryPolygon.length >= 3) {
+                                                const gross = computePolygonMetrics(
+                                                  rm.boundaryPolygon,
+                                                  scaleToM
+                                                ).areaM2;
+                                                nextArea =
+                                                  Math.round(
+                                                    computeNetRoomAreaM2(gross, remaining, scaleToM) *
+                                                      100
+                                                  ) / 100;
+                                              } else {
+                                                nextArea =
+                                                  Math.round((rm.areaM2 + removedArea) * 100) / 100;
+                                              }
+                                              setRooms((prev) =>
+                                                prev.map((r) =>
+                                                  r.id === rm.id
+                                                    ? {
+                                                        ...r,
+                                                        holes:
+                                                          remaining.length > 0
+                                                            ? remaining
+                                                            : undefined,
+                                                        areaM2: nextArea,
+                                                      }
+                                                    : r
+                                                )
+                                              );
+                                              if (remaining.length === 0) {
+                                                setExpandedCutoutRoomId(null);
+                                              }
+                                              showToast(
+                                                `Removed cutout ${idx + 1} (+${removedArea.toFixed(2)} m² restored)`
+                                              );
+                                            }}
+                                            className="min-w-[32px] min-h-[32px] sm:min-w-0 sm:min-h-0 p-1 text-zinc-400 hover:text-rose-400 inline-flex items-center justify-center rounded"
+                                          >
+                                            <X className="w-3 h-3" />
+                                          </button>
+                                        </div>
+                                      );
+                                    })}
+                                  </div>
+                                )}
+                              </>
+                            );
+                          })()}
                         </div>
 
                         <div
@@ -2486,6 +3050,27 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                               {(op.widthM * op.heightM * op.count).toFixed(1)}m²
                             </span>
                             <button
+                              type="button"
+                              title="Click on CAD to count opening pins"
+                              onClick={(e) => {
+                                e.stopPropagation();
+                                setHighlightedMark(op.mark);
+                                setPickTarget({
+                                  kind: 'countOpening',
+                                  openingId: op.id,
+                                  label: `Click on CAD to count "${op.mark}" (${op.type})`,
+                                });
+                              }}
+                              className={`min-h-[36px] sm:min-h-0 px-2 py-1 rounded inline-flex items-center gap-1 text-[11px] font-medium transition-colors ${
+                                pickTarget?.kind === 'countOpening' && pickTarget.openingId === op.id
+                                  ? 'bg-amber-400 text-zinc-950'
+                                  : 'bg-zinc-800 hover:bg-amber-400 hover:text-zinc-950 text-zinc-200'
+                              }`}
+                            >
+                              <MapPin className="w-3 h-3" />
+                              <span>Count</span>
+                            </button>
+                            <button
                               onClick={() =>
                                 setOpenings((prev) => prev.filter((o) => o.id !== op.id))
                               }
@@ -2495,6 +3080,45 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                             </button>
                           </div>
                         </div>
+                        {op.instances && op.instances.length > 0 && (
+                          <div className="mt-1.5 flex items-center gap-1.5">
+                            <span
+                              className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-300 border border-white/[0.08] tabular-nums"
+                              title="CAD opening pins"
+                            >
+                              <span
+                                className="w-2 h-2 rounded-full"
+                                style={{ backgroundColor: openingPinColor(op.type) }}
+                              />
+                              <span>
+                                {op.instances.length} {op.instances.length === 1 ? 'pin' : 'pins'}
+                              </span>
+                              <button
+                                type="button"
+                                title="Clear pins and subtract from count"
+                                onClick={(e) => {
+                                  e.stopPropagation();
+                                  const pinCount = op.instances?.length || 0;
+                                  setOpenings((prev) =>
+                                    prev.map((o) =>
+                                      o.id === op.id
+                                        ? {
+                                            ...o,
+                                            instances: undefined,
+                                            count: Math.max(0, o.count - pinCount),
+                                          }
+                                        : o
+                                    )
+                                  );
+                                  showToast(`Cleared ${pinCount} pin(s) from ${op.mark}`);
+                                }}
+                                className="min-w-[24px] min-h-[24px] sm:min-w-0 sm:min-h-0 ml-0.5 text-zinc-400 hover:text-rose-400 inline-flex items-center justify-center"
+                              >
+                                <X className="w-3 h-3" />
+                              </button>
+                            </span>
+                          </div>
+                        )}
                       </div>
                     );
                   })}
@@ -2505,6 +3129,14 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
 
           {step === 'specs' && (
             <div className="space-y-4 text-xs tabular-nums">
+              <RatePresetBar
+                discipline="architectural"
+                currentParams={params}
+                onApplyRates={(rates) =>
+                  setParams((prev) => mergeRatePresetIntoParams(prev, rates, 'architectural'))
+                }
+                showToast={showToast}
+              />
               <div className="p-3.5 rounded-xl bg-zinc-900/60 border border-white/[0.08] space-y-3">
                 <div className="flex flex-wrap items-center justify-between gap-2">
                   <h3 className="font-medium text-zinc-200">
@@ -2554,7 +3186,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                       <option value="concrete_block">Solid concrete block</option>
                     </select>
                   </label>
-                  <label className="space-y-1">
+                  <div className="space-y-1">
                     <span className="text-zinc-400">External wall length (m)</span>
                     <div className="flex gap-1">
                       <input
@@ -2571,17 +3203,31 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                         onClick={() =>
                           setPickTarget({
                             kind: 'extWall',
-                            label: 'Click 2 points on CAD to add external wall segment',
+                            label: 'Trace external wall corners on CAD (OSNAP)',
                           })
                         }
-                        className="px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
-                        title="Measure & add from CAD"
+                        className="min-w-[34px] px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center"
+                        title="Trace multi-segment external wall on CAD"
                       >
                         <Ruler className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                  </label>
-                  <label className="space-y-1">
+                    <TracedRunsChip
+                      runs={tracedRuns.filter((r) => r.category === 'extWall')}
+                      color="#f59e0b"
+                      onDeleteRun={(runId) => {
+                        const target = tracedRuns.find((r) => r.id === runId);
+                        if (!target) return;
+                        setTracedRuns((prev) => prev.filter((r) => r.id !== runId));
+                        updateParam(
+                          'extWallLengthM',
+                          Math.max(0, Math.round((params.extWallLengthM - target.lengthM) * 10) / 10)
+                        );
+                        showToast(`Removed external wall run (-${target.lengthM.toFixed(1)} m)`);
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
                     <span className="text-zinc-400">Internal wall length (m)</span>
                     <div className="flex gap-1">
                       <input
@@ -2598,16 +3244,30 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                         onClick={() =>
                           setPickTarget({
                             kind: 'intWall',
-                            label: 'Click 2 points on CAD to add internal wall segment',
+                            label: 'Trace internal wall corners on CAD (OSNAP)',
                           })
                         }
-                        className="px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
-                        title="Measure & add from CAD"
+                        className="min-w-[34px] px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center"
+                        title="Trace multi-segment internal wall on CAD"
                       >
                         <Ruler className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                  </label>
+                    <TracedRunsChip
+                      runs={tracedRuns.filter((r) => r.category === 'intWall')}
+                      color="#f97316"
+                      onDeleteRun={(runId) => {
+                        const target = tracedRuns.find((r) => r.id === runId);
+                        if (!target) return;
+                        setTracedRuns((prev) => prev.filter((r) => r.id !== runId));
+                        updateParam(
+                          'intWallLengthM',
+                          Math.max(0, Math.round((params.intWallLengthM - target.lengthM) * 10) / 10)
+                        );
+                        showToast(`Removed internal wall run (-${target.lengthM.toFixed(1)} m)`);
+                      }}
+                    />
+                  </div>
                   <label className="space-y-1">
                     <span className="text-zinc-400">Ext wall thickness (m)</span>
                     <input
@@ -2632,7 +3292,7 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                       className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
                     />
                   </label>
-                  <label className="space-y-1">
+                  <div className="space-y-1">
                     <span className="text-zinc-400">Parapet wall length (m)</span>
                     <div className="flex gap-1">
                       <input
@@ -2649,16 +3309,33 @@ export const ArchitecturalEstimatorPage: React.FC<ArchitecturalEstimatorPageProp
                         onClick={() =>
                           setPickTarget({
                             kind: 'parapetWall',
-                            label: 'Click 2 points on CAD to add parapet wall segment',
+                            label: 'Trace parapet wall corners on CAD (OSNAP)',
                           })
                         }
-                        className="px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
-                        title="Measure & add parapet from CAD"
+                        className="min-w-[34px] px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center"
+                        title="Trace multi-segment parapet on CAD"
                       >
                         <Ruler className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                  </label>
+                    <TracedRunsChip
+                      runs={tracedRuns.filter((r) => r.category === 'parapetWall')}
+                      color="#38bdf8"
+                      onDeleteRun={(runId) => {
+                        const target = tracedRuns.find((r) => r.id === runId);
+                        if (!target) return;
+                        setTracedRuns((prev) => prev.filter((r) => r.id !== runId));
+                        updateParam(
+                          'parapetWallLengthM',
+                          Math.max(
+                            0,
+                            Math.round(((params.parapetWallLengthM || 0) - target.lengthM) * 10) / 10
+                          )
+                        );
+                        showToast(`Removed parapet wall run (-${target.lengthM.toFixed(1)} m)`);
+                      }}
+                    />
+                  </div>
                   <label className="space-y-1">
                     <span className="text-zinc-400">Parapet height (m)</span>
                     <input

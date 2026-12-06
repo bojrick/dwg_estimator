@@ -64,7 +64,7 @@ export const UploadPlanModal: React.FC<UploadPlanModalProps> = ({
               <span className="truncate">Upload CAD drawing to vault</span>
             </h3>
             <p className="text-[11px] text-zinc-400 mt-0.5">
-              Organize by project and discipline; multi-sheet DWGs auto-clean to match your view
+              Upload CAD drawings (.DWG/.DXF) or blueprints (.PDF/.PNG/.JPG) organized by project &amp; discipline
             </p>
           </div>
           <button
@@ -77,11 +77,11 @@ export const UploadPlanModal: React.FC<UploadPlanModalProps> = ({
         </div>
 
         <form onSubmit={onSubmit} className="space-y-3.5">
-          {/* 1. DWG / DXF Input */}
+          {/* 1. DWG / DXF / PDF / Image Input */}
           <div>
             <div className="flex items-center justify-between gap-2 mb-1.5">
               <label className="block text-xs font-medium text-zinc-200">
-                1. CAD drawing file(s) (.DWG or .DXF)
+                1. Drawing or blueprint file (.DWG, .DXF, .PDF, .PNG, .JPG)
               </label>
               {uploadDwgFiles.length > 1 && (
                 <span className="text-[10px] font-medium text-amber-400">
@@ -95,13 +95,13 @@ export const UploadPlanModal: React.FC<UploadPlanModalProps> = ({
                 <div className="min-w-0">
                   <div className="text-xs font-medium text-zinc-100 truncate">
                     {uploadDwgFiles.length === 0
-                      ? 'Choose one or multiple .DWG / .DXF files'
-                      : `${uploadDwgFiles.length} CAD file${uploadDwgFiles.length > 1 ? 's' : ''} selected`}
+                      ? 'Choose .DWG, .DXF, .PDF, .PNG, or .JPG file(s)'
+                      : `${uploadDwgFiles.length} file${uploadDwgFiles.length > 1 ? 's' : ''} selected`}
                   </div>
                   <div className="text-[10px] text-zinc-400">
                     {uploadDwgFiles.length > 1
-                      ? 'All selected drawings will be merged into a single multi-sheet plan'
-                      : 'Select multiple DWGs to merge all floor plans into one master sheet list'}
+                      ? 'Selected CAD drawings will be merged into a single multi-sheet plan'
+                      : 'Multi-page PDFs split into selectable sheets with 2-pt scale calibration'}
                   </div>
                 </div>
               </div>
@@ -110,7 +110,7 @@ export const UploadPlanModal: React.FC<UploadPlanModalProps> = ({
               </span>
               <input
                 type="file"
-                accept=".dwg,.dxf"
+                accept=".dwg,.dxf,.pdf,.png,.jpg,.jpeg"
                 multiple
                 disabled={uploading}
                 onChange={(e) => onSelectDwgFiles(e.target.files)}

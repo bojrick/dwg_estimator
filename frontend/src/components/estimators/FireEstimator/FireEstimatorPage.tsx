@@ -1,4 +1,6 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { SiblingPlanOption } from '../shared/revisionOverlay';
+import { isRasterRawData } from '../shared/rasterCalibration';
 import {
   Save,
   Plus,
@@ -11,6 +13,7 @@ import {
   AlertTriangle,
   ArrowRight,
   X,
+  MapPin,
 } from 'lucide-react';
 import {
   FireProtectionParameters,
@@ -20,7 +23,19 @@ import {
 } from './types';
 import { calculateFireTakeoff } from './fireMath';
 import { cropRawDataToSheet } from '../../SheetSelectorModal';
-import { CadEstimatorCanvas, WorldBBox } from '../shared/CadEstimatorCanvas';
+import {
+  CadEstimatorCanvas,
+  CadEstimatorCanvasHandle,
+  WorldBBox,
+  TracedLinearRun,
+  drawTracedLinearRuns,
+  toggleCountPin,
+  drawCountPins,
+} from '../shared/CadEstimatorCanvas';
+import { exportTakeoffReport, ReportExportPayload } from '../shared/reportExport';
+import { TracedRunsChip } from '../shared/TracedRunsChip';
+import { RatePresetBar } from '../shared/RatePresetBar';
+import { mergeRatePresetIntoParams, useAutoApplyDefaultPreset } from '../shared/ratePresets';
 import {
   analyzeCadLayers,
   inferFireFromCad,
@@ -32,6 +47,9 @@ interface FireEstimatorPageProps {
   plan: any;
   rawData: any;
   fullRawData?: any;
+  siblingPlans?: SiblingPlanOption[];
+  onLoadSiblingPlanRaw?: (planId: number) => Promise<any>;
+  onCalibrateScale?: (scaleToM: number, applyAllSheets: boolean) => Promise<void> | void;
   isGuest?: boolean;
   onBack: () => void;
   onSaveEstimate: (estimate: any) => Promise<void>;
@@ -71,6 +89,9 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
   plan,
   rawData,
   fullRawData,
+  siblingPlans,
+  onLoadSiblingPlanRaw,
+  onCalibrateScale,
   onBack,
   onSaveEstimate,
   showToast,
@@ -109,10 +130,16 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
 
   const [highlightedLayers, setHighlightedLayers] = useState<string[]>([]);
   const [isSelectingBox, setIsSelectingBox] = useState(false);
+  const [countTargetId, setCountTargetId] = useState<string | null>(null);
+  const [tracedRuns, setTracedRuns] = useState<TracedLinearRun[]>(
+    () => savedState.by_sheet?.[activeSheetId]?.tracedRuns || savedState.tracedRuns || []
+  );
   const [pickPipeField, setPickPipeField] = useState<
     null | { field: 'riserPipeLengthM' | 'branchPipeLengthM'; label: string }
   >(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const canvasRef = useRef<CadEstimatorCanvasHandle | null>(null);
 
   const masterRawData = useMemo(() => fullRawData || rawData || null, [fullRawData, rawData]);
   const activeSheet = useMemo(
@@ -141,6 +168,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
         roleOverrides,
         scanBox,
         measurementMode,
+        tracedRuns,
         notes,
         summary,
         updatedAt: new Date().toISOString(),
@@ -154,9 +182,11 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
       setRoleOverrides(target.roleOverrides || {});
       setScanBox(target.scanBox || null);
       setMeasurementMode(target.measurementMode || 'measured');
+      setTracedRuns(target.tracedRuns || []);
       setNotes(target.notes || '');
     } else {
       setScanBox(null);
+      setTracedRuns([]);
       const nextSheet = sheets.find((s) => s.id === newSheetId);
       const nextRaw =
         !masterRawData || !nextSheet || newSheetId === 'all'
@@ -181,7 +211,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
 
   const runCadInference = useCallback(
     (boxOverride?: WorldBBox | null, overridesOverride?: Record<string, string>, silent?: boolean) => {
-      if (!activeRaw) return;
+      if (!activeRaw || isRasterRawData(activeRaw)) return;
       const res = inferFireFromCad(
         activeRaw,
         boxOverride !== undefined ? boxOverride : scanBox,
@@ -204,6 +234,17 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
     }
   }, [hasSavedEstimate, activeRaw]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const activeCountItem = useMemo(
+    () => (countTargetId ? items.find((i) => i.id === countTargetId) || null : null),
+    [countTargetId, items]
+  );
+
+  const firePinColor = (type: FireItemType): string => {
+    if (type === 'sprinkler') return '#ef4444';
+    if (type === 'hose_reel' || type === 'landing_valve') return '#fb7185';
+    return '#f59e0b';
+  };
+
   const summary = useMemo(() => calculateFireTakeoff(params, items), [params, items]);
 
   const updateParam = <K extends keyof FireProtectionParameters>(
@@ -212,6 +253,10 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
   ) => {
     setParams((prev) => ({ ...prev, [key]: val }));
   };
+
+  useAutoApplyDefaultPreset('fire', !hasSavedEstimate, (rates) => {
+    setParams((prev) => mergeRatePresetIntoParams(prev, rates, 'fire'));
+  });
 
   const handleHazardChange = (hc: HazardClass) => {
     const cov = hc === 'light' ? 18 : hc === 'ordinary' ? 12 : 9;
@@ -237,6 +282,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
           roleOverrides,
           scanBox,
           measurementMode,
+          tracedRuns,
           notes,
           summary,
           updatedAt: new Date().toISOString(),
@@ -258,6 +304,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
           roleOverrides,
           scanBox,
           measurementMode,
+          tracedRuns,
           notes,
           summary,
         },
@@ -276,6 +323,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
           roleOverrides,
           scanBox,
           measurementMode,
+          tracedRuns,
           summary,
           by_sheet: updatedBySheet,
           versions: nextVersions,
@@ -298,6 +346,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
     if (snap.items) setItems(snap.items);
     if (snap.roleOverrides) setRoleOverrides(snap.roleOverrides);
     setScanBox(snap.scanBox || null);
+    setTracedRuns(snap.tracedRuns || []);
     setNotes(snap.notes || '');
     showToast(`Restored v${v.versionNumber} (${v.sheetName})`);
   };
@@ -382,6 +431,72 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
     URL.revokeObjectURL(url);
   };
 
+  const handleExportReport = async (format: 'xlsx' | 'pdf') => {
+    let canvasPng: string | null = null;
+    if (format === 'pdf') {
+      canvasPng = canvasRef.current?.captureCanvasPng() ?? null;
+      if (!canvasPng) {
+        showToast('Switch to Drawing or Split view first to capture the CAD snapshot for PDF export');
+        return;
+      }
+    }
+    const sprUsed = summary.sprinklersInstalled || summary.minRecommendedSprinklers;
+    const payload: ReportExportPayload = {
+      plan_name: plan?.title || plan?.name || 'Fire Protection Plan',
+      project_name: plan?.project_name || '',
+      sheet_name: activeSheetName,
+      discipline: 'Fire Protection',
+      currency: params.currency,
+      notes: notes.trim(),
+      summary_metrics: [
+        { label: 'Sprinklers', value: String(sprUsed) },
+        { label: 'MS Piping', value: `${summary.totalPipingM.toFixed(1)} m` },
+        { label: 'Hazard Class', value: params.hazardClass },
+      ],
+      line_items: [
+        { category: 'Sprinklers', item: 'Sprinkler heads (K-80 68C)', qty: sprUsed, unit: 'nos', rate: params.rateSprinkler },
+        { category: 'Apparatus', item: 'Portable fire extinguishers', qty: summary.extinguishersCount, unit: 'nos', rate: params.rateExtinguisher },
+        { category: 'Apparatus', item: 'First-aid fire hose reels (IS 884)', qty: summary.hoseReelsCount, unit: 'nos', rate: params.rateHoseReel },
+        ...(summary.landingValvesCount > 0
+          ? [{ category: 'Hydrant', item: 'Hydrant landing valves (IS 5290)', qty: summary.landingValvesCount, unit: 'nos', rate: params.rateLandingValve ?? 6500 }]
+          : []),
+        ...(summary.alarmValvesCount > 0
+          ? [{ category: 'Valves', item: 'Installation alarm control valves', qty: summary.alarmValvesCount, unit: 'nos', rate: params.rateAlarmValve ?? 35000 }]
+          : []),
+        ...(summary.firePumpsCount > 0
+          ? [{ category: 'Pumps', item: 'Fire & jockey pump set', qty: summary.firePumpsCount, unit: 'nos', rate: params.rateFirePump ?? 185000 }]
+          : []),
+        { category: 'Piping', item: 'MS C-class heavy piping (IS 1239)', qty: summary.totalPipingM, unit: 'm', rate: params.ratePipePerM },
+      ],
+      schedules: [
+        {
+          title: 'Fire Apparatus Schedule',
+          headers: ['Apparatus', 'Type', 'Count', 'Spec'],
+          rows: items.map((i) => [i.name, i.type, i.count, i.specs || '-']),
+        },
+      ],
+      legend_items: [
+        { label: 'Wet Riser / Header', color: '#ef4444' },
+        { label: 'Sprinkler Branch Pipe', color: '#fb7185' },
+        { label: 'Apparatus Count Pins', color: '#f59e0b' },
+      ],
+      canvas_png_base64: canvasPng,
+    };
+    setIsExporting(true);
+    try {
+      await exportTakeoffReport(
+        format,
+        payload,
+        `${plan?.title || plan?.name || 'fire'}_${activeSheetName}_BOQ`
+      );
+      showToast(`Exported ${format.toUpperCase()} report`);
+    } catch (err: any) {
+      showToast(err?.message || `Failed to export ${format.toUpperCase()}`);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   const auditChecks = useMemo(() => {
     const sprOk = summary.sprinklersInstalled >= summary.minRecommendedSprinklers;
     return [
@@ -439,6 +554,9 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
       currency={params.currency}
       onRestoreVersion={handleRestoreVersion}
       onExportCsv={handleExportCsv}
+      onExportXlsx={() => handleExportReport('xlsx')}
+      onExportPdf={() => handleExportReport('pdf')}
+      isExporting={isExporting}
       onSave={handleSave}
       isSaving={isSaving}
       steps={[
@@ -449,13 +567,22 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
       ]}
       activeStep={step}
       onStepChange={setStep}
-      isCanvasToolActive={isSelectingBox || Boolean(pickPipeField)}
+      isCanvasToolActive={isSelectingBox || Boolean(pickPipeField) || Boolean(countTargetId)}
       canvas={
         <CadEstimatorCanvas
+          ref={canvasRef}
           rawData={activeRaw}
+          fullRawData={masterRawData}
           sheets={sheets}
           activeSheetId={activeSheetId}
-          onSelectSheetId={handleSelectSheet}
+          onSelectSheetId={(nextId) => {
+            setCountTargetId(null);
+            handleSelectSheet(nextId);
+          }}
+          siblingPlans={siblingPlans}
+          onLoadSiblingPlanRaw={onLoadSiblingPlanRaw}
+          onCalibrateScale={onCalibrateScale}
+          shareToken={plan?.share_token}
           highlightedLayers={highlightedLayers}
           layoutBox={scanBox}
           boxSelectLabel={
@@ -466,17 +593,89 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
             setIsSelectingBox(false);
             runCadInference(bbox, roleOverrides, false);
           }}
-          twoPointPickLabel={pickPipeField ? pickPipeField.label : null}
-          onTwoPointPicked={(distM) => {
+          polylinePickLabel={pickPipeField ? pickPipeField.label : null}
+          polylinePickColor={
+            pickPipeField?.field === 'riserPipeLengthM' ? '#ef4444' : '#fb7185'
+          }
+          onPolylinePicked={({ points, totalLengthM }) => {
             if (!pickPipeField) return;
+            if (points.length < 2 || totalLengthM < 0.05) {
+              showToast('Traced pipe run must be at least 0.05 m — undo or add another corner');
+              return false;
+            }
+            const addedM = Math.round(totalLengthM * 10) / 10;
+            const color = pickPipeField.field === 'riserPipeLengthM' ? '#ef4444' : '#fb7185';
+            const newRun: TracedLinearRun = {
+              id: `fire_run_${Date.now()}`,
+              category: pickPipeField.field,
+              points,
+              lengthM: addedM,
+              color,
+            };
+            setTracedRuns((prev) => [...prev, newRun]);
             const cur = params[pickPipeField.field] || 0;
-            updateParam(pickPipeField.field, Math.round((cur + distM) * 10) / 10);
-            showToast(`Added ${distM.toFixed(2)} m to ${pickPipeField.field}`);
+            updateParam(pickPipeField.field, Math.round((cur + addedM) * 10) / 10);
+            showToast(`Added ${addedM.toFixed(1)} m to ${pickPipeField.field} (${points.length - 1} segs)`);
             setPickPipeField(null);
+          }}
+          countPickLabel={
+            activeCountItem ? `Click on CAD to count "${activeCountItem.name}"` : null
+          }
+          countPickCount={activeCountItem?.count ?? 0}
+          countPickColor={
+            activeCountItem ? firePinColor(activeCountItem.type) : '#ef4444'
+          }
+          onCountClickWorld={(wx, wy, hitRadiusWorld) => {
+            if (!activeCountItem) return;
+            const { nextCoords, action } = toggleCountPin(
+              activeCountItem.coords || [],
+              wx,
+              wy,
+              hitRadiusWorld
+            );
+            setItems((prev) =>
+              prev.map((x) =>
+                x.id === activeCountItem.id
+                  ? {
+                      ...x,
+                      coords: nextCoords.length > 0 ? nextCoords : undefined,
+                      count: action === 'added' ? x.count + 1 : Math.max(0, x.count - 1),
+                    }
+                  : x
+              )
+            );
+          }}
+          onCountUndo={() => {
+            if (!activeCountItem?.coords?.length) return;
+            setItems((prev) =>
+              prev.map((x) =>
+                x.id === activeCountItem.id && x.coords?.length
+                  ? {
+                      ...x,
+                      coords: x.coords.length > 1 ? x.coords.slice(0, -1) : undefined,
+                      count: Math.max(0, x.count - 1),
+                    }
+                  : x
+              )
+            );
+          }}
+          renderCustomOverlay={(ctx, worldToScreen, zoom) => {
+            drawTracedLinearRuns(ctx, worldToScreen, zoom, tracedRuns);
+            for (const it of items) {
+              if (!it.coords?.length) continue;
+              drawCountPins(
+                ctx,
+                worldToScreen,
+                it.coords,
+                firePinColor(it.type),
+                countTargetId === it.id
+              );
+            }
           }}
           onCancelExternalTool={() => {
             setIsSelectingBox(false);
             setPickPipeField(null);
+            setCountTargetId(null);
           }}
         />
       }
@@ -484,6 +683,11 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
         <>
           {step === 'scope' && (
             <>
+              {isRasterRawData(activeRaw) && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200">
+                  Raster blueprint — calibrate scale on the drawing above, then use Polyline riser/branch trace and Equipment Count Pins to digitize fire quantities.
+                </div>
+              )}
               <div className="p-3.5 rounded-xl bg-zinc-900/70 border border-white/[0.08] space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                   <div className="min-w-0">
@@ -647,7 +851,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
                   }}
                   className="p-3 rounded-xl bg-zinc-900/60 hover:bg-zinc-900 border border-white/[0.08] space-y-2 cursor-pointer"
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <input
                       value={it.name}
                       onChange={(e) =>
@@ -655,18 +859,73 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
                           prev.map((x) => (x.id === it.id ? { ...x, name: e.target.value } : x))
                         )
                       }
-                      className="bg-zinc-950 text-xs font-medium text-zinc-100 px-2.5 py-1 rounded-md border border-white/[0.08] flex-1"
+                      className="bg-zinc-950 text-xs font-medium text-zinc-100 px-2.5 py-1.5 sm:py-1 rounded-md border border-white/[0.08] flex-1 min-w-[140px]"
                     />
+                    <button
+                      type="button"
+                      title="Click on CAD to count pins for this apparatus"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setIsSelectingBox(false);
+                        setPickPipeField(null);
+                        setCountTargetId(it.id);
+                      }}
+                      className={`min-h-[36px] sm:min-h-0 px-2 py-1 rounded inline-flex items-center gap-1 text-[11px] font-medium transition-colors ${
+                        countTargetId === it.id
+                          ? 'bg-amber-400 text-zinc-950'
+                          : 'bg-zinc-800 hover:bg-amber-400 hover:text-zinc-950 text-zinc-200'
+                      }`}
+                    >
+                      <MapPin className="w-3 h-3" />
+                      <span>Count</span>
+                    </button>
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
+                        if (countTargetId === it.id) setCountTargetId(null);
                         setItems((prev) => prev.filter((x) => x.id !== it.id));
                       }}
-                      className="p-1 text-zinc-500 hover:text-rose-400"
+                      className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 text-zinc-500 hover:text-rose-400 inline-flex items-center justify-center"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                  {it.coords && it.coords.length > 0 && (
+                    <div className="flex items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-300 border border-white/[0.08] tabular-nums">
+                        <span
+                          className="w-2 h-2 rounded-full"
+                          style={{ backgroundColor: firePinColor(it.type) }}
+                        />
+                        <span>
+                          {it.coords.length} {it.coords.length === 1 ? 'pin' : 'pins'}
+                        </span>
+                        <button
+                          type="button"
+                          title="Clear pins and subtract from count"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const pinCount = it.coords?.length || 0;
+                            setItems((prev) =>
+                              prev.map((x) =>
+                                x.id === it.id
+                                  ? {
+                                      ...x,
+                                      coords: undefined,
+                                      count: Math.max(0, x.count - pinCount),
+                                    }
+                                  : x
+                              )
+                            );
+                            showToast(`Cleared ${pinCount} pin(s) from ${it.name}`);
+                          }}
+                          className="min-w-[24px] min-h-[24px] sm:min-w-0 sm:min-h-0 ml-0.5 text-zinc-400 hover:text-rose-400 inline-flex items-center justify-center"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs tabular-nums">
                     <select
                       value={it.type}
@@ -715,6 +974,14 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
 
           {step === 'specs' && (
             <div className="space-y-4 text-xs tabular-nums">
+              <RatePresetBar
+                discipline="fire"
+                currentParams={params}
+                onApplyRates={(rates) =>
+                  setParams((prev) => mergeRatePresetIntoParams(prev, rates, 'fire'))
+                }
+                showToast={showToast}
+              />
               <div className="p-3.5 rounded-xl bg-zinc-900/60 border border-white/[0.08] space-y-3">
                 <h3 className="font-medium text-zinc-200">NBC Part 4 hazard class & MS piping</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -739,7 +1006,7 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
                       <option value="high">High hazard (9 m²/head)</option>
                     </select>
                   </label>
-                  <label className="space-y-1">
+                  <div className="space-y-1">
                     <span className="text-zinc-400">Wet riser / header (m)</span>
                     <div className="flex gap-1">
                       <input
@@ -754,16 +1021,31 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
                         onClick={() =>
                           setPickPipeField({
                             field: 'riserPipeLengthM',
-                            label: 'Click 2 points on CAD to add riser/header pipe length',
+                            label: 'Trace riser/header pipe corners on CAD (OSNAP)',
                           })
                         }
-                        className="px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+                        className="min-w-[34px] px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center"
+                        title="Trace multi-segment riser/header pipe on CAD"
                       >
                         <Ruler className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                  </label>
-                  <label className="space-y-1">
+                    <TracedRunsChip
+                      runs={tracedRuns.filter((r) => r.category === 'riserPipeLengthM')}
+                      color="#ef4444"
+                      onDeleteRun={(runId) => {
+                        const target = tracedRuns.find((r) => r.id === runId);
+                        if (!target) return;
+                        setTracedRuns((prev) => prev.filter((r) => r.id !== runId));
+                        updateParam(
+                          'riserPipeLengthM',
+                          Math.max(0, Math.round((params.riserPipeLengthM - target.lengthM) * 10) / 10)
+                        );
+                        showToast(`Removed riser pipe run (-${target.lengthM.toFixed(1)} m)`);
+                      }}
+                    />
+                  </div>
+                  <div className="space-y-1">
                     <span className="text-zinc-400">Sprinkler branch pipe (m)</span>
                     <div className="flex gap-1">
                       <input
@@ -778,15 +1060,30 @@ export const FireEstimatorPage: React.FC<FireEstimatorPageProps> = ({
                         onClick={() =>
                           setPickPipeField({
                             field: 'branchPipeLengthM',
-                            label: 'Click 2 points on CAD to add branch pipe length',
+                            label: 'Trace branch pipe corners on CAD (OSNAP)',
                           })
                         }
-                        className="px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+                        className="min-w-[34px] px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center"
+                        title="Trace multi-segment branch pipe on CAD"
                       >
                         <Ruler className="w-3.5 h-3.5" />
                       </button>
                     </div>
-                  </label>
+                    <TracedRunsChip
+                      runs={tracedRuns.filter((r) => r.category === 'branchPipeLengthM')}
+                      color="#fb7185"
+                      onDeleteRun={(runId) => {
+                        const target = tracedRuns.find((r) => r.id === runId);
+                        if (!target) return;
+                        setTracedRuns((prev) => prev.filter((r) => r.id !== runId));
+                        updateParam(
+                          'branchPipeLengthM',
+                          Math.max(0, Math.round((params.branchPipeLengthM - target.lengthM) * 10) / 10)
+                        );
+                        showToast(`Removed branch pipe run (-${target.lengthM.toFixed(1)} m)`);
+                      }}
+                    />
+                  </div>
                 </div>
               </div>
 

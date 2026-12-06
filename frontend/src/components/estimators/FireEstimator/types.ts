@@ -14,6 +14,7 @@ export interface FireProtectionItem {
   type: FireItemType;
   count: number;
   specs?: string;
+  coords?: [number, number][];
 }
 
 export interface FireProtectionParameters {

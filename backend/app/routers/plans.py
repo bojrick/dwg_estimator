@@ -2,6 +2,7 @@ from datetime import datetime, timezone
 import gc
 import json
 from pathlib import Path
+import re
 import shutil
 import tempfile
 from typing import Any, Dict, List, Optional, Tuple
@@ -56,6 +57,17 @@ from app.services.structural_ai import (
     infer_longitudinal_section_ai,
     normalize_schedule_tables,
 )
+from app.services.report_exporter import (
+    PayloadTooLargeError,
+    ReportExportPayload,
+    build_boq_xlsx,
+    build_takeoff_pdf,
+)
+from app.services.raster_plan import (
+    build_raster_sheet_payload,
+    ingest_raster_blueprint,
+    is_raster_filename,
+)
 
 router = APIRouter(prefix="/api", tags=["plans"])
 
@@ -77,6 +89,7 @@ class UpdatePlanRequest(BaseModel):
     discipline: Optional[str] = None
     active_sheet_id: Optional[str] = None
     scale_to_m: Optional[float] = None
+    apply_scale_all_sheets: Optional[bool] = False
     sheets: Optional[List[Dict[str, Any]]] = None
     structural_estimate: Optional[Dict[str, Any]] = None
     measurements: Optional[List[Dict[str, Any]]] = None
@@ -698,10 +711,21 @@ async def create_plan(
         raise HTTPException(status_code=400, detail="Please upload a DWG/DXF file, a PDF file, or both.")
 
     dwg_name = ""
+    is_raster_upload = (
+        len(collected_dwgs) == 1 and is_raster_filename(collected_dwgs[0].filename)
+    )
+    if is_raster_upload and len(collected_dwgs) > 1:
+        raise HTTPException(status_code=400, detail="Upload one PDF or image blueprint at a time")
     for f in collected_dwgs:
         ext = Path(f.filename).suffix.lower()
-        if ext not in (".dwg", ".dxf"):
-            raise HTTPException(status_code=400, detail=f"CAD file {f.filename} must be .dwg or .dxf")
+        if is_raster_filename(f.filename):
+            if len(collected_dwgs) > 1:
+                raise HTTPException(status_code=400, detail="PDF/image blueprints cannot be merged with DWG files")
+        elif ext not in (".dwg", ".dxf"):
+            raise HTTPException(
+                status_code=400,
+                detail=f"File {f.filename} must be .dwg, .dxf, .pdf, .png, .jpg, or .jpeg",
+            )
     if collected_dwgs:
         dwg_name = Path(collected_dwgs[0].filename).name
 
@@ -829,6 +853,41 @@ async def create_plan(
                 plan.storage_backend = get_storage_backend_name()
             finally:
                 shutil.rmtree(temp_dir, ignore_errors=True)
+        elif len(collected_dwgs) == 1 and is_raster_upload:
+            raster_f = collected_dwgs[0]
+            raster_bytes = await raster_f.read()
+            raster_name = Path(raster_f.filename).name
+            plan.dwg_filename = raster_name
+            full_raw, cleaned_raw = ingest_raster_blueprint(
+                file_bytes=raster_bytes,
+                filename=raster_name,
+                plan_id=plan.id,
+            )
+            plan.full_parsed_json_key = put_object(
+                f"{prefix}/full_parsed.json",
+                json.dumps(full_raw).encode("utf-8"),
+                content_type="application/json",
+            )
+            plan.parsed_json_key = put_object(
+                f"{prefix}/cleaned_parsed.json",
+                json.dumps(cleaned_raw).encode("utf-8"),
+                content_type="application/json",
+            )
+            active_sheet = cleaned_raw.get("active_sheet")
+            plan.sheets_json = json.dumps(full_raw.get("sheets", []))
+            plan.active_sheet_id = active_sheet["id"] if active_sheet else "page_1"
+            plan.active_sheet_name = active_sheet["name"] if active_sheet else "Page 1"
+            plan.match_reason = "Raster blueprint (uncalibrated)"
+            plan.unit_name = "px"
+            plan.scale_to_m = 1.0
+            plan.summary_json = json.dumps({
+                "source_kind": "raster",
+                "unit_name": "px",
+                "scale_to_m": 1.0,
+                "is_calibrated": False,
+                "total_sheets_in_dwg": len(full_raw.get("sheets", [])),
+            })
+            plan.storage_backend = get_storage_backend_name()
         elif len(collected_dwgs) == 1:
             dwg_f = collected_dwgs[0]
             dwg_bytes = await dwg_f.read()
@@ -906,6 +965,37 @@ def get_plan(
     if plan.user_id != uid:
         raise HTTPException(status_code=404, detail="Plan not found")
     return _load_plan_payload(plan)
+
+
+@router.get("/plans/{plan_id}/raster/{sheet_id}")
+def get_plan_raster_sheet(
+    plan_id: int,
+    sheet_id: str,
+    share_token: Optional[str] = None,
+    session: Session = Depends(get_session),
+    user_id: Optional[str] = Depends(get_optional_user_id),
+):
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,64}", sheet_id):
+        raise HTTPException(status_code=400, detail="Invalid sheet id")
+    plan = session.get(Plan, plan_id)
+    if not plan:
+        raise HTTPException(status_code=404, detail="Plan not found")
+    if not (share_token and share_token == plan.share_token):
+        uid = _resolve_uid(user_id)
+        if not uid:
+            raise HTTPException(status_code=401, detail="Authentication required")
+        if plan.user_id != uid:
+            raise HTTPException(status_code=404, detail="Plan not found")
+    key = f"plans/plan_{plan.id}/raster_{sheet_id}.png"
+    try:
+        png_bytes = get_object_bytes(key)
+    except Exception:
+        raise HTTPException(status_code=404, detail="Raster blueprint sheet not found")
+    return Response(
+        content=png_bytes,
+        media_type="image/png",
+        headers={"Cache-Control": "private, max-age=3600"},
+    )
 
 
 @router.get("/plans/share/{share_token}")
@@ -1064,42 +1154,85 @@ def update_plan_view_or_units(
     cleaned_raw = None
     if (req.sheets is not None or req.active_sheet_id is not None or req.scale_to_m is not None) and plan.full_parsed_json_key:
         full_raw = json.loads(get_object_bytes(plan.full_parsed_json_key).decode("utf-8"))
-        if req.sheets is not None:
-            full_raw["sheets"] = req.sheets
+        if full_raw.get("source_kind") == "raster":
+            if req.sheets is not None:
+                full_raw["sheets"] = req.sheets
+            target_sheet_id = req.active_sheet_id if req.active_sheet_id is not None else plan.active_sheet_id
+            if req.scale_to_m is not None and req.scale_to_m > 0:
+                calibrated_scale = float(req.scale_to_m)
+                for sh in full_raw.get("sheets", []):
+                    if req.apply_scale_all_sheets or sh.get("id") == target_sheet_id:
+                        sh["scale_to_m"] = calibrated_scale
+                        sh["is_calibrated"] = True
+                full_raw["scale_to_m"] = calibrated_scale
+                full_raw["is_calibrated"] = True
             prefix = f"plans/plan_{plan.id}"
             plan.full_parsed_json_key = put_object(
                 f"{prefix}/full_parsed.json",
                 json.dumps(full_raw).encode("utf-8"),
                 content_type="application/json",
             )
-
-        target_sheet_id = req.active_sheet_id if req.active_sheet_id is not None else plan.active_sheet_id
-        target_scale = req.scale_to_m if req.scale_to_m is not None else plan.scale_to_m
-
-        cleaned_raw = clean_raw_data_to_sheet(
-            full_raw,
-            sheet_id=target_sheet_id,
-            override_scale_to_m=target_scale,
-        )
-        prefix = f"plans/plan_{plan.id}"
-        plan.parsed_json_key = put_object(
-            f"{prefix}/cleaned_parsed.json",
-            json.dumps(cleaned_raw).encode("utf-8"),
-            content_type="application/json",
-        )
-        active_sheet = cleaned_raw.get("active_sheet")
-        plan.active_sheet_id = active_sheet["id"] if active_sheet else "all"
-        plan.active_sheet_name = active_sheet["name"] if active_sheet else "Full Uncropped Modelspace"
-        if req.active_sheet_id is not None or req.sheets is not None:
-            plan.cleaned_dxf_key = None
-            plan.match_reason = (
-                f"Isolated view: {active_sheet['name']}"
-                if active_sheet
-                else "Showing full uncropped DWG modelspace"
+            plan.sheets_json = json.dumps(full_raw.get("sheets", []))
+            cleaned_raw = build_raster_sheet_payload(full_raw, sheet_id=target_sheet_id)
+            plan.parsed_json_key = put_object(
+                f"{prefix}/cleaned_parsed.json",
+                json.dumps(cleaned_raw).encode("utf-8"),
+                content_type="application/json",
             )
-        plan.unit_name = cleaned_raw.get("unit_name", plan.unit_name)
-        plan.scale_to_m = float(cleaned_raw.get("scale_to_m", plan.scale_to_m))
-        plan.summary_json = json.dumps(_build_summary(cleaned_raw))
+            active_sheet = cleaned_raw.get("active_sheet")
+            plan.active_sheet_id = active_sheet["id"] if active_sheet else plan.active_sheet_id
+            plan.active_sheet_name = active_sheet["name"] if active_sheet else plan.active_sheet_name
+            plan.unit_name = cleaned_raw.get("unit_name", plan.unit_name)
+            plan.scale_to_m = float(cleaned_raw.get("scale_to_m", plan.scale_to_m))
+            plan.match_reason = (
+                "Raster blueprint (calibrated)"
+                if cleaned_raw.get("is_calibrated")
+                else "Raster blueprint (uncalibrated)"
+            )
+            plan.summary_json = json.dumps({
+                "source_kind": "raster",
+                "unit_name": plan.unit_name,
+                "scale_to_m": plan.scale_to_m,
+                "is_calibrated": bool(cleaned_raw.get("is_calibrated")),
+                "total_sheets_in_dwg": len(full_raw.get("sheets", [])),
+            })
+        else:
+            if req.sheets is not None:
+                full_raw["sheets"] = req.sheets
+                prefix = f"plans/plan_{plan.id}"
+                plan.full_parsed_json_key = put_object(
+                    f"{prefix}/full_parsed.json",
+                    json.dumps(full_raw).encode("utf-8"),
+                    content_type="application/json",
+                )
+
+            target_sheet_id = req.active_sheet_id if req.active_sheet_id is not None else plan.active_sheet_id
+            target_scale = req.scale_to_m if req.scale_to_m is not None else plan.scale_to_m
+
+            cleaned_raw = clean_raw_data_to_sheet(
+                full_raw,
+                sheet_id=target_sheet_id,
+                override_scale_to_m=target_scale,
+            )
+            prefix = f"plans/plan_{plan.id}"
+            plan.parsed_json_key = put_object(
+                f"{prefix}/cleaned_parsed.json",
+                json.dumps(cleaned_raw).encode("utf-8"),
+                content_type="application/json",
+            )
+            active_sheet = cleaned_raw.get("active_sheet")
+            plan.active_sheet_id = active_sheet["id"] if active_sheet else "all"
+            plan.active_sheet_name = active_sheet["name"] if active_sheet else "Full Uncropped Modelspace"
+            if req.active_sheet_id is not None or req.sheets is not None:
+                plan.cleaned_dxf_key = None
+                plan.match_reason = (
+                    f"Isolated view: {active_sheet['name']}"
+                    if active_sheet
+                    else "Showing full uncropped DWG modelspace"
+                )
+            plan.unit_name = cleaned_raw.get("unit_name", plan.unit_name)
+            plan.scale_to_m = float(cleaned_raw.get("scale_to_m", plan.scale_to_m))
+            plan.summary_json = json.dumps(_build_summary(cleaned_raw))
 
     plan.updated_at = datetime.now(timezone.utc)
     session.add(plan)
@@ -1420,6 +1553,229 @@ def api_infer_longitudinal_section(
         spatial_tokens=req.spatial_tokens,
         measured_spans=req.measured_spans,
     )
+
+
+def _safe_export_filename(plan_name: str, discipline: str, ext: str) -> str:
+    raw = f"{plan_name}_{discipline}_takeoff".strip()
+    clean = re.sub(r"[^A-Za-z0-9._-]+", "_", raw).strip("_") or "takeoff_report"
+    return f"{clean[:80]}.{ext}"
+
+
+@router.post("/reports/export-xlsx")
+def api_export_boq_xlsx(
+    payload: ReportExportPayload,
+    user_id: Optional[str] = Depends(get_current_user_id),
+):
+    if not _resolve_uid(user_id):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    xlsx_bytes = build_boq_xlsx(payload)
+    fname = _safe_export_filename(payload.plan_name, payload.discipline, "xlsx")
+    return Response(
+        content=xlsx_bytes,
+        media_type="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+@router.post("/reports/export-pdf")
+def api_export_takeoff_pdf(
+    payload: ReportExportPayload,
+    user_id: Optional[str] = Depends(get_current_user_id),
+):
+    if not _resolve_uid(user_id):
+        raise HTTPException(status_code=401, detail="Authentication required")
+    try:
+        pdf_bytes = build_takeoff_pdf(payload)
+    except PayloadTooLargeError as exc:
+        raise HTTPException(status_code=413, detail=str(exc)) from exc
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc)) from exc
+    fname = _safe_export_filename(payload.plan_name, payload.discipline, "pdf")
+    return Response(
+        content=pdf_bytes,
+        media_type="application/pdf",
+        headers={"Content-Disposition": f'attachment; filename="{fname}"'},
+    )
+
+
+def _safe_float(val: Any, default: float = 0.0) -> float:
+    try:
+        return float(val)
+    except (TypeError, ValueError):
+        return default
+
+
+def _extract_plan_master_boq_rows(plan: Plan) -> List[Dict[str, Any]]:
+    """Extracts lightweight per-discipline BOQ summary rows from Plan.structural_estimate_json."""
+    try:
+        est_blob = json.loads(getattr(plan, "structural_estimate_json", "{}") or "{}")
+    except Exception:
+        est_blob = {}
+    if not isinstance(est_blob, dict):
+        est_blob = {}
+
+    disciplines_map = est_blob.get("_disciplines", {})
+    if not isinstance(disciplines_map, dict):
+        disciplines_map = {}
+
+    rows: List[Dict[str, Any]] = []
+    plan_updated = plan.updated_at.isoformat() if plan.updated_at else ""
+
+    for disc, key in (
+        ("architectural", "architectural_estimate"),
+        ("electrical", "electrical_estimate"),
+        ("plumbing", "plumbing_estimate"),
+        ("fire", "fire_estimate"),
+    ):
+        disc_blob = disciplines_map.get(key)
+        if not isinstance(disc_blob, dict) or not disc_blob:
+            continue
+
+        by_sheet = disc_blob.get("by_sheet")
+        sheet_breakdown: List[Dict[str, Any]] = []
+        total_cost = 0.0
+
+        if isinstance(by_sheet, dict) and by_sheet:
+            for sid, rec in by_sheet.items():
+                if not isinstance(rec, dict):
+                    continue
+                summary = rec.get("summary")
+                cost = _safe_float(summary.get("totalCost")) if isinstance(summary, dict) else 0.0
+                total_cost += cost
+                sheet_breakdown.append(
+                    {
+                        "sheet_id": str(sid),
+                        "sheet_name": str(rec.get("sheetName") or sid),
+                        "total_cost": round(cost, 2),
+                        "updated_at": rec.get("updatedAt"),
+                    }
+                )
+        elif isinstance(disc_blob.get("summary"), dict) and "totalCost" in disc_blob["summary"]:
+            cost = _safe_float(disc_blob["summary"].get("totalCost"))
+            total_cost = cost
+            sheet_breakdown.append(
+                {
+                    "sheet_id": str(disc_blob.get("active_sheet_id") or "default"),
+                    "sheet_name": str(disc_blob.get("sheetName") or plan.active_sheet_name or "Sheet 1"),
+                    "total_cost": round(cost, 2),
+                    "updated_at": disc_blob.get("updatedAt"),
+                }
+            )
+
+        if not sheet_breakdown:
+            continue
+
+        params = disc_blob.get("parameters")
+        currency = (params.get("currency") if isinstance(params, dict) else None) or "₹"
+        updated_at = disc_blob.get("updatedAt") or plan_updated
+        rows.append(
+            {
+                "row_id": f"{plan.id}:{disc}",
+                "plan_id": plan.id,
+                "plan_name": plan.name,
+                "discipline": disc,
+                "is_estimated": True,
+                "total_cost": round(total_cost, 2),
+                "currency": str(currency),
+                "sheet_count": len(sheet_breakdown),
+                "sheet_breakdown": sheet_breakdown,
+                "updated_at": str(updated_at),
+            }
+        )
+
+    # Structural estimate lives at the top level of est_blob (excluding _disciplines)
+    has_structural = bool(
+        est_blob.get("definedMembers") or est_blob.get("members") or est_blob.get("versions")
+    )
+    if has_structural:
+        versions = est_blob.get("versions") if isinstance(est_blob.get("versions"), list) else []
+        latest_ver = versions[-1] if versions and isinstance(versions[-1], dict) else {}
+        summary = est_blob.get("summary")
+        if isinstance(summary, dict) and "totalCost" in summary:
+            total_cost = _safe_float(summary.get("totalCost"))
+        else:
+            total_cost = _safe_float(latest_ver.get("totalCost"))
+        params = est_blob.get("parameters")
+        currency = (params.get("currency") if isinstance(params, dict) else None) or "₹"
+        updated_at = latest_ver.get("createdAt") or plan_updated
+        sheet_name = (
+            est_blob.get("sheetName")
+            or latest_ver.get("sheetName")
+            or plan.active_sheet_name
+            or "Structural BBS"
+        )
+        rows.append(
+            {
+                "row_id": f"{plan.id}:structural",
+                "plan_id": plan.id,
+                "plan_name": plan.name,
+                "discipline": "structural",
+                "is_estimated": True,
+                "total_cost": round(total_cost, 2),
+                "currency": str(currency),
+                "sheet_count": 1,
+                "sheet_breakdown": [
+                    {
+                        "sheet_id": str(est_blob.get("layoutSheetId") or "all"),
+                        "sheet_name": str(sheet_name),
+                        "total_cost": round(total_cost, 2),
+                        "updated_at": str(updated_at),
+                    }
+                ],
+                "updated_at": str(updated_at),
+            }
+        )
+
+    if not rows:
+        primary_disc = (plan.discipline or "architectural").strip().lower() or "architectural"
+        rows.append(
+            {
+                "row_id": f"{plan.id}:{primary_disc}",
+                "plan_id": plan.id,
+                "plan_name": plan.name,
+                "discipline": primary_disc,
+                "is_estimated": False,
+                "total_cost": 0.0,
+                "currency": None,
+                "sheet_count": 0,
+                "sheet_breakdown": [],
+                "updated_at": plan_updated,
+            }
+        )
+
+    return rows
+
+
+@router.get("/projects/{project_name}/master-boq")
+def get_project_master_boq(
+    project_name: str,
+    session: Session = Depends(get_session),
+    user_id: Optional[str] = Depends(get_current_user_id),
+):
+    uid = _resolve_uid(user_id)
+    if not uid:
+        raise HTTPException(status_code=401, detail="Authentication required")
+
+    stmt = select(Plan).where(Plan.user_id == uid).order_by(Plan.updated_at.desc())
+    user_plans = session.exec(stmt).all()
+    matching_plans = [
+        p for p in user_plans if (p.project_name or "Default Project") == project_name
+    ]
+
+    rows: List[Dict[str, Any]] = []
+    estimated_plan_ids = set()
+    for plan in matching_plans:
+        plan_rows = _extract_plan_master_boq_rows(plan)
+        rows.extend(plan_rows)
+        if any(r["is_estimated"] for r in plan_rows):
+            estimated_plan_ids.add(plan.id)
+
+    return {
+        "project_name": project_name,
+        "total_plans": len(matching_plans),
+        "estimated_plans": len(estimated_plan_ids),
+        "rows": rows,
+    }
 
 
 

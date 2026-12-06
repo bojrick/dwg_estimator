@@ -59,3 +59,14 @@ class LlmCache(SQLModel, table=True):
     tokens_used: int = Field(default=0)
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
+
+class RatePreset(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    user_id: str = Field(index=True)
+    discipline: str = Field(index=True)  # architectural | structural | electrical | plumbing | fire
+    name: str = Field(index=True)
+    rates_json: str = Field(default="{}")
+    is_default: bool = Field(default=False)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+    updated_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
+

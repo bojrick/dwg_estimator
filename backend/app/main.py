@@ -13,6 +13,7 @@ from app.database import CLOUD_FALLBACK_DIR, engine, init_db
 from app.models.schema import Plan
 from app.routers.logs import router as logs_router
 from app.routers.plans import _build_summary, router as plans_router
+from app.routers.presets import router as presets_router
 from app.services.dxf_parser import (
     clean_raw_data_to_sheet,
     crop_dxf_file_to_bbox,
@@ -129,6 +130,7 @@ app.add_middleware(
 )
 
 app.include_router(plans_router)
+app.include_router(presets_router)
 app.include_router(logs_router)
 
 

@@ -1,4 +1,6 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { SiblingPlanOption } from '../shared/revisionOverlay';
+import { isRasterRawData } from '../shared/rasterCalibration';
 import {
   Save,
   Plus,
@@ -11,6 +13,7 @@ import {
   AlertTriangle,
   ArrowRight,
   X,
+  MapPin,
 } from 'lucide-react';
 import {
   PlumbingParameters,
@@ -23,7 +26,19 @@ import {
   isTypicalFloorSheetName,
 } from './plumbingMath';
 import { cropRawDataToSheet } from '../../SheetSelectorModal';
-import { CadEstimatorCanvas, WorldBBox } from '../shared/CadEstimatorCanvas';
+import {
+  CadEstimatorCanvas,
+  CadEstimatorCanvasHandle,
+  WorldBBox,
+  TracedLinearRun,
+  drawTracedLinearRuns,
+  toggleCountPin,
+  drawCountPins,
+} from '../shared/CadEstimatorCanvas';
+import { exportTakeoffReport, ReportExportPayload } from '../shared/reportExport';
+import { TracedRunsChip } from '../shared/TracedRunsChip';
+import { RatePresetBar } from '../shared/RatePresetBar';
+import { mergeRatePresetIntoParams, useAutoApplyDefaultPreset } from '../shared/ratePresets';
 import {
   analyzeCadLayers,
   inferPlumbingFromCad,
@@ -35,6 +50,9 @@ interface PlumbingEstimatorPageProps {
   plan: any;
   rawData: any;
   fullRawData?: any;
+  siblingPlans?: SiblingPlanOption[];
+  onLoadSiblingPlanRaw?: (planId: number) => Promise<any>;
+  onCalibrateScale?: (scaleToM: number, applyAllSheets: boolean) => Promise<void> | void;
   isGuest?: boolean;
   onBack: () => void;
   onSaveEstimate: (estimate: any) => Promise<void>;
@@ -76,6 +94,9 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
   plan,
   rawData,
   fullRawData,
+  siblingPlans,
+  onLoadSiblingPlanRaw,
+  onCalibrateScale,
   onBack,
   onSaveEstimate,
   showToast,
@@ -125,6 +146,10 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
 
   const [highlightedLayers, setHighlightedLayers] = useState<string[]>([]);
   const [isSelectingBox, setIsSelectingBox] = useState(false);
+  const [countTargetId, setCountTargetId] = useState<string | null>(null);
+  const [tracedRuns, setTracedRuns] = useState<TracedLinearRun[]>(
+    () => savedState.by_sheet?.[activeSheetId]?.tracedRuns || savedState.tracedRuns || []
+  );
   const [pickPipeField, setPickPipeField] = useState<
     | null
     | {
@@ -133,6 +158,8 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
     }
   >(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const canvasRef = useRef<CadEstimatorCanvasHandle | null>(null);
 
   const masterRawData = useMemo(() => fullRawData || rawData || null, [fullRawData, rawData]);
   const activeSheet = useMemo(
@@ -161,6 +188,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
         roleOverrides,
         scanBox,
         measurementMode,
+        tracedRuns,
         notes,
         summary,
         updatedAt: new Date().toISOString(),
@@ -174,9 +202,11 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
       setRoleOverrides(target.roleOverrides || {});
       setScanBox(target.scanBox || null);
       setMeasurementMode(target.measurementMode || 'measured');
+      setTracedRuns(target.tracedRuns || []);
       setNotes(target.notes || '');
     } else {
       setScanBox(null);
+      setTracedRuns([]);
       const nextSheet = sheets.find((s) => s.id === newSheetId);
       const nextRaw =
         !masterRawData || !nextSheet || newSheetId === 'all'
@@ -210,7 +240,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
 
   const runCadInference = useCallback(
     (boxOverride?: WorldBBox | null, overridesOverride?: Record<string, string>, silent?: boolean) => {
-      if (!activeRaw) return;
+      if (!activeRaw || isRasterRawData(activeRaw)) return;
       const res = inferPlumbingFromCad(
         activeRaw,
         boxOverride !== undefined ? boxOverride : scanBox,
@@ -233,6 +263,18 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
     }
   }, [hasSavedEstimate, activeRaw]); // eslint-disable-line react-hooks/exhaustive-deps
 
+  const activeCountFixture = useMemo(
+    () => (countTargetId ? fixtures.find((f) => f.id === countTargetId) || null : null),
+    [countTargetId, fixtures]
+  );
+
+  const fixturePinColor = (type: PlumbingFixtureType): string => {
+    if (type === 'wc' || type === 'urinal') return '#38bdf8';
+    if (type === 'basin' || type === 'sink') return '#34d399';
+    if (type === 'shower') return '#fbbf24';
+    return '#a78bfa';
+  };
+
   const summary = useMemo(
     () => calculatePlumbingTakeoff(params, fixtures),
     [params, fixtures]
@@ -241,6 +283,10 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
   const updateParam = <K extends keyof PlumbingParameters>(key: K, val: PlumbingParameters[K]) => {
     setParams((prev) => ({ ...prev, [key]: val }));
   };
+
+  useAutoApplyDefaultPreset('plumbing', !hasSavedEstimate, (rates) => {
+    setParams((prev) => mergeRatePresetIntoParams(prev, rates, 'plumbing'));
+  });
 
   const handleRoleChange = (layerName: string, newRole: string) => {
     const next = { ...roleOverrides, [layerName]: newRole };
@@ -261,6 +307,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
           roleOverrides,
           scanBox,
           measurementMode,
+          tracedRuns,
           notes,
           summary,
           updatedAt: new Date().toISOString(),
@@ -282,6 +329,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
           roleOverrides,
           scanBox,
           measurementMode,
+          tracedRuns,
           notes,
           summary,
         },
@@ -300,6 +348,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
           roleOverrides,
           scanBox,
           measurementMode,
+          tracedRuns,
           summary,
           by_sheet: updatedBySheet,
           versions: nextVersions,
@@ -322,6 +371,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
     if (snap.fixtures) setFixtures(snap.fixtures);
     if (snap.roleOverrides) setRoleOverrides(snap.roleOverrides);
     setScanBox(snap.scanBox || null);
+    setTracedRuns(snap.tracedRuns || []);
     setNotes(snap.notes || '');
     showToast(`Restored v${v.versionNumber} (${v.sheetName})`);
   };
@@ -371,6 +421,74 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
     a.download = `${(plan?.title || plan?.name || 'plumbing').replace(/\s+/g, '_')}_Plumbing_BOQ.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportReport = async (format: 'xlsx' | 'pdf') => {
+    let canvasPng: string | null = null;
+    if (format === 'pdf') {
+      canvasPng = canvasRef.current?.captureCanvasPng() ?? null;
+      if (!canvasPng) {
+        showToast('Switch to Drawing or Split view first to capture the CAD snapshot for PDF export');
+        return;
+      }
+    }
+    const payload: ReportExportPayload = {
+      plan_name: plan?.title || plan?.name || 'Plumbing Plan',
+      project_name: plan?.project_name || '',
+      sheet_name: activeSheetName,
+      discipline: 'Plumbing',
+      currency: params.currency,
+      notes: notes.trim(),
+      summary_metrics: [
+        { label: 'Fixtures', value: String(summary.totalFixtures) },
+        { label: 'CPVC Supply Pipe', value: `${summary.totalSupplyPipeM.toFixed(1)} m` },
+        { label: 'SWR Drainage Pipe', value: `${summary.totalDrainPipeM.toFixed(1)} m` },
+      ],
+      line_items: [
+        { category: 'Piping', item: 'CPVC water supply piping (15/20/25mm)', qty: summary.totalSupplyPipeM, unit: 'm', rate: params.rateCpvcPerM },
+        { category: 'Piping', item: 'SWR PVC soil & waste piping (75/110mm)', qty: summary.totalDrainPipeM, unit: 'm', rate: params.ratePvcPerM },
+        ...(summary.tanksIncluded
+          ? [
+              { category: 'Storage', item: 'Overhead tank (OHT)', qty: summary.ohtCapacityLiters, unit: 'L', rate: 6.5 },
+              { category: 'Storage', item: 'Underground sump (UGT)', qty: summary.ugtCapacityLiters, unit: 'L', rate: 5.0 },
+            ]
+          : []),
+        {
+          category: 'Sanitaryware',
+          item: 'Sanitaryware fixture supply',
+          qty: summary.totalFixtures,
+          unit: 'nos',
+          rate: summary.totalFixtures > 0 ? Math.round((summary.fixtureSupplyCost / summary.totalFixtures) * 100) / 100 : 0,
+        },
+        { category: 'Labor', item: 'Sanitary fixture installation labor', qty: summary.totalFixtures, unit: 'nos', rate: params.ratePerFixtureLabor },
+      ],
+      schedules: [
+        {
+          title: 'Sanitary Fixture Schedule',
+          headers: ['Fixture', 'Type', 'Count'],
+          rows: fixtures.map((f) => [f.name, f.type, f.count]),
+        },
+      ],
+      legend_items: [
+        { label: 'CPVC Supply Runs', color: '#38bdf8' },
+        { label: 'SWR Drainage Runs', color: '#a78bfa' },
+        { label: 'Fixture Pins', color: '#34d399' },
+      ],
+      canvas_png_base64: canvasPng,
+    };
+    setIsExporting(true);
+    try {
+      await exportTakeoffReport(
+        format,
+        payload,
+        `${plan?.title || plan?.name || 'plumbing'}_${activeSheetName}_BOQ`
+      );
+      showToast(`Exported ${format.toUpperCase()} report`);
+    } catch (err: any) {
+      showToast(err?.message || `Failed to export ${format.toUpperCase()}`);
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   const auditChecks = useMemo(() => {
@@ -435,6 +553,9 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
       currency={params.currency}
       onRestoreVersion={handleRestoreVersion}
       onExportCsv={handleExportCsv}
+      onExportXlsx={() => handleExportReport('xlsx')}
+      onExportPdf={() => handleExportReport('pdf')}
+      isExporting={isExporting}
       onSave={handleSave}
       isSaving={isSaving}
       steps={[
@@ -445,13 +566,22 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
       ]}
       activeStep={step}
       onStepChange={setStep}
-      isCanvasToolActive={isSelectingBox || Boolean(pickPipeField)}
+      isCanvasToolActive={isSelectingBox || Boolean(pickPipeField) || Boolean(countTargetId)}
       canvas={
         <CadEstimatorCanvas
+          ref={canvasRef}
           rawData={activeRaw}
+          fullRawData={masterRawData}
           sheets={sheets}
           activeSheetId={activeSheetId}
-          onSelectSheetId={handleSelectSheet}
+          onSelectSheetId={(nextId) => {
+            setCountTargetId(null);
+            handleSelectSheet(nextId);
+          }}
+          siblingPlans={siblingPlans}
+          onLoadSiblingPlanRaw={onLoadSiblingPlanRaw}
+          onCalibrateScale={onCalibrateScale}
+          shareToken={plan?.share_token}
           highlightedLayers={highlightedLayers}
           layoutBox={scanBox}
           boxSelectLabel={isSelectingBox ? 'Drag box around wet areas / PHE layout to scope' : null}
@@ -460,17 +590,103 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
             setIsSelectingBox(false);
             runCadInference(bbox, roleOverrides, false);
           }}
-          twoPointPickLabel={pickPipeField ? pickPipeField.label : null}
-          onTwoPointPicked={(distM) => {
+          polylinePickLabel={pickPipeField ? pickPipeField.label : null}
+          polylinePickColor={
+            pickPipeField?.field === 'supplyCpvc15M'
+              ? '#38bdf8'
+              : pickPipeField?.field === 'supplyCpvc20M'
+                ? '#0ea5e9'
+                : pickPipeField?.field === 'supplyCpvc25M'
+                  ? '#0284c7'
+                  : pickPipeField?.field === 'drainPvc75M'
+                    ? '#a78bfa'
+                    : '#c084fc'
+          }
+          onPolylinePicked={({ points, totalLengthM }) => {
             if (!pickPipeField) return;
+            if (points.length < 2 || totalLengthM < 0.05) {
+              showToast('Traced pipe run must be at least 0.05 m — undo or add another corner');
+              return false;
+            }
+            const addedM = Math.round(totalLengthM * 10) / 10;
+            const colorMap: Record<string, string> = {
+              supplyCpvc15M: '#38bdf8',
+              supplyCpvc20M: '#0ea5e9',
+              supplyCpvc25M: '#0284c7',
+              drainPvc75M: '#a78bfa',
+              drainPvc110M: '#c084fc',
+            };
+            const newRun: TracedLinearRun = {
+              id: `plumb_run_${Date.now()}`,
+              category: pickPipeField.field,
+              points,
+              lengthM: addedM,
+              color: colorMap[pickPipeField.field] || '#38bdf8',
+            };
+            setTracedRuns((prev) => [...prev, newRun]);
             const cur = params[pickPipeField.field] || 0;
-            updateParam(pickPipeField.field, Math.round((cur + distM) * 10) / 10);
-            showToast(`Added ${distM.toFixed(2)} m to ${pickPipeField.field}`);
+            updateParam(pickPipeField.field, Math.round((cur + addedM) * 10) / 10);
+            showToast(`Added ${addedM.toFixed(1)} m to ${pickPipeField.field} (${points.length - 1} segs)`);
             setPickPipeField(null);
+          }}
+          countPickLabel={
+            activeCountFixture ? `Click on CAD to count "${activeCountFixture.name}"` : null
+          }
+          countPickCount={activeCountFixture?.count ?? 0}
+          countPickColor={
+            activeCountFixture ? fixturePinColor(activeCountFixture.type) : '#38bdf8'
+          }
+          onCountClickWorld={(wx, wy, hitRadiusWorld) => {
+            if (!activeCountFixture) return;
+            const { nextCoords, action } = toggleCountPin(
+              activeCountFixture.coords || [],
+              wx,
+              wy,
+              hitRadiusWorld
+            );
+            setFixtures((prev) =>
+              prev.map((f) =>
+                f.id === activeCountFixture.id
+                  ? {
+                      ...f,
+                      coords: nextCoords.length > 0 ? nextCoords : undefined,
+                      count: action === 'added' ? f.count + 1 : Math.max(0, f.count - 1),
+                    }
+                  : f
+              )
+            );
+          }}
+          onCountUndo={() => {
+            if (!activeCountFixture?.coords?.length) return;
+            setFixtures((prev) =>
+              prev.map((f) =>
+                f.id === activeCountFixture.id && f.coords?.length
+                  ? {
+                      ...f,
+                      coords: f.coords.length > 1 ? f.coords.slice(0, -1) : undefined,
+                      count: Math.max(0, f.count - 1),
+                    }
+                  : f
+              )
+            );
+          }}
+          renderCustomOverlay={(ctx, worldToScreen, zoom) => {
+            drawTracedLinearRuns(ctx, worldToScreen, zoom, tracedRuns);
+            for (const fx of fixtures) {
+              if (!fx.coords?.length) continue;
+              drawCountPins(
+                ctx,
+                worldToScreen,
+                fx.coords,
+                fixturePinColor(fx.type),
+                countTargetId === fx.id
+              );
+            }
           }}
           onCancelExternalTool={() => {
             setIsSelectingBox(false);
             setPickPipeField(null);
+            setCountTargetId(null);
           }}
         />
       }
@@ -478,6 +694,11 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
         <>
           {step === 'scope' && (
             <>
+              {isRasterRawData(activeRaw) && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200">
+                  Raster blueprint — calibrate scale on the drawing above, then use Polyline pipe trace and Fixture Count Pins to digitize plumbing quantities.
+                </div>
+              )}
               <div className="p-3.5 rounded-xl bg-zinc-900/70 border border-white/[0.08] space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                   <div className="min-w-0">
@@ -633,7 +854,7 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
                   }}
                   className="p-3 rounded-xl bg-zinc-900/60 hover:bg-zinc-900 border border-white/[0.08] space-y-2 cursor-pointer"
                 >
-                  <div className="flex items-center justify-between gap-2">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <input
                       value={fx.name}
                       onChange={(e) =>
@@ -641,18 +862,73 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
                           prev.map((f) => (f.id === fx.id ? { ...f, name: e.target.value } : f))
                         )
                       }
-                      className="bg-zinc-950 text-xs font-medium text-zinc-100 px-2.5 py-1 rounded-md border border-white/[0.08] flex-1"
+                      className="bg-zinc-950 text-xs font-medium text-zinc-100 px-2.5 py-1.5 sm:py-1 rounded-md border border-white/[0.08] flex-1 min-w-[140px]"
                     />
+                    <button
+                      type="button"
+                      title="Click on CAD to count pins for this fixture"
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        setIsSelectingBox(false);
+                        setPickPipeField(null);
+                        setCountTargetId(fx.id);
+                      }}
+                      className={`min-h-[36px] sm:min-h-0 px-2 py-1 rounded inline-flex items-center gap-1 text-[11px] font-medium transition-colors ${
+                        countTargetId === fx.id
+                          ? 'bg-amber-400 text-zinc-950'
+                          : 'bg-zinc-800 hover:bg-amber-400 hover:text-zinc-950 text-zinc-200'
+                      }`}
+                    >
+                      <MapPin className="w-3 h-3" />
+                      <span>Count</span>
+                    </button>
                     <button
                       onClick={(e) => {
                         e.stopPropagation();
+                        if (countTargetId === fx.id) setCountTargetId(null);
                         setFixtures((prev) => prev.filter((f) => f.id !== fx.id));
                       }}
-                      className="p-1 text-zinc-500 hover:text-rose-400"
+                      className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 text-zinc-500 hover:text-rose-400 inline-flex items-center justify-center"
                     >
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                  {fx.coords && fx.coords.length > 0 && (
+                    <div className="flex items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-300 border border-white/[0.08] tabular-nums">
+                        <span
+                          className="w-2 h-2 rounded-full"
+                          style={{ backgroundColor: fixturePinColor(fx.type) }}
+                        />
+                        <span>
+                          {fx.coords.length} {fx.coords.length === 1 ? 'pin' : 'pins'}
+                        </span>
+                        <button
+                          type="button"
+                          title="Clear pins and subtract from count"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const pinCount = fx.coords?.length || 0;
+                            setFixtures((prev) =>
+                              prev.map((f) =>
+                                f.id === fx.id
+                                  ? {
+                                      ...f,
+                                      coords: undefined,
+                                      count: Math.max(0, f.count - pinCount),
+                                    }
+                                  : f
+                              )
+                            );
+                            showToast(`Cleared ${pinCount} pin(s) from ${fx.name}`);
+                          }}
+                          className="min-w-[24px] min-h-[24px] sm:min-w-0 sm:min-h-0 ml-0.5 text-zinc-400 hover:text-rose-400 inline-flex items-center justify-center"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    </div>
+                  )}
                   <div className="grid grid-cols-1 sm:grid-cols-2 gap-2 text-xs tabular-nums">
                     <select
                       value={fx.type}
@@ -695,19 +971,27 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
 
           {step === 'specs' && (
             <div className="space-y-4 text-xs tabular-nums">
+              <RatePresetBar
+                discipline="plumbing"
+                currentParams={params}
+                onApplyRates={(rates) =>
+                  setParams((prev) => mergeRatePresetIntoParams(prev, rates, 'plumbing'))
+                }
+                showToast={showToast}
+              />
               <div className="p-3.5 rounded-xl bg-zinc-900/60 border border-white/[0.08] space-y-3">
                 <h3 className="font-medium text-zinc-200">Pipe run lengths (m) — click ruler to add from CAD</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
                   {(
                     [
-                      { field: 'supplyCpvc15M', label: 'CPVC 15mm (m)' },
-                      { field: 'supplyCpvc20M', label: 'CPVC 20mm (m)' },
-                      { field: 'supplyCpvc25M', label: 'CPVC 25mm (m)' },
-                      { field: 'drainPvc75M', label: 'SWR PVC 75mm (m)' },
-                      { field: 'drainPvc110M', label: 'SWR PVC 110mm (m)' },
+                      { field: 'supplyCpvc15M', label: 'CPVC 15mm (m)', color: '#38bdf8' },
+                      { field: 'supplyCpvc20M', label: 'CPVC 20mm (m)', color: '#0ea5e9' },
+                      { field: 'supplyCpvc25M', label: 'CPVC 25mm (m)', color: '#0284c7' },
+                      { field: 'drainPvc75M', label: 'SWR PVC 75mm (m)', color: '#a78bfa' },
+                      { field: 'drainPvc110M', label: 'SWR PVC 110mm (m)', color: '#c084fc' },
                     ] as const
                   ).map((item) => (
-                    <label key={item.field} className="space-y-1">
+                    <div key={item.field} className="space-y-1">
                       <span className="text-zinc-400">{item.label}</span>
                       <div className="flex gap-1">
                         <input
@@ -722,15 +1006,31 @@ export const PlumbingEstimatorPage: React.FC<PlumbingEstimatorPageProps> = ({
                           onClick={() =>
                             setPickPipeField({
                               field: item.field,
-                              label: `Click 2 points on CAD to add ${item.label}`,
+                              label: `Trace ${item.label} corners on CAD (OSNAP)`,
                             })
                           }
-                          className="px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200"
+                          className="min-w-[34px] px-2 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center justify-center"
+                          title={`Trace multi-segment ${item.label} run on CAD`}
                         >
                           <Ruler className="w-3.5 h-3.5" />
                         </button>
                       </div>
-                    </label>
+                      <TracedRunsChip
+                        runs={tracedRuns.filter((r) => r.category === item.field)}
+                        color={item.color}
+                        onDeleteRun={(runId) => {
+                          const target = tracedRuns.find((r) => r.id === runId);
+                          if (!target) return;
+                          setTracedRuns((prev) => prev.filter((r) => r.id !== runId));
+                          const cur = params[item.field] || 0;
+                          updateParam(
+                            item.field,
+                            Math.max(0, Math.round((cur - target.lengthM) * 10) / 10)
+                          );
+                          showToast(`Removed ${item.label} run (-${target.lengthM.toFixed(1)} m)`);
+                        }}
+                      />
+                    </div>
                   ))}
                 </div>
               </div>

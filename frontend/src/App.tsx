@@ -9,6 +9,7 @@ import {
   Trash2,
   Lock,
   LogIn,
+  Calculator,
 } from 'lucide-react';
 import { OpenCadViewer } from './components/OpenCadViewer';
 import { StructuralEstimatorPage } from './components/StructuralEstimator/StructuralEstimatorPage';
@@ -21,6 +22,9 @@ import { AppHeader } from './components/dashboard/AppHeader';
 import { GuestLandingView } from './components/dashboard/GuestLandingView';
 import { ProjectSidebar } from './components/dashboard/ProjectSidebar';
 import { PlanCard } from './components/dashboard/PlanCard';
+import { ProjectMasterBoqView } from './components/dashboard/ProjectMasterBoqView';
+import { SiblingPlanOption } from './components/estimators/shared/revisionOverlay';
+import { isRasterFile } from './components/estimators/shared/rasterCalibration';
 import { AuthModal } from './components/modals/AuthModal';
 import { ProfileModal } from './components/modals/ProfileModal';
 import { UploadPlanModal } from './components/modals/UploadPlanModal';
@@ -77,6 +81,7 @@ export function App() {
   const [searchQuery, setSearchQuery] = useState<string>('');
   const [selectedProject, setSelectedProject] = useState<string>('ALL');
   const [selectedDiscipline, setSelectedDiscipline] = useState<string>('ALL');
+  const [masterBoqProject, setMasterBoqProject] = useState<string | null>(null);
 
   // Active opened plan state
   const [activePlanPayload, setActivePlanPayload] = useState<{
@@ -404,13 +409,19 @@ export function App() {
     if (!files) return;
     const arr = Array.from(files).filter((f) => {
       const ext = f.name.toLowerCase();
-      return ext.endsWith('.dwg') || ext.endsWith('.dxf');
+      return ext.endsWith('.dwg') || ext.endsWith('.dxf') || isRasterFile(f);
     });
     if (arr.length === 0) return;
     setUploadDwgFiles((prev) => {
+      if (arr.some(isRasterFile)) {
+        const firstRaster = arr.find(isRasterFile)!;
+        handleFilePicked(firstRaster);
+        return [firstRaster];
+      }
       const existingNames = new Set(prev.map((p) => p.name));
-      const newOnes = arr.filter((f) => !existingNames.has(f.name));
-      const combined = [...prev, ...newOnes];
+      const newOnes = arr.filter((f) => !existingNames.has(f.name) && !isRasterFile(f));
+      const cleanPrev = prev.filter((p) => !isRasterFile(p));
+      const combined = [...cleanPrev, ...newOnes];
       if (combined.length > 0 && !uploadTitle) {
         handleFilePicked(combined[0]);
       }
@@ -551,14 +562,37 @@ export function App() {
   const handleUploadSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (uploadDwgFiles.length === 0) {
-      setUploadError('Please select one or more DWG/DXF files.');
+      setUploadError('Please select a DWG/DXF drawing or PDF/image blueprint.');
       return;
     }
 
     setUploading(true);
     setUploadError(null);
     try {
-      if (uploadDwgFiles.length > 1) {
+      if (uploadDwgFiles.length === 1 && isRasterFile(uploadDwgFiles[0])) {
+        if (!authSession) {
+          setUploadError('Please sign in to upload PDF or image blueprints.');
+          return;
+        }
+        const form = new FormData();
+        form.append('dwg_file', uploadDwgFiles[0]);
+        if (uploadTitle.trim()) form.append('name', uploadTitle.trim());
+        if (uploadProject.trim()) form.append('project_name', uploadProject.trim());
+        form.append('discipline', uploadDiscipline);
+        const data = await runUploadWithProgress('/api/plans', form, uploadDwgFiles[0]);
+        setShowUploadModal(false);
+        setUploadDwgFiles([]);
+        setUploadTitle('');
+        setUploadProject('');
+        setDisciplineAutoDetected(false);
+        await fetchVaultPlans();
+        setViewerInitialMeasure(false);
+        setActivePlanPayload(data);
+        if (data?.plan?.id) {
+          window.history.pushState({ planId: data.plan.id }, '', `?planId=${data.plan.id}`);
+        }
+        showToast('Blueprint uploaded — calibrate scale to begin takeoff');
+      } else if (uploadDwgFiles.length > 1) {
         const form = new FormData();
         uploadDwgFiles.forEach((f) => form.append('dwg_files', f));
         const parsed = await runUploadWithProgress('/api/plans/preview-multi', form, uploadDwgFiles[0]);
@@ -1027,6 +1061,60 @@ export function App() {
     }
   };
 
+  const handleCalibrateScale = useCallback(
+    async (scaleToM: number, applyAllSheets: boolean) => {
+      if (!activePlanPayload) return;
+      if (activePlanPayload.isGuest) {
+        setActivePlanPayload((prev) => {
+          if (!prev) return null;
+          return {
+            ...prev,
+            plan: { ...prev.plan, scale_to_m: scaleToM },
+            raw: { ...prev.raw, scale_to_m: scaleToM, is_calibrated: true, unit_name: 'm' },
+          };
+        });
+        showToast('Scale calibrated for preview');
+        return;
+      }
+      const res = await authFetch(`/api/plans/${activePlanPayload.plan.id}`, {
+        method: 'PATCH',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          scale_to_m: scaleToM,
+          active_sheet_id: activePlanPayload.plan.active_sheet_id,
+          apply_scale_all_sheets: applyAllSheets,
+        }),
+      });
+      if (res.ok) {
+        const data = await res.json();
+        setActivePlanPayload(data);
+        showToast('Scale calibrated');
+      } else {
+        const err = await res.json().catch(() => ({}));
+        showToast(err.detail || 'Failed to save scale calibration');
+      }
+    },
+    [activePlanPayload]
+  );
+
+  const handleLoadSiblingPlanRaw = useCallback(async (planId: number) => {
+    const res = await authFetch(`/api/plans/${planId}`);
+    if (!res.ok) throw new Error('Failed to load comparison plan');
+    const data = await res.json();
+    return data.raw || data.fullRaw || null;
+  }, []);
+
+  const siblingPlansForActive: SiblingPlanOption[] = activePlanPayload?.plan
+    ? plans
+        .filter(
+          (pl) =>
+            pl.id !== activePlanPayload.plan.id &&
+            (pl.project_name || 'Default Project') ===
+              (activePlanPayload.plan.project_name || 'Default Project')
+        )
+        .map((pl) => ({ id: pl.id, name: pl.name, discipline: pl.discipline }))
+    : [];
+
   const projectScopedPlans = plans.filter((p) => {
     if (selectedProject !== 'ALL' && (p.project_name || 'Default Project') !== selectedProject) {
       return false;
@@ -1094,6 +1182,9 @@ export function App() {
             plan={activePlanPayload.plan}
             rawData={activePlanPayload.raw}
             fullRawData={activePlanPayload.fullRaw || activePlanPayload.raw}
+            siblingPlans={siblingPlansForActive}
+            onLoadSiblingPlanRaw={activePlanPayload.isGuest ? undefined : handleLoadSiblingPlanRaw}
+            onCalibrateScale={handleCalibrateScale}
             isGuest={activePlanPayload.isGuest}
             onBack={handleEstimatorBack}
             onSaveEstimate={(est) => handleSaveDisciplineEstimate('structural_estimate', est)}
@@ -1106,6 +1197,9 @@ export function App() {
             plan={activePlanPayload.plan}
             rawData={activePlanPayload.raw}
             fullRawData={activePlanPayload.fullRaw || activePlanPayload.raw}
+            siblingPlans={siblingPlansForActive}
+            onLoadSiblingPlanRaw={activePlanPayload.isGuest ? undefined : handleLoadSiblingPlanRaw}
+            onCalibrateScale={handleCalibrateScale}
             isGuest={activePlanPayload.isGuest}
             onBack={handleEstimatorBack}
             onSaveEstimate={(est) => handleSaveDisciplineEstimate('architectural_estimate', est)}
@@ -1118,6 +1212,9 @@ export function App() {
             plan={activePlanPayload.plan}
             rawData={activePlanPayload.raw}
             fullRawData={activePlanPayload.fullRaw || activePlanPayload.raw}
+            siblingPlans={siblingPlansForActive}
+            onLoadSiblingPlanRaw={activePlanPayload.isGuest ? undefined : handleLoadSiblingPlanRaw}
+            onCalibrateScale={handleCalibrateScale}
             isGuest={activePlanPayload.isGuest}
             onBack={handleEstimatorBack}
             onSaveEstimate={(est) => handleSaveDisciplineEstimate('electrical_estimate', est)}
@@ -1130,6 +1227,9 @@ export function App() {
             plan={activePlanPayload.plan}
             rawData={activePlanPayload.raw}
             fullRawData={activePlanPayload.fullRaw || activePlanPayload.raw}
+            siblingPlans={siblingPlansForActive}
+            onLoadSiblingPlanRaw={activePlanPayload.isGuest ? undefined : handleLoadSiblingPlanRaw}
+            onCalibrateScale={handleCalibrateScale}
             isGuest={activePlanPayload.isGuest}
             onBack={handleEstimatorBack}
             onSaveEstimate={(est) => handleSaveDisciplineEstimate('plumbing_estimate', est)}
@@ -1142,6 +1242,9 @@ export function App() {
             plan={activePlanPayload.plan}
             rawData={activePlanPayload.raw}
             fullRawData={activePlanPayload.fullRaw || activePlanPayload.raw}
+            siblingPlans={siblingPlansForActive}
+            onLoadSiblingPlanRaw={activePlanPayload.isGuest ? undefined : handleLoadSiblingPlanRaw}
+            onCalibrateScale={handleCalibrateScale}
             isGuest={activePlanPayload.isGuest}
             onBack={handleEstimatorBack}
             onSaveEstimate={(est) => handleSaveDisciplineEstimate('fire_estimate', est)}
@@ -1172,6 +1275,10 @@ export function App() {
           <OpenCadViewer
             plan={p}
             rawData={activePlanPayload.raw}
+            fullRawData={activePlanPayload.fullRaw || activePlanPayload.raw}
+            siblingPlans={siblingPlansForActive}
+            onLoadSiblingPlanRaw={activePlanPayload.isGuest ? undefined : handleLoadSiblingPlanRaw}
+            onCalibrateScale={handleCalibrateScale}
             initialMeasure={viewerInitialMeasure}
             isGuest={activePlanPayload.isGuest}
             onOpenEstimator={(discipline) => {
@@ -1341,6 +1448,33 @@ export function App() {
     );
   }
 
+  if (masterBoqProject) {
+    return (
+      <>
+        {toastNode}
+        <ProjectMasterBoqView
+          projectName={masterBoqProject}
+          authFetch={authFetch}
+          onBack={() => setMasterBoqProject(null)}
+          onOpenEstimator={(planId, discipline) => {
+            setMasterBoqProject(null);
+            openPlanById(planId, false, true).then((loaded) => {
+              if (loaded) {
+                setActiveEstimatorDiscipline(discipline);
+                if (discipline === 'structural') setIsStructuralEstimatorOpen(true);
+                const params = new URLSearchParams(window.location.search);
+                params.set('planId', String(planId));
+                params.set('view', discipline);
+                window.history.pushState({ planId, view: discipline }, '', `?${params.toString()}`);
+              }
+            });
+          }}
+          showToast={showToast}
+        />
+      </>
+    );
+  }
+
   return (
     <div className="min-h-[100dvh] flex flex-col bg-[#111315] text-zinc-100 pb-20 sm:pb-8 overflow-x-hidden">
       {toastNode}
@@ -1468,6 +1602,14 @@ export function App() {
                   </span>
                   {selectedProject !== 'ALL' && (
                     <div className="flex items-center gap-1 text-[11px] text-zinc-400 shrink-0">
+                      <button
+                        onClick={() => setMasterBoqProject(selectedProject)}
+                        className="min-h-[36px] px-2.5 rounded-lg bg-zinc-950 hover:bg-zinc-800 border border-white/[0.08] text-amber-400 hover:text-amber-300 inline-flex items-center justify-center gap-1.5 transition font-medium"
+                        title="Open Cross-Discipline Master BOQ"
+                      >
+                        <Calculator className="w-3.5 h-3.5" />
+                        <span>Master BOQ</span>
+                      </button>
                       <button
                         onClick={() =>
                           setRenameProjectModal({

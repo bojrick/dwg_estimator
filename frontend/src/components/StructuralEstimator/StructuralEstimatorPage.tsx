@@ -1,8 +1,9 @@
-import React, { useState, useEffect, useMemo, useCallback } from 'react';
+import React, { useState, useEffect, useMemo, useCallback, useRef } from 'react';
+import { SiblingPlanOption } from '../estimators/shared/revisionOverlay';
+import { isRasterRawData } from '../estimators/shared/rasterCalibration';
 import {
   ArrowLeft,
   Save,
-  Download,
   Printer,
   Trash2,
   Table as TableIcon,
@@ -43,6 +44,11 @@ import {
   BoxCoords,
 } from './cadTableParser';
 import { ScheduleTableModal } from './ScheduleTableModal';
+import { RatePresetBar } from '../estimators/shared/RatePresetBar';
+import {
+  mergeRatePresetIntoParams,
+  useAutoApplyDefaultPreset,
+} from '../estimators/shared/ratePresets';
 import { LongitudinalSectionDrawer } from './LongitudinalSectionDrawer';
 import { GuidedWorkflowBar } from './GuidedWorkflowBar';
 import { MemberCatalogStep } from './MemberCatalogStep';
@@ -60,18 +66,27 @@ import {
   extractContinuousBeamSpansFromWindow,
 } from './cadGeometryEngine';
 import { authFetch } from '../../auth';
-import { CadEstimatorCanvas, WorldBBox } from '../estimators/shared/CadEstimatorCanvas';
+import {
+  CadEstimatorCanvas,
+  CadEstimatorCanvasHandle,
+  WorldBBox,
+} from '../estimators/shared/CadEstimatorCanvas';
 import { VersionHistoryControl } from '../estimators/shared/VersionHistoryControl';
 import {
   useMobileWorkstationView,
   MobileViewModeBar,
   getWorkstationPaneClasses,
+  ExportMenuButton,
 } from '../estimators/shared/EstimatorWorkstationShell';
+import { exportTakeoffReport, ReportExportPayload } from '../estimators/shared/reportExport';
 
 interface StructuralEstimatorPageProps {
   plan: any;
   rawData: any;
   fullRawData?: any;
+  siblingPlans?: SiblingPlanOption[];
+  onLoadSiblingPlanRaw?: (planId: number) => Promise<any>;
+  onCalibrateScale?: (scaleToM: number, applyAllSheets: boolean) => Promise<void> | void;
   isGuest?: boolean;
   onBack: () => void;
   onSaveEstimate: (estimate: StructuralEstimateState) => Promise<void>;
@@ -84,6 +99,9 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
   plan,
   rawData: initialRawData,
   fullRawData,
+  siblingPlans,
+  onLoadSiblingPlanRaw,
+  onCalibrateScale,
   onBack,
   onSaveEstimate,
   showToast,
@@ -232,6 +250,8 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
   const [highlightedMark, setHighlightedMark] = useState<string | null>(null);
   const [inspectingTable, setInspectingTable] = useState<ExtractedCadTable | null>(null);
   const [isSaving, setIsSaving] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const canvasRef = useRef<CadEstimatorCanvasHandle | null>(null);
 
   const [toolMode, setToolMode] = useState<
     'pan' | 'select_table' | 'pick_span' | 'select_layout' | 'select_cross_section' | 'select_longitudinal_section'
@@ -263,6 +283,13 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
       },
     }));
   };
+
+  useAutoApplyDefaultPreset('structural', !plan?.structural_estimate?.parameters, (rates) => {
+    setEstimateState((prev) => ({
+      ...prev,
+      parameters: mergeRatePresetIntoParams(prev.parameters, rates, 'structural'),
+    }));
+  });
 
   const toggleAllowedDiameter = (dia: number) => {
     const current = estimateState.parameters.allowedDiameters || PROJECT_DIAMETER_CHOICES;
@@ -1059,6 +1086,97 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
 
   const params = estimateState.parameters;
 
+  const handleExportReport = async (format: 'xlsx' | 'pdf') => {
+    let canvasPng: string | null = null;
+    if (format === 'pdf') {
+      canvasPng = canvasRef.current?.captureCanvasPng() ?? null;
+      if (!canvasPng) {
+        showToast('Switch to Drawing or Split view first to capture the CAD snapshot for PDF export');
+        return;
+      }
+    }
+
+    const lineItems = [
+      {
+        category: 'Reinforcement',
+        item: `Rebar Steel (${params.steelGrade || 'Fe500D'} incl. ${params.wastagePct}% wastage)`,
+        qty: takeoffTotals.totalWeightWithWastageKg,
+        unit: 'kg',
+        rate: params.steelRatePerKg,
+      },
+      ...(concreteFormworkSummary.totalConcreteM3 > 0
+        ? [
+            {
+              category: 'Concrete',
+              item: `RCC Concrete (${params.concreteGrade || 'M25'})`,
+              qty: concreteFormworkSummary.totalConcreteM3,
+              unit: 'm³',
+              rate: params.concreteRatePerM3 ?? 6500,
+            },
+          ]
+        : []),
+      ...(concreteFormworkSummary.totalFormworkM2 > 0
+        ? [
+            {
+              category: 'Formwork',
+              item: 'Shuttering / Formwork',
+              qty: concreteFormworkSummary.totalFormworkM2,
+              unit: 'm²',
+              rate: params.formworkRatePerM2 ?? 450,
+            },
+          ]
+        : []),
+    ];
+
+    const payload: ReportExportPayload = {
+      plan_name: plan?.name || 'Structural BBS',
+      project_name: plan?.project_name || '',
+      sheet_name: activeSheet?.name || 'Structural Sheet',
+      discipline: 'Structural',
+      currency: params.currency,
+      notes: estimateState.notes || '',
+      summary_metrics: [
+        { label: 'Total Steel (incl. wastage)', value: `${takeoffTotals.totalWeightWithWastageTonnes} t` },
+        { label: 'Concrete Volume', value: `${concreteFormworkSummary.totalConcreteM3.toFixed(2)} m³` },
+        { label: 'Formwork Area', value: `${concreteFormworkSummary.totalFormworkM2.toFixed(2)} m²` },
+        { label: 'Defined Members', value: String(definedMembers.length) },
+      ],
+      line_items: lineItems,
+      schedules: [
+        {
+          title: 'Diameter-wise Rebar Summary',
+          headers: ['Dia (mm)', 'Total Length (m)', 'Total Weight (kg)', 'With Wastage (kg)'],
+          rows: diameterSummary.map((d) => [
+            d.diameter,
+            Number(d.totalLengthM.toFixed(2)),
+            Number(d.totalWeightKg.toFixed(2)),
+            Number((d.totalWeightKg * (1 + (params.wastagePct || 0) / 100)).toFixed(2)),
+          ]),
+        },
+      ],
+      legend_items: [
+        { label: 'Structural Members', color: '#f59e0b' },
+        { label: 'Highlighted Mark', color: '#38bdf8' },
+        { label: 'Layout Scope Box', color: '#10b981' },
+      ],
+      canvas_png_base64: canvasPng,
+    };
+
+    setIsExporting(true);
+    try {
+      await exportTakeoffReport(
+        format,
+        payload,
+        `${plan?.name || 'structural'}_BBS_Takeoff`
+      );
+      showToast(`Exported ${format.toUpperCase()} report`);
+    } catch (err: any) {
+      showToast(err?.message || `Failed to export ${format.toUpperCase()}`);
+    } finally {
+      setIsExporting(false);
+    }
+  };
+
   return (
     <div className="h-[100dvh] flex flex-col bg-zinc-950 text-zinc-100 overflow-hidden font-sans pb-[env(safe-area-inset-bottom)] lg:pb-0">
       {/* Top Bar */}
@@ -1115,16 +1233,12 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
             />
           </div>
 
-          <button
-            type="button"
-            onClick={handleExportBbsCsv}
-            disabled={bbsItems.length === 0}
-            title="Export BBS CSV"
-            className="inline-flex items-center justify-center gap-1.5 h-9 min-w-[36px] lg:h-auto lg:min-w-0 px-2 sm:px-2.5 py-1.5 rounded-lg bg-zinc-900 border border-zinc-800 hover:bg-zinc-800 disabled:opacity-40 text-zinc-200 text-xs font-medium transition"
-          >
-            <Download className="w-3.5 h-3.5 text-zinc-400" />
-            <span className="hidden sm:inline">CSV</span>
-          </button>
+          <ExportMenuButton
+            onExportCsv={handleExportBbsCsv}
+            onExportXlsx={() => handleExportReport('xlsx')}
+            onExportPdf={() => handleExportReport('pdf')}
+            isExporting={isExporting}
+          />
 
           <button
             type="button"
@@ -1166,10 +1280,16 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
         {/* Left Pane: Shared Interactive CAD Canvas (All Sheets, Measure, Clean LOD, Layers) */}
         <div className={`${canvasClass} bg-zinc-950 min-w-0`}>
           <CadEstimatorCanvas
+            ref={canvasRef}
             rawData={activeRaw}
+            fullRawData={fullRawData || initialRawData}
             sheets={sheets}
             activeSheetId={activeSheetId}
             onSelectSheetId={setActiveSheetId}
+            siblingPlans={siblingPlans}
+            onLoadSiblingPlanRaw={onLoadSiblingPlanRaw}
+            onCalibrateScale={onCalibrateScale}
+            shareToken={plan?.share_token}
             highlightedMark={highlightedMark}
             layoutBox={layoutBoundingBox}
             boxSelectLabel={
@@ -1203,7 +1323,13 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
         <div className={`${panelClass} bg-zinc-900 min-w-0`}>
           {/* STEP 1: PROJECT SETUP, STEEL PRICING, STOCK CONSTRAINTS & IS CODE ASSUMPTIONS */}
           {currentStep === 'scope' && (
-            <ProjectScopeStep
+            <>
+              {isRasterRawData(activeRaw) && (
+                <div className="mx-4 mt-4 p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200">
+                  Raster blueprint — calibrate scale on the drawing first, then define structural member dimensions and bars manually.
+                </div>
+              )}
+              <ProjectScopeStep
               selectedScope={selectedScope}
               onSelectScope={setSelectedScope}
               params={params}
@@ -1230,7 +1356,21 @@ export const StructuralEstimatorPage: React.FC<StructuralEstimatorPageProps> = (
                 }))
               }
               onContinue={() => setCurrentStep('catalog')}
+              presetBar={
+                <RatePresetBar
+                  discipline="structural"
+                  currentParams={estimateState.parameters}
+                  onApplyRates={(rates) =>
+                    setEstimateState((prev) => ({
+                      ...prev,
+                      parameters: mergeRatePresetIntoParams(prev.parameters, rates, 'structural'),
+                    }))
+                  }
+                  showToast={showToast}
+                />
+              }
             />
+            </>
           )}
 
           {/* STEP 2: MEMBERS & SIZES (Zero-Scroll Component) */}

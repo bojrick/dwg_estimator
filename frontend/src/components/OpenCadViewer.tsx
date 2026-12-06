@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import { apiUrl, authFetch } from '../auth';
 import {
   ArrowLeft,
@@ -8,6 +8,7 @@ import {
   ZoomIn,
   ZoomOut,
   Layers,
+  GitCompare,
   Share2,
   FileCode2,
   Upload,
@@ -27,6 +28,28 @@ import {
   Crosshair,
 } from 'lucide-react';
 import { PlanDiscipline, DISCIPLINES } from '../types/plan';
+import { cropRawDataToSheet } from './SheetSelectorModal';
+import { RevisionOverlayPopover } from './estimators/shared/RevisionOverlayPopover';
+import {
+  OverlayAlignMode,
+  OverlayColorMode,
+  OverlayTransform,
+  SiblingPlanOption,
+  applyOverlayTransform,
+  collectOverlaySnapPoints,
+  computeDefaultOverlayTransform,
+  computeOnePointTransform,
+  computeTwoPointSimilarityTransform,
+  drawRevisionOverlayEntities,
+  IDENTITY_OVERLAY_TRANSFORM,
+  invertOverlayTransform,
+} from './estimators/shared/revisionOverlay';
+import {
+  CalibrationUnit,
+  computeScaleToMFromTwoPoints,
+  isRasterRawData,
+  useRasterBackdropImage,
+} from './estimators/shared/rasterCalibration';
 
 export type ViewerTabMode = 'dwg';
 type ToolMode = 'pan' | 'measure';
@@ -129,6 +152,10 @@ export function computePolygonAreaAndPerimeter(pts: [number, number][]): {
 interface OpenCadViewerProps {
   plan: any;
   rawData: any;
+  fullRawData?: any;
+  siblingPlans?: SiblingPlanOption[];
+  onLoadSiblingPlanRaw?: (planId: number) => Promise<any>;
+  onCalibrateScale?: (scaleToM: number, applyAllSheets: boolean) => Promise<void> | void;
   initialTab?: ViewerTabMode;
   initialMeasure?: boolean;
   onBack: () => void;
@@ -155,6 +182,10 @@ const UNIT_OPTIONS = [
 export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
   plan,
   rawData,
+  fullRawData,
+  siblingPlans = [],
+  onLoadSiblingPlanRaw,
+  onCalibrateScale,
   initialTab = 'dwg',
   initialMeasure = false,
   onBack,
@@ -182,6 +213,30 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
 
   const [hiddenLayers, setHiddenLayers] = useState<Set<string>>(new Set());
   const [showLayersSheet, setShowLayersSheet] = useState<boolean>(false);
+  const [showComparePopover, setShowComparePopover] = useState<boolean>(false);
+  const [compareSourceKind, setCompareSourceKind] = useState<'sheet' | 'plan'>('sheet');
+  const [compareSourceId, setCompareSourceId] = useState<string | null>(null);
+  const [compareRaw, setCompareRaw] = useState<any>(null);
+  const [compareLoading, setCompareLoading] = useState<boolean>(false);
+  const [compareError, setCompareError] = useState<string | null>(null);
+  const [compareColorMode, setCompareColorMode] = useState<OverlayColorMode>('diff');
+  const [compareOpacity, setCompareOpacity] = useState<number>(0.75);
+  const [compareAlignMode, setCompareAlignMode] = useState<OverlayAlignMode>('auto');
+  const [manualOverlayTransform, setManualOverlayTransform] = useState<OverlayTransform | null>(null);
+  const [alignStep, setAlignStep] = useState<0 | 1 | 2 | 3 | 4>(0);
+  const [alignPts, setAlignPts] = useState<{
+    base1?: [number, number];
+    ov1Raw?: [number, number];
+    base2?: [number, number];
+  }>({});
+  const planRawCacheRef = useRef<Map<number, any>>(new Map());
+  const rasterImg = useRasterBackdropImage(rawData, plan?.share_token);
+  const [calibrating, setCalibrating] = useState<boolean>(false);
+  const [calPts, setCalPts] = useState<[number, number][]>([]);
+  const [calDistInput, setCalDistInput] = useState<string>('3.0');
+  const [calUnit, setCalUnit] = useState<CalibrationUnit>('m');
+  const [calApplyAll, setCalApplyAll] = useState<boolean>(true);
+  const [calSaving, setCalSaving] = useState<boolean>(false);
   const [showDownloadMenu, setShowDownloadMenu] = useState<boolean>(false);
   const [showEstimatorMenu, setShowEstimatorMenu] = useState<boolean>(false);
   const [busyAction, setBusyAction] = useState<string | null>(null);
@@ -422,13 +477,99 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
     [hiddenLayers]
   );
 
+  const activeOverlayTransform = useMemo<OverlayTransform>(() => {
+    if (!compareRaw) return IDENTITY_OVERLAY_TRANSFORM;
+    if (compareAlignMode === 'manual' && manualOverlayTransform) return manualOverlayTransform;
+    return computeDefaultOverlayTransform(
+      rawData,
+      compareRaw,
+      compareAlignMode === 'manual' ? 'auto' : compareAlignMode
+    );
+  }, [rawData, compareRaw, compareAlignMode, manualOverlayTransform]);
+
+  const clearCompareOverlay = useCallback(() => {
+    setCompareSourceId(null);
+    setCompareRaw(null);
+    setCompareError(null);
+    setCompareLoading(false);
+    setCompareAlignMode('auto');
+    setManualOverlayTransform(null);
+    setAlignStep(0);
+    setAlignPts({});
+  }, []);
+
+  const handleSelectCompareSheet = useCallback(
+    (sheetId: string) => {
+      const sheetList = plan.sheets || rawData?.sheets || [];
+      const target = sheetList.find((s: any) => s.id === sheetId);
+      const sourcePool = fullRawData || rawData;
+      if (!target || !sourcePool) return;
+      setCompareSourceKind('sheet');
+      setCompareSourceId(sheetId);
+      setCompareError(null);
+      setCompareLoading(false);
+      setCompareAlignMode('auto');
+      setManualOverlayTransform(null);
+      setAlignStep(0);
+      setAlignPts({});
+      setCompareRaw(cropRawDataToSheet(sourcePool, target));
+    },
+    [plan.sheets, rawData, fullRawData]
+  );
+
+  const handleSelectComparePlan = useCallback(
+    async (planId: number) => {
+      if (!onLoadSiblingPlanRaw) return;
+      setCompareSourceKind('plan');
+      setCompareSourceId(String(planId));
+      setCompareError(null);
+      setCompareAlignMode('auto');
+      setManualOverlayTransform(null);
+      setAlignStep(0);
+      setAlignPts({});
+      const cached = planRawCacheRef.current.get(planId);
+      if (cached) {
+        setCompareRaw(cached);
+        setCompareLoading(false);
+        return;
+      }
+      setCompareLoading(true);
+      try {
+        const loaded = await onLoadSiblingPlanRaw(planId);
+        if (!loaded) throw new Error('Comparison plan has no CAD geometry');
+        planRawCacheRef.current.set(planId, loaded);
+        setCompareRaw(loaded);
+      } catch (err: any) {
+        setCompareError(err?.message || 'Failed to load comparison plan');
+        setCompareRaw(null);
+      } finally {
+        setCompareLoading(false);
+      }
+    },
+    [onLoadSiblingPlanRaw]
+  );
+
+  useEffect(() => {
+    setCalibrating(false);
+    setCalPts([]);
+  }, [plan.active_sheet_id]);
+
+  useEffect(() => {
+    if (compareSourceKind === 'sheet' && compareSourceId === (plan.active_sheet_id || '')) {
+      clearCompareOverlay();
+    }
+  }, [plan.active_sheet_id, compareSourceKind, compareSourceId, clearCompareOverlay]);
+
   const getEntityColor = useCallback(
     (rawHex: string): string => {
+      if (compareRaw && compareColorMode !== 'neutral') {
+        return compareColorMode === 'diff' ? '#38bdf8' : '#f43f5e';
+      }
       if (colorMode === 'blueprint') return '#38bdf8';
       if (colorMode === 'mono') return '#e2e8f0';
       return rawHex || '#f1f5f9';
     },
-    [colorMode]
+    [colorMode, compareRaw, compareColorMode]
   );
 
   const formatMeasurement = useCallback(
@@ -664,6 +805,15 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
         }
       };
 
+      if ((alignStep === 2 || alignStep === 4) && compareRaw) {
+        const ovPts = collectOverlaySnapPoints(compareRaw, activeOverlayTransform);
+        for (let i = 0; i < ovPts.length; i++) {
+          check(ovPts[i][0], ovPts[i][1], 'end');
+        }
+        snapKindRef.current = bestKind;
+        return bestPt;
+      }
+
       if (rawData.lines) {
         for (const ln of rawData.lines) {
           if (!isLayerVisible(ln.layer)) continue;
@@ -690,7 +840,7 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
       snapKindRef.current = bestKind;
       return bestPt;
     },
-    [rawData, zoom, isLayerVisible]
+    [rawData, zoom, isLayerVisible, alignStep, compareRaw, activeOverlayTransform]
   );
 
   const resolveOrthoPoint = useCallback(
@@ -955,6 +1105,17 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
       ctx.stroke();
     }
 
+    // Raster PDF/Image blueprint backdrop (world Y-up: (0, height_px) -> top-left, (width_px, 0) -> bottom-right)
+    if (rasterImg && isRasterRawData(rawData)) {
+      const rw = Number(rawData.width_px) || rasterImg.naturalWidth || rasterImg.width;
+      const rh = Number(rawData.height_px) || rasterImg.naturalHeight || rasterImg.height;
+      if (rw > 0 && rh > 0) {
+        const [sx0, sy0] = worldToScreen(0, rh);
+        const [sx1, sy1] = worldToScreen(rw, 0);
+        ctx.drawImage(rasterImg, sx0, sy0, sx1 - sx0, sy1 - sy0);
+      }
+    }
+
     const isFocusActive = Boolean(focusedMeasurementId);
     if (isFocusActive) {
       ctx.save();
@@ -1102,6 +1263,82 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
     }
 
     if (isFocusActive) {
+      ctx.restore();
+    }
+
+    // Revision Comparison Overlay Pass (strictly read-only)
+    if (compareRaw) {
+      const overlayTint =
+        compareColorMode === 'diff'
+          ? '#f43f5e'
+          : compareColorMode === 'swap'
+          ? '#38bdf8'
+          : null;
+      drawRevisionOverlayEntities(
+        ctx,
+        compareRaw,
+        activeOverlayTransform,
+        worldToScreen,
+        zoom,
+        { color: overlayTint, opacity: compareOpacity }
+      );
+    }
+
+    // 2-Point Overlay Alignment Pick Markers & live OSNAP ring
+    if (alignStep > 0) {
+      const drawMarker = (pt: [number, number], color: string, label: string) => {
+        const [sx, sy] = worldToScreen(pt[0], pt[1]);
+        ctx.save();
+        ctx.strokeStyle = color;
+        ctx.fillStyle = color;
+        ctx.lineWidth = 1.6;
+        ctx.beginPath();
+        ctx.arc(sx, sy, 5, 0, Math.PI * 2);
+        ctx.stroke();
+        ctx.font = '600 10px ui-monospace, SFMono-Regular, Menlo, monospace';
+        ctx.fillText(label, sx + 8, sy - 6);
+        ctx.restore();
+      };
+      if (alignPts.base1) drawMarker(alignPts.base1, '#38bdf8', 'B1');
+      if (alignPts.ov1Raw) {
+        drawMarker(applyOverlayTransform(alignPts.ov1Raw, activeOverlayTransform), '#f43f5e', 'O1');
+      }
+      if (alignPts.base2) drawMarker(alignPts.base2, '#38bdf8', 'B2');
+      if (snapPt) {
+        const [spx, spy] = worldToScreen(snapPt[0], snapPt[1]);
+        ctx.save();
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 1.6;
+        ctx.strokeRect(spx - 5, spy - 5, 10, 10);
+        ctx.restore();
+      }
+    }
+
+    // 2-Point Scale Calibration preview
+    if (calibrating && calPts.length >= 1) {
+      ctx.save();
+      const p1 = calPts[0];
+      const [sx1, sy1] = worldToScreen(p1[0], p1[1]);
+      const p2 = calPts.length >= 2 ? calPts[1] : snapPt || cursorWorld;
+      if (p2) {
+        const [sx2, sy2] = worldToScreen(p2[0], p2[1]);
+        ctx.strokeStyle = '#fbbf24';
+        ctx.lineWidth = 2;
+        if (calPts.length < 2) ctx.setLineDash([5, 4]);
+        ctx.beginPath();
+        ctx.moveTo(sx1, sy1);
+        ctx.lineTo(sx2, sy2);
+        ctx.stroke();
+        ctx.setLineDash([]);
+        ctx.fillStyle = '#fbbf24';
+        ctx.beginPath();
+        ctx.arc(sx2, sy2, 4.5, 0, Math.PI * 2);
+        ctx.fill();
+      }
+      ctx.fillStyle = '#fbbf24';
+      ctx.beginPath();
+      ctx.arc(sx1, sy1, 5, 0, Math.PI * 2);
+      ctx.fill();
       ctx.restore();
     }
 
@@ -1544,11 +1781,55 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
     orthoGuideRay,
     isOtrackEnabled,
     acquiredTrackPoints,
+    compareRaw,
+    compareColorMode,
+    compareOpacity,
+    activeOverlayTransform,
+    alignStep,
+    alignPts,
+    rasterImg,
+    calibrating,
+    calPts,
   ]);
 
   const lastTouchRef = useRef(0);
   const touchT0Ref = useRef(0);
+  const handleAlignPointClick = (wx: number, wy: number, isTouch = false) => {
+    if (alignStep <= 0 || !compareRaw) return false;
+    const snapped = findNearestSnapPoint(wx, wy, isTouch) || [wx, wy];
+    if (alignStep === 1) {
+      setAlignPts({ base1: snapped });
+      setAlignStep(2);
+    } else if (alignStep === 2) {
+      const ov1Raw = invertOverlayTransform(snapped, activeOverlayTransform);
+      setAlignPts((prev) => ({ ...prev, ov1Raw }));
+      setAlignStep(3);
+    } else if (alignStep === 3) {
+      setAlignPts((prev) => ({ ...prev, base2: snapped }));
+      setAlignStep(4);
+    } else if (alignStep === 4 && alignPts.base1 && alignPts.ov1Raw && alignPts.base2) {
+      const ov2Raw = invertOverlayTransform(snapped, activeOverlayTransform);
+      const nextTransform = computeTwoPointSimilarityTransform(
+        alignPts.base1,
+        alignPts.ov1Raw,
+        alignPts.base2,
+        ov2Raw
+      );
+      setManualOverlayTransform(nextTransform);
+      setCompareAlignMode('manual');
+      setAlignStep(0);
+      setAlignPts({});
+    }
+    return true;
+  };
+
   const placeMeasurePoint = (wx: number, wy: number, isTouch = false) => {
+    if (calibrating) {
+      const snapped = findNearestSnapPoint(wx, wy, isTouch) || [wx, wy];
+      setCalPts((prev) => (prev.length >= 2 ? [snapped] : [...prev, snapped]));
+      return;
+    }
+    if (handleAlignPointClick(wx, wy, isTouch)) return;
     if (measureSubMode === 'area-pick') {
       const shape = findClosedAreaAtPoint(wx, wy);
       setSelectedAreaShape(shape);
@@ -1596,7 +1877,9 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
     const [wx, wy] = screenToWorld(sx, sy);
     setCursorWorld([wx, wy]);
 
-    if (toolMode === 'measure' && !dragRef.current.active) {
+    if ((alignStep > 0 || calibrating) && !dragRef.current.active) {
+      setSnapPt(findNearestSnapPoint(wx, wy, false));
+    } else if (toolMode === 'measure' && !dragRef.current.active) {
       if (measureSubMode === 'area-pick') {
         setSnapPt(null);
         setOrthoGuideRay(null);
@@ -1672,7 +1955,7 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
     if (!dragRef.current.active) return;
     const wasMoved = dragRef.current.moved;
     dragRef.current.active = false;
-    if (!wasMoved && toolMode === 'measure') {
+    if (!wasMoved && (toolMode === 'measure' || alignStep > 0 || calibrating)) {
       const rect = e.currentTarget.getBoundingClientRect();
       const [wx, wy] = screenToWorld(e.clientX - rect.left, e.clientY - rect.top);
       placeMeasurePoint(wx, wy);
@@ -1761,7 +2044,7 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
     const tapX = dragRef.current.startX;
     const tapY = dragRef.current.startY;
     dragRef.current.active = false;
-    if (!wasMoved && Date.now() - touchT0Ref.current < 350 && toolMode === 'measure' && e.changedTouches.length === 1) {
+    if (!wasMoved && Date.now() - touchT0Ref.current < 350 && (toolMode === 'measure' || alignStep > 0 || calibrating) && e.changedTouches.length === 1) {
       const [wx, wy] = screenToWorld(tapX, tapY);
       placeMeasurePoint(wx, wy, true);
     }
@@ -2193,7 +2476,7 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
                 onTouchStart={handleTouchStart}
                 onTouchMove={handleTouchMove}
                 onTouchEnd={handleTouchEnd}
-                className={`w-full h-full block touch-none select-none ${toolMode === 'measure' ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
+                className={`w-full h-full block touch-none select-none ${toolMode === 'measure' || alignStep > 0 || calibrating ? 'cursor-crosshair' : 'cursor-grab active:cursor-grabbing'
                   }`}
               />
 
@@ -2217,6 +2500,146 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
                     title="Exit focus and show all (Esc)"
                   >
                     Show All (Esc)
+                  </button>
+                </div>
+              )}
+
+              {/* Uncalibrated Raster Prompt Banner */}
+              {isRasterRawData(rawData) && !rawData.is_calibrated && !calibrating && onCalibrateScale && (
+                <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center gap-2.5 bg-amber-500/15 backdrop-blur-md border border-amber-400/40 px-3.5 py-2 rounded-xl max-w-[94vw] text-xs">
+                  <span className="font-medium text-amber-200">
+                    Blueprint scale not calibrated — pick 2 points on a known dimension
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCalibrating(true);
+                      setCalPts([]);
+                      setToolMode('pan');
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-medium shrink-0"
+                  >
+                    Calibrate scale
+                  </button>
+                </div>
+              )}
+
+              {/* 2-Point Scale Calibration HUD */}
+              {calibrating && onCalibrateScale && (
+                <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center gap-2 bg-zinc-900/95 backdrop-blur-md border border-amber-400/40 px-3.5 py-2 rounded-xl max-w-[94vw] text-xs">
+                  <span className="font-medium text-zinc-100">
+                    {calPts.length === 0 && 'Calibrate 1/2: Click start of known dimension'}
+                    {calPts.length === 1 && 'Calibrate 2/2: Click end of known dimension'}
+                    {calPts.length === 2 &&
+                      `Span: ${Math.hypot(calPts[1][0] - calPts[0][0], calPts[1][1] - calPts[0][1]).toFixed(1)} px`}
+                  </span>
+                  {calPts.length === 2 && (
+                    <>
+                      <input
+                        type="number"
+                        min={0.001}
+                        step="any"
+                        value={calDistInput}
+                        onChange={(e) => setCalDistInput(e.target.value)}
+                        aria-label="Known real-world distance"
+                        className="w-20 px-2 py-1 rounded-lg bg-zinc-950 border border-white/[0.1] text-xs text-zinc-100 tabular-nums focus:outline-none focus:border-amber-400"
+                      />
+                      <select
+                        aria-label="Calibration unit"
+                        value={calUnit}
+                        onChange={(e) => setCalUnit(e.target.value as CalibrationUnit)}
+                        className="px-2 py-1 rounded-lg bg-zinc-950 border border-white/[0.1] text-xs text-zinc-200 focus:outline-none"
+                      >
+                        <option value="m">m</option>
+                        <option value="mm">mm</option>
+                        <option value="cm">cm</option>
+                        <option value="ft">ft</option>
+                        <option value="in">in</option>
+                      </select>
+                      {sheets.length > 1 && (
+                        <label className="inline-flex items-center gap-1 text-[11px] text-zinc-300 px-1">
+                          <input
+                            type="checkbox"
+                            checked={calApplyAll}
+                            onChange={(e) => setCalApplyAll(e.target.checked)}
+                            className="rounded border-zinc-700 bg-zinc-950 text-amber-400"
+                          />
+                          <span>All sheets</span>
+                        </label>
+                      )}
+                      <button
+                        type="button"
+                        disabled={calSaving}
+                        onClick={async () => {
+                          const scaleToM = computeScaleToMFromTwoPoints(
+                            calPts[0],
+                            calPts[1],
+                            Number(calDistInput),
+                            calUnit
+                          );
+                          if (!scaleToM) return;
+                          setCalSaving(true);
+                          try {
+                            await onCalibrateScale(scaleToM, calApplyAll);
+                            setCalibrating(false);
+                            setCalPts([]);
+                          } finally {
+                            setCalSaving(false);
+                          }
+                        }}
+                        className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 disabled:opacity-50 text-zinc-950 text-[11px] font-medium"
+                      >
+                        {calSaving ? 'Saving…' : 'Apply scale'}
+                      </button>
+                    </>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setCalibrating(false);
+                      setCalPts([]);
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] font-medium"
+                  >
+                    Cancel
+                  </button>
+                </div>
+              )}
+
+              {/* 2-Point Revision Overlay Alignment HUD */}
+              {alignStep > 0 && compareRaw && (
+                <div className="absolute top-3 left-1/2 -translate-x-1/2 z-30 flex flex-wrap items-center gap-2 bg-zinc-900/95 backdrop-blur-md border border-amber-400/40 px-3.5 py-2 rounded-xl max-w-[94vw] text-xs">
+                  <span className="font-medium text-zinc-100">
+                    {alignStep === 1 && 'Align Step 1/4: Click reference point 1 on active drawing'}
+                    {alignStep === 2 && 'Align Step 2/4: Click matching point 1 on overlay revision'}
+                    {alignStep === 3 && 'Align Step 3/4: Click reference point 2 on active drawing (or apply 1-pt shift)'}
+                    {alignStep === 4 && 'Align Step 4/4: Click matching point 2 on overlay revision'}
+                  </span>
+                  {alignStep === 3 && alignPts.base1 && alignPts.ov1Raw && (
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setManualOverlayTransform(
+                          computeOnePointTransform(alignPts.base1!, alignPts.ov1Raw!)
+                        );
+                        setCompareAlignMode('manual');
+                        setAlignStep(0);
+                        setAlignPts({});
+                      }}
+                      className="px-2.5 py-1 rounded-lg bg-amber-400 hover:bg-amber-300 text-zinc-950 text-[11px] font-medium"
+                    >
+                      Apply 1-pt shift
+                    </button>
+                  )}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setAlignStep(0);
+                      setAlignPts({});
+                    }}
+                    className="px-2.5 py-1 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 text-[11px] font-medium"
+                  >
+                    Cancel
                   </button>
                 </div>
               )}
@@ -2539,8 +2962,46 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
                   ))}
                 </select>
 
+                {onCalibrateScale && (
+                  <button
+                    onClick={() => {
+                      setCalibrating((v) => !v);
+                      setCalPts([]);
+                      setToolMode('pan');
+                    }}
+                    className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition shrink-0 active:scale-95 min-h-[40px] ${
+                      calibrating || (isRasterRawData(rawData) && !rawData.is_calibrated)
+                        ? 'bg-amber-400/15 text-amber-300 border border-amber-400/35'
+                        : 'text-zinc-300 hover:bg-zinc-800'
+                    }`}
+                    title="Calibrate scale from 2 known points"
+                  >
+                    <Crosshair className="w-3.5 h-3.5" />
+                    <span>Calibrate</span>
+                  </button>
+                )}
+
                 <button
-                  onClick={() => setShowLayersSheet((v) => !v)}
+                  onClick={() => {
+                    setShowComparePopover((v) => !v);
+                    setShowLayersSheet(false);
+                  }}
+                  className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition shrink-0 active:scale-95 min-h-[40px] ${
+                    showComparePopover || compareRaw
+                      ? 'bg-amber-400/15 text-amber-300 border border-amber-400/30'
+                      : 'text-zinc-300 hover:bg-zinc-800'
+                  }`}
+                  title="Compare drawing revisions (overlay)"
+                >
+                  <GitCompare className="w-3.5 h-3.5" />
+                  <span>Compare</span>
+                </button>
+
+                <button
+                  onClick={() => {
+                    setShowLayersSheet((v) => !v);
+                    setShowComparePopover(false);
+                  }}
                   className={`flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-xs font-medium transition shrink-0 active:scale-95 min-h-[40px] ${showLayersSheet ? 'bg-zinc-100 text-zinc-950' : 'text-zinc-300 hover:bg-zinc-800'
                     }`}
                 >
@@ -2558,6 +3019,41 @@ export const OpenCadViewer: React.FC<OpenCadViewerProps> = ({
                   {colorMode}
                 </button>
               </div>
+
+              {/* Revision Compare Popover */}
+              {showComparePopover && (
+                <div className="absolute inset-x-2 sm:inset-x-auto sm:left-1/2 sm:-translate-x-1/2 bottom-[calc(64px+env(safe-area-inset-bottom))] z-30 flex justify-center">
+                  <RevisionOverlayPopover
+                    sheets={sheets}
+                    activeSheetId={plan.active_sheet_id || ''}
+                    siblingPlans={siblingPlans}
+                    sourceKind={compareSourceKind}
+                    selectedSourceId={compareSourceId}
+                    onSelectSheet={handleSelectCompareSheet}
+                    onSelectPlan={handleSelectComparePlan}
+                    isLoadingSource={compareLoading}
+                    sourceError={compareError}
+                    colorMode={compareColorMode}
+                    onChangeColorMode={setCompareColorMode}
+                    opacity={compareOpacity}
+                    onChangeOpacity={setCompareOpacity}
+                    alignMode={compareAlignMode}
+                    onChangeAlignMode={(mode) => {
+                      setCompareAlignMode(mode);
+                      setManualOverlayTransform(null);
+                      setAlignStep(0);
+                      setAlignPts({});
+                    }}
+                    onStartTwoPointAlign={() => {
+                      setShowComparePopover(false);
+                      setAlignPts({});
+                      setAlignStep(1);
+                    }}
+                    onClear={clearCompareOverlay}
+                    onClose={() => setShowComparePopover(false)}
+                  />
+                </div>
+              )}
 
               {/* Slide-up Layer Drawer */}
               {showLayersSheet && (

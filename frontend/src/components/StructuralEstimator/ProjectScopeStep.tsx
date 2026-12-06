@@ -29,6 +29,7 @@ interface ProjectScopeStepProps {
   onViewTable: (table: ExtractedCadTable) => void;
   onDeleteTable: (tableId: string) => void;
   onContinue: () => void;
+  presetBar?: React.ReactNode;
 }
 
 export const ProjectScopeStep: React.FC<ProjectScopeStepProps> = ({
@@ -51,6 +52,7 @@ export const ProjectScopeStep: React.FC<ProjectScopeStepProps> = ({
   onViewTable,
   onDeleteTable,
   onContinue,
+  presetBar,
 }) => {
   return (
     <div className="h-full flex flex-col overflow-hidden">
@@ -98,6 +100,7 @@ export const ProjectScopeStep: React.FC<ProjectScopeStepProps> = ({
 
       {/* Fitted Middle Content: 2-Column Project & IS Code Setup + Schedule Tables */}
       <div className="flex-1 min-h-0 overflow-y-auto p-2.5 sm:p-3 space-y-3 text-xs">
+        {presetBar}
         {/* 2-Column Grid: Commercial Constraints vs IS 456 / 2502 / 13920 Assumptions */}
         <div className="grid grid-cols-1 xl:grid-cols-2 gap-3">
           {/* Card 1: Steel Pricing, Max Stock Length & Diameter Constraints */}

@@ -1,4 +1,6 @@
-import React, { useState, useMemo, useEffect, useCallback } from 'react';
+import React, { useState, useMemo, useEffect, useCallback, useRef } from 'react';
+import { SiblingPlanOption } from '../shared/revisionOverlay';
+import { isRasterRawData } from '../shared/rasterCalibration';
 import {
   Save,
   Plus,
@@ -11,6 +13,7 @@ import {
   AlertTriangle,
   ArrowRight,
   X,
+  MapPin,
 } from 'lucide-react';
 import {
   CURRENT_ELEC_INFERENCE_VERSION,
@@ -39,7 +42,19 @@ const ELEC_MARKER_META: Record<
 };
 import { calculateElectricalTakeoff } from './electricalMath';
 import { cropRawDataToSheet } from '../../SheetSelectorModal';
-import { CadEstimatorCanvas, WorldBBox } from '../shared/CadEstimatorCanvas';
+import {
+  CadEstimatorCanvas,
+  CadEstimatorCanvasHandle,
+  WorldBBox,
+  TracedLinearRun,
+  drawTracedLinearRuns,
+  toggleCountPin,
+  drawCountPins,
+} from '../shared/CadEstimatorCanvas';
+import { exportTakeoffReport, ReportExportPayload } from '../shared/reportExport';
+import { TracedRunsChip } from '../shared/TracedRunsChip';
+import { RatePresetBar } from '../shared/RatePresetBar';
+import { mergeRatePresetIntoParams, useAutoApplyDefaultPreset } from '../shared/ratePresets';
 import {
   analyzeCadLayers,
   inferElectricalFromCad,
@@ -51,6 +66,9 @@ interface ElectricalEstimatorPageProps {
   plan: any;
   rawData: any;
   fullRawData?: any;
+  siblingPlans?: SiblingPlanOption[];
+  onLoadSiblingPlanRaw?: (planId: number) => Promise<any>;
+  onCalibrateScale?: (scaleToM: number, applyAllSheets: boolean) => Promise<void> | void;
   isGuest?: boolean;
   onBack: () => void;
   onSaveEstimate: (estimate: any) => Promise<void>;
@@ -86,6 +104,9 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
   plan,
   rawData,
   fullRawData,
+  siblingPlans,
+  onLoadSiblingPlanRaw,
+  onCalibrateScale,
   onBack,
   onSaveEstimate,
   showToast,
@@ -134,7 +155,18 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
   const [pointFilterType, setPointFilterType] = useState<ElectricalPointType | 'all'>('all');
   const [isSelectingBox, setIsSelectingBox] = useState(false);
   const [pickingAvgRun, setPickingAvgRun] = useState(false);
+  const [pickingConduit, setPickingConduit] = useState(false);
+  const [countTargetId, setCountTargetId] = useState<string | null>(null);
+  const [tracedRuns, setTracedRuns] = useState<TracedLinearRun[]>(
+    () => savedState.by_sheet?.[activeSheetId]?.tracedRuns || savedState.tracedRuns || []
+  );
   const [isSaving, setIsSaving] = useState(false);
+  const [isExporting, setIsExporting] = useState(false);
+  const canvasRef = useRef<CadEstimatorCanvasHandle | null>(null);
+  const activeCountPoint = useMemo(
+    () => (countTargetId ? points.find((p) => p.id === countTargetId) || null : null),
+    [countTargetId, points]
+  );
 
   const masterRawData = useMemo(() => fullRawData || rawData || null, [fullRawData, rawData]);
   const activeSheet = useMemo(
@@ -163,6 +195,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
         roleOverrides,
         scanBox,
         measurementMode,
+        tracedRuns,
         notes,
         summary,
         updatedAt: new Date().toISOString(),
@@ -222,8 +255,10 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
       setRoleOverrides(target.roleOverrides || {});
       setScanBox(target.scanBox || null);
       setMeasurementMode(target.measurementMode || 'measured');
+      setTracedRuns(target.tracedRuns || []);
       setNotes(target.notes || '');
     } else if (masterRawData) {
+      setTracedRuns([]);
       const targetBox = targetStale ? target?.scanBox || null : null;
       const targetOv = targetStale ? target?.roleOverrides || roleOverrides : roleOverrides;
       setScanBox(targetBox);
@@ -254,7 +289,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
 
   const runCadInference = useCallback(
     (boxOverride?: WorldBBox | null, overridesOverride?: Record<string, string>, silent?: boolean) => {
-      if (!activeRaw) return;
+      if (!activeRaw || isRasterRawData(activeRaw)) return;
       const res = inferElectricalFromCad(
         activeRaw,
         boxOverride !== undefined ? boxOverride : scanBox,
@@ -290,6 +325,10 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
     setParams((prev) => ({ ...prev, [key]: val }));
   };
 
+  useAutoApplyDefaultPreset('electrical', !hasSavedEstimate, (rates) => {
+    setParams((prev) => mergeRatePresetIntoParams(prev, rates, 'electrical'));
+  });
+
   const handleRoleChange = (layerName: string, newRole: string) => {
     const next = { ...roleOverrides, [layerName]: newRole };
     setRoleOverrides(next);
@@ -310,6 +349,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
           roleOverrides,
           scanBox,
           measurementMode,
+          tracedRuns,
           notes,
           summary,
           updatedAt: new Date().toISOString(),
@@ -332,6 +372,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
           roleOverrides,
           scanBox,
           measurementMode,
+          tracedRuns,
           notes,
           summary,
         },
@@ -351,6 +392,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
           roleOverrides,
           scanBox,
           measurementMode,
+          tracedRuns,
           summary,
           by_sheet: updatedBySheet,
           versions: nextVersions,
@@ -373,6 +415,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
     if (snap.points) setPoints(snap.points);
     if (snap.roleOverrides) setRoleOverrides(snap.roleOverrides);
     setScanBox(snap.scanBox || null);
+    setTracedRuns(snap.tracedRuns || []);
     setNotes(snap.notes || '');
     showToast(`Restored v${v.versionNumber} (${v.sheetName})`);
   };
@@ -428,6 +471,63 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
     a.download = `${(plan?.title || plan?.name || 'electrical').replace(/\s+/g, '_')}_Electrical_BOQ.csv`;
     a.click();
     URL.revokeObjectURL(url);
+  };
+
+  const handleExportReport = async (format: 'xlsx' | 'pdf') => {
+    let canvasPng: string | null = null;
+    if (format === 'pdf') {
+      canvasPng = canvasRef.current?.captureCanvasPng() ?? null;
+      if (!canvasPng) {
+        showToast('Switch to Drawing or Split view first to capture the CAD snapshot for PDF export');
+        return;
+      }
+    }
+    const payload: ReportExportPayload = {
+      plan_name: plan?.title || plan?.name || 'Electrical Plan',
+      project_name: plan?.project_name || '',
+      sheet_name: activeSheetName,
+      discipline: 'Electrical',
+      currency: params.currency,
+      notes: notes.trim(),
+      summary_metrics: [
+        { label: 'Total Points', value: String(summary.totalPoints) },
+        { label: 'Conduit Length', value: `${summary.totalConduitLengthM.toFixed(1)} m` },
+        { label: 'Total FRLS Wire', value: `${summary.wire1_5M + summary.wire2_5M + summary.wire4_0M} m` },
+      ],
+      line_items: [
+        { category: 'Conduit', item: '25mm HMS PVC conduit & accessories', qty: summary.totalConduitLengthM, unit: 'm', rate: params.rateConduitPerM },
+        { category: 'Wiring', item: '1.5 sq.mm FRLS copper wire (lighting/fan)', qty: summary.wire1_5M, unit: 'm', rate: params.rateWire1_5PerM },
+        { category: 'Wiring', item: '2.5 sq.mm FRLS copper wire (6A circuit)', qty: summary.wire2_5M, unit: 'm', rate: params.rateWire2_5PerM },
+        { category: 'Wiring', item: '4.0 sq.mm FRLS copper wire (16A / AC)', qty: summary.wire4_0M, unit: 'm', rate: params.rateWire4_0PerM },
+        { category: 'Earthing', item: 'Green copper earth wire', qty: summary.earthWireM, unit: 'm', rate: 14 },
+        { category: 'Labor', item: 'Point wiring labor', qty: summary.totalPoints, unit: 'pts', rate: params.ratePerPointLabor },
+      ],
+      schedules: [
+        {
+          title: 'Electrical Point Schedule',
+          headers: ['Point Group', 'Type', 'Qty', 'Wall Drop (m)'],
+          rows: points.map((p) => [p.name, p.type, p.count, p.dropHeightM]),
+        },
+      ],
+      legend_items: [
+        ...(Object.values(ELEC_MARKER_META).map((m) => ({ label: m.label, color: m.color }))),
+        ...(tracedRuns.length > 0 ? [{ label: 'Traced Conduit Runs', color: '#22d3ee' }] : []),
+      ],
+      canvas_png_base64: canvasPng,
+    };
+    setIsExporting(true);
+    try {
+      await exportTakeoffReport(
+        format,
+        payload,
+        `${plan?.title || plan?.name || 'electrical'}_${activeSheetName}_BOQ`
+      );
+      showToast(`Exported ${format.toUpperCase()} report`);
+    } catch (err: any) {
+      showToast(err?.message || `Failed to export ${format.toUpperCase()}`);
+    } finally {
+      setIsExporting(false);
+    }
   };
 
   // IS 732 circuit loading audit
@@ -507,8 +607,23 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
         }
         ctx.restore();
       }
+      if (tracedRuns.length > 0) {
+        drawTracedLinearRuns(ctx, worldToScreen, zoom, tracedRuns);
+      }
+      if (countTargetId) {
+        const activePt = points.find((p) => p.id === countTargetId);
+        if (activePt?.coords?.length) {
+          drawCountPins(
+            ctx,
+            worldToScreen,
+            activePt.coords,
+            ELEC_MARKER_META[activePt.type].color,
+            true
+          );
+        }
+      }
     },
-    [points, pointFilterType, highlightedLayers, highlightedMark]
+    [points, pointFilterType, highlightedLayers, highlightedMark, tracedRuns, countTargetId]
   );
 
   return (
@@ -545,6 +660,9 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
       currency={params.currency}
       onRestoreVersion={handleRestoreVersion}
       onExportCsv={handleExportCsv}
+      onExportXlsx={() => handleExportReport('xlsx')}
+      onExportPdf={() => handleExportReport('pdf')}
+      isExporting={isExporting}
       onSave={handleSave}
       isSaving={isSaving}
       steps={[
@@ -555,13 +673,22 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
       ]}
       activeStep={step}
       onStepChange={setStep}
-      isCanvasToolActive={isSelectingBox || pickingAvgRun}
+      isCanvasToolActive={isSelectingBox || pickingAvgRun || pickingConduit || Boolean(countTargetId)}
       canvas={
         <CadEstimatorCanvas
+          ref={canvasRef}
           rawData={activeRaw}
+          fullRawData={masterRawData}
           sheets={sheets}
           activeSheetId={activeSheetId}
-          onSelectSheetId={handleSelectSheet}
+          onSelectSheetId={(nextId) => {
+            setCountTargetId(null);
+            handleSelectSheet(nextId);
+          }}
+          siblingPlans={siblingPlans}
+          onLoadSiblingPlanRaw={onLoadSiblingPlanRaw}
+          onCalibrateScale={onCalibrateScale}
+          shareToken={plan?.share_token}
           highlightedLayers={highlightedLayers}
           highlightedMark={highlightedMark}
           layoutBox={scanBox}
@@ -579,10 +706,80 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
             setPickingAvgRun(false);
             showToast(`Set average point run to ${distM.toFixed(2)} m`);
           }}
+          polylinePickLabel={
+            pickingConduit ? 'Trace conduit run corners on CAD (OSNAP)' : null
+          }
+          polylinePickColor="#22d3ee"
+          onPolylinePicked={({ points: pts, totalLengthM }) => {
+            if (pts.length < 2 || totalLengthM < 0.05) {
+              showToast('Traced conduit run must be at least 0.05 m — undo or add another corner');
+              return false;
+            }
+            const addedM = Math.round(totalLengthM * 10) / 10;
+            const newRun: TracedLinearRun = {
+              id: `elec_run_${Date.now()}`,
+              category: 'measuredConduitM',
+              points: pts,
+              lengthM: addedM,
+              color: '#22d3ee',
+            };
+            setTracedRuns((prev) => [...prev, newRun]);
+            const cur = params.measuredConduitM ?? 0;
+            setParams((prev) => ({
+              ...prev,
+              measuredConduitM: Math.round((cur + addedM) * 10) / 10,
+              useMeasuredConduit: true,
+            }));
+            setPickingConduit(false);
+            showToast(`Added ${addedM.toFixed(1)} m conduit run (${pts.length - 1} segs)`);
+          }}
+          countPickLabel={
+            activeCountPoint ? `Click on CAD to count "${activeCountPoint.name}"` : null
+          }
+          countPickCount={activeCountPoint?.count ?? 0}
+          countPickColor={
+            activeCountPoint ? ELEC_MARKER_META[activeCountPoint.type].color : '#f59e0b'
+          }
+          onCountClickWorld={(wx, wy, hitRadiusWorld) => {
+            if (!activeCountPoint) return;
+            const { nextCoords, action } = toggleCountPin(
+              activeCountPoint.coords || [],
+              wx,
+              wy,
+              hitRadiusWorld
+            );
+            setPoints((prev) =>
+              prev.map((p) =>
+                p.id === activeCountPoint.id
+                  ? {
+                      ...p,
+                      coords: nextCoords.length > 0 ? nextCoords : undefined,
+                      count: action === 'added' ? p.count + 1 : Math.max(0, p.count - 1),
+                    }
+                  : p
+              )
+            );
+          }}
+          onCountUndo={() => {
+            if (!activeCountPoint?.coords?.length) return;
+            setPoints((prev) =>
+              prev.map((p) =>
+                p.id === activeCountPoint.id && p.coords?.length
+                  ? {
+                      ...p,
+                      coords: p.coords.length > 1 ? p.coords.slice(0, -1) : undefined,
+                      count: Math.max(0, p.count - 1),
+                    }
+                  : p
+              )
+            );
+          }}
           renderCustomOverlay={renderElecOverlay}
           onCancelExternalTool={() => {
             setIsSelectingBox(false);
             setPickingAvgRun(false);
+            setPickingConduit(false);
+            setCountTargetId(null);
           }}
         />
       }
@@ -590,6 +787,11 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
         <>
           {step === 'scope' && (
             <>
+              {isRasterRawData(activeRaw) && (
+                <div className="p-3 rounded-xl bg-amber-500/10 border border-amber-400/30 text-[11px] text-amber-200">
+                  Raster blueprint — calibrate scale on the drawing above, then use Polyline conduit trace and Count Pins to digitize electrical quantities.
+                </div>
+              )}
               <div className="p-3.5 rounded-xl bg-zinc-900/70 border border-white/[0.08] space-y-3">
                 <div className="flex flex-col sm:flex-row sm:items-start sm:justify-between gap-3">
                   <div className="min-w-0">
@@ -814,8 +1016,28 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
                       </span>
                     )}
                     <button
+                      type="button"
+                      title="Click on CAD to count pins for this point group"
                       onClick={(e) => {
                         e.stopPropagation();
+                        setIsSelectingBox(false);
+                        setPickingAvgRun(false);
+                        setPickingConduit(false);
+                        setCountTargetId(pt.id);
+                      }}
+                      className={`min-h-[36px] sm:min-h-0 px-2 py-1 rounded inline-flex items-center gap-1 text-[11px] font-medium transition-colors ${
+                        countTargetId === pt.id
+                          ? 'bg-amber-400 text-zinc-950'
+                          : 'bg-zinc-800 hover:bg-amber-400 hover:text-zinc-950 text-zinc-200'
+                      }`}
+                    >
+                      <MapPin className="w-3 h-3" />
+                      <span>Count</span>
+                    </button>
+                    <button
+                      onClick={(e) => {
+                        e.stopPropagation();
+                        if (countTargetId === pt.id) setCountTargetId(null);
                         setPoints((prev) => prev.filter((p) => p.id !== pt.id));
                       }}
                       className="min-w-[36px] min-h-[36px] sm:min-w-0 sm:min-h-0 p-1 text-zinc-500 hover:text-rose-400 inline-flex items-center justify-center"
@@ -823,6 +1045,42 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
                       <Trash2 className="w-3.5 h-3.5" />
                     </button>
                   </div>
+                  {pt.coords && pt.coords.length > 0 && (
+                    <div className="flex items-center gap-1.5">
+                      <span className="inline-flex items-center gap-1 text-[10px] font-mono px-1.5 py-0.5 rounded bg-zinc-950 text-zinc-300 border border-white/[0.08] tabular-nums">
+                        <span
+                          className="w-2 h-2 rounded-full"
+                          style={{ backgroundColor: ELEC_MARKER_META[pt.type].color }}
+                        />
+                        <span>
+                          {pt.coords.length} {pt.coords.length === 1 ? 'pin' : 'pins'}
+                        </span>
+                        <button
+                          type="button"
+                          title="Clear pins and subtract from quantity"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            const pinCount = pt.coords?.length || 0;
+                            setPoints((prev) =>
+                              prev.map((p) =>
+                                p.id === pt.id
+                                  ? {
+                                      ...p,
+                                      coords: undefined,
+                                      count: Math.max(0, p.count - pinCount),
+                                    }
+                                  : p
+                              )
+                            );
+                            showToast(`Cleared ${pinCount} pin(s) from ${pt.name}`);
+                          }}
+                          className="min-w-[24px] min-h-[24px] sm:min-w-0 sm:min-h-0 ml-0.5 text-zinc-400 hover:text-rose-400 inline-flex items-center justify-center"
+                        >
+                          <X className="w-3 h-3" />
+                        </button>
+                      </span>
+                    </div>
+                  )}
 
                   <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs tabular-nums">
                     <label className="space-y-1">
@@ -891,6 +1149,14 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
 
           {step === 'specs' && (
             <div className="space-y-4 text-xs tabular-nums">
+              <RatePresetBar
+                discipline="electrical"
+                currentParams={params}
+                onApplyRates={(rates) =>
+                  setParams((prev) => mergeRatePresetIntoParams(prev, rates, 'electrical'))
+                }
+                showToast={showToast}
+              />
               <div className="p-3.5 rounded-xl bg-zinc-900/60 border border-white/[0.08] space-y-3">
                 <h3 className="font-medium text-zinc-200">Conduit routing & looping parameters</h3>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
@@ -925,7 +1191,7 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
                       className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
                     />
                   </label>
-                  <label className="space-y-1 sm:col-span-2">
+                  <div className="space-y-1 sm:col-span-2">
                     <div className="flex items-center justify-between gap-2">
                       <span className="text-zinc-400">CAD-measured horizontal conduit (m)</span>
                       <label className="inline-flex items-center gap-1.5 text-[11px] text-zinc-300 cursor-pointer">
@@ -938,19 +1204,48 @@ export const ElectricalEstimatorPage: React.FC<ElectricalEstimatorPageProps> = (
                         <span>Use CAD conduit run</span>
                       </label>
                     </div>
-                    <input
-                      type="number"
-                      step="0.5"
-                      min="0"
-                      value={params.measuredConduitM ?? 0}
-                      onChange={(e) => {
-                        const v = Math.max(0, Number(e.target.value) || 0);
-                        updateParam('measuredConduitM', v);
-                        if (v > 0) updateParam('useMeasuredConduit', true);
+                    <div className="flex gap-1">
+                      <input
+                        type="number"
+                        step="0.5"
+                        min="0"
+                        value={params.measuredConduitM ?? 0}
+                        onChange={(e) => {
+                          const v = Math.max(0, Number(e.target.value) || 0);
+                          updateParam('measuredConduitM', v);
+                          if (v > 0) updateParam('useMeasuredConduit', true);
+                        }}
+                        className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
+                      />
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setPickingAvgRun(false);
+                          setPickingConduit(true);
+                        }}
+                        className="min-h-[34px] sm:min-h-0 px-2.5 rounded-lg bg-zinc-800 hover:bg-zinc-700 text-zinc-200 inline-flex items-center gap-1 text-[11px] font-medium shrink-0"
+                        title="Trace multi-segment conduit run on CAD (OSNAP)"
+                      >
+                        <Ruler className="w-3.5 h-3.5" />
+                        <span>Trace on CAD</span>
+                      </button>
+                    </div>
+                    <TracedRunsChip
+                      runs={tracedRuns.filter((r) => r.category === 'measuredConduitM')}
+                      color="#22d3ee"
+                      onDeleteRun={(runId) => {
+                        const target = tracedRuns.find((r) => r.id === runId);
+                        if (!target) return;
+                        setTracedRuns((prev) => prev.filter((r) => r.id !== runId));
+                        const cur = params.measuredConduitM ?? 0;
+                        updateParam(
+                          'measuredConduitM',
+                          Math.max(0, Math.round((cur - target.lengthM) * 10) / 10)
+                        );
+                        showToast(`Removed conduit run (-${target.lengthM.toFixed(1)} m)`);
                       }}
-                      className="w-full bg-zinc-950 px-2.5 py-1.5 rounded-lg border border-white/[0.08]"
                     />
-                  </label>
+                  </div>
                 </div>
               </div>
 

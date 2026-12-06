@@ -1267,6 +1267,24 @@ function round3(n: number): number {
 
 export function cropRawDataToSheet(fullRaw: any, targetSheet: SheetConfig) {
   if (!fullRaw || !targetSheet) return fullRaw;
+  if (fullRaw.source_kind === 'raster') {
+    const sh: any = targetSheet;
+    const isCal = Boolean(sh.is_calibrated ?? fullRaw.is_calibrated);
+    const b = sh.bbox || fullRaw.bbox_raw || { min_x: 0, min_y: 0, max_x: sh.width_px || 100, max_y: sh.height_px || 100 };
+    return {
+      ...fullRaw,
+      source_kind: 'raster',
+      image_url: sh.image_url || fullRaw.image_url,
+      width_px: sh.width_px ?? fullRaw.width_px,
+      height_px: sh.height_px ?? fullRaw.height_px,
+      scale_to_m: Number(sh.scale_to_m ?? fullRaw.scale_to_m ?? 1.0),
+      is_calibrated: isCal,
+      unit_name: isCal ? 'm' : 'px',
+      bbox_raw: b,
+      bbox_full: b,
+      active_sheet: targetSheet,
+    };
+  }
   const rawB = targetSheet.bbox || fullRaw.bbox_raw || { min_x: 0, min_y: 0, max_x: 100, max_y: 100 };
   const b = {
     ...rawB,
