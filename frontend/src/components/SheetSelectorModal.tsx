@@ -16,6 +16,8 @@ import {
   Wand2,
   RefreshCw,
   AlertTriangle,
+  ChevronDown,
+  ChevronRight,
 } from 'lucide-react';
 import { authFetch } from '../auth';
 import { logWarn } from '../utils/logger';
@@ -30,6 +32,11 @@ export interface SheetConfig {
   category?: string;
   view_type?: string;
   sheet_number?: string;
+  detection_source?: 'frame' | 'island' | 'layout';
+  entity_count?: number;
+  title_block_texts?: string[];
+  ai_keep?: boolean;
+  ai_reason?: string;
   bbox: {
     min_x: number;
     min_y: number;
@@ -124,6 +131,9 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
               category: s.category || '',
               view_type: s.view_type || '',
               sheet_number: s.sheet_number || '',
+              detection_source: s.detection_source,
+              entity_count: s.entity_count,
+              title_block_texts: s.title_block_texts,
               bbox: { ...s.bbox },
               is_custom_window: false,
             });
@@ -162,6 +172,9 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
         category: s.category || '',
         view_type: s.view_type || '',
         sheet_number: s.sheet_number || '',
+        detection_source: s.detection_source,
+        entity_count: s.entity_count,
+        title_block_texts: s.title_block_texts,
         bbox: { ...s.bbox },
         is_custom_window: false,
       }));
@@ -217,6 +230,8 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
   const [aiCleaning, setAiCleaning] = useState<boolean>(false);
   const [aiStatusMsg, setAiStatusMsg] = useState<string | null>(null);
   const [aiStatusTone, setAiStatusTone] = useState<'neutral' | 'error'>('neutral');
+  const [showFilteredDrafts, setShowFilteredDrafts] = useState<boolean>(false);
+  const autoCleanedFilesRef = useRef<Set<string>>(new Set());
 
   // Offscreen CAD bitmap cache & rAF refs for 60fps pan/zoom on huge drawings
   const cadCacheRef = useRef<HTMLCanvasElement | null>(null);
@@ -1064,16 +1079,31 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
     setAiStatusTone('neutral');
     setAiStatusMsg('Analyzing sheets with DeepSeek-V3...');
     try {
-      const payloadSheets = visibleSheetsInFile.map((s) => ({
-        id: s.id,
-        name: s.name,
-        layer: s.layer || '',
-        sheet_number: s.sheet_number || '',
-        category: s.category || '',
-        view_type: s.view_type || '',
-        bbox: s.bbox,
-        texts: extractTextsInBox(getRawForSheet(s), s.bbox).slice(0, 15),
-      }));
+      const payloadSheets = visibleSheetsInFile.map((s) => {
+        const b = s.bbox;
+        // Expand below min_y by 15% for unframed island views so below-view titles are always captured
+        const padBelow = s.detection_source === 'island' ? (b.height || 0) * 0.15 : 0;
+        const boxTexts = extractTextsInBox(getRawForSheet(s), {
+          ...b,
+          min_y: b.min_y - padBelow,
+        });
+        const mergedTexts = Array.from(
+          new Set([...(s.title_block_texts || []), ...boxTexts])
+        ).slice(0, 15);
+        return {
+          id: s.id,
+          name: s.name,
+          layer: s.layer || '',
+          sheet_number: s.sheet_number || '',
+          category: s.category || '',
+          view_type: s.view_type || '',
+          detection_source: s.detection_source || 'frame',
+          entity_count: s.entity_count || 0,
+          text_count: mergedTexts.length,
+          bbox: s.bbox,
+          texts: mergedTexts,
+        };
+      });
       const res = await authFetch('/api/plans/ai-clean-sheets', {
         method: 'POST',
         body: JSON.stringify({
@@ -1102,6 +1132,8 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
             category: ai.category || s.category,
             view_type: ai.view_type || s.view_type,
             sheet_number: ai.sheet_number ?? s.sheet_number,
+            ai_keep: ai.keep !== false,
+            ai_reason: ai.reason || '',
           };
         })
       );
@@ -1152,6 +1184,21 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
       setAiCleaning(false);
     }
   };
+
+  const handleAiCleanRef = useRef(handleAiCleanSheets);
+  handleAiCleanRef.current = handleAiCleanSheets;
+
+  // Auto-trigger AI sheet cleaning once per file when unframed spatial-island views are detected
+  useEffect(() => {
+    const fileKey = activeFileId || 'file_0';
+    if (autoCleanedFilesRef.current.has(fileKey) || visibleSheetsInFile.length <= 1) return;
+    const hasFramedSheet = visibleSheetsInFile.some((s) => s.detection_source === 'frame');
+    const hasIslandSheet = visibleSheetsInFile.some((s) => s.detection_source === 'island');
+    if (!hasFramedSheet && hasIslandSheet) {
+      autoCleanedFilesRef.current.add(fileKey);
+      handleAiCleanRef.current();
+    }
+  }, [activeFileId, visibleSheetsInFile]);
 
   const updateActiveSheet = (updates: Partial<SheetConfig>) => {
     if (!activeSheet) return;
@@ -1481,87 +1528,127 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
 
             {/* Sheet Tabs / List with Checkboxes */}
             <div className="p-3 space-y-2 overflow-y-auto max-h-36 md:max-h-64 border-b border-zinc-800 shrink-0">
-              {sheets.map((s) => {
-                const isSelected = s.id === activeSheetId;
-                const isKept = selectedSheetIds.has(s.id);
-                return (
-                  <div
-                    key={s.id}
-                    onClick={() => {
-                      setActiveSheetId(s.id);
-                      if (!multiSelectMode) {
-                        setSelectedSheetIds(new Set([s.id]));
-                      }
-                      if (hasMultipleFiles && s.file_id && s.file_id !== activeFileId) {
-                        setActiveFileId(s.file_id);
-                      }
-                      zoomToSheet(s);
-                    }}
-                    className={`p-2.5 rounded-xl border text-left cursor-pointer transition flex items-center justify-between gap-2.5 ${isSelected
-                        ? 'bg-amber-400/10 border-amber-400/50 text-white'
-                        : isKept
-                          ? 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 text-zinc-200'
-                          : 'bg-zinc-950/30 border-zinc-900 opacity-60 text-zinc-500'
-                      }`}
-                  >
-                    {/* Prominent Inclusion Checkbox */}
-                    <button
-                      type="button"
-                      onClick={(e) => {
-                        e.stopPropagation();
-                        toggleSheetSelection(s.id);
+              {(() => {
+                const primarySheets = sheets.filter((s) => s.ai_keep !== false);
+                const filteredSheets = sheets.filter((s) => s.ai_keep === false);
+                const renderSheetCard = (s: SheetConfig, isDraftRow = false) => {
+                  const isSelected = s.id === activeSheetId;
+                  const isKept = selectedSheetIds.has(s.id);
+                  return (
+                    <div
+                      key={s.id}
+                      onClick={() => {
+                        setActiveSheetId(s.id);
+                        if (!multiSelectMode) {
+                          setSelectedSheetIds(new Set([s.id]));
+                        }
+                        if (hasMultipleFiles && s.file_id && s.file_id !== activeFileId) {
+                          setActiveFileId(s.file_id);
+                        }
+                        zoomToSheet(s);
                       }}
-                      className={`w-6 h-6 sm:w-4 sm:h-4 rounded flex items-center justify-center border transition shrink-0 ${isKept
-                          ? 'bg-amber-400 border-amber-400 text-zinc-950'
-                          : 'bg-zinc-900 border-zinc-700 text-transparent hover:border-zinc-500'
+                      className={`p-2.5 rounded-xl border text-left cursor-pointer transition flex items-center justify-between gap-2.5 ${isSelected
+                          ? 'bg-amber-400/10 border-amber-400/50 text-white'
+                          : isKept
+                            ? 'bg-zinc-950/60 border-zinc-800 hover:border-zinc-700 text-zinc-200'
+                            : 'bg-zinc-950/30 border-zinc-900 opacity-60 text-zinc-500'
                         }`}
-                      title={isKept ? 'Included in plan (click to exclude)' : 'Excluded from plan (click to include)'}
                     >
-                      <Check className="w-3 h-3 stroke-[3]" />
-                    </button>
-
-                    <div className="min-w-0 flex-1">
-                      <div className="flex items-center gap-1.5 font-medium text-xs truncate">
-                        <span className={`truncate ${!isKept ? 'line-through text-zinc-500' : ''}`}>
-                          {s.name}
-                        </span>
-                        {s.is_custom_window && (
-                          <span className="px-1.5 py-0.5 rounded bg-amber-400/15 border border-amber-400/25 text-amber-300 text-[9px] font-mono font-medium shrink-0">
-                            Custom Box
-                          </span>
-                        )}
-                        {!isKept && (
-                          <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-500 text-[9px] font-medium shrink-0">
-                            Excluded
-                          </span>
-                        )}
-                      </div>
-                      <div className="flex items-center gap-2 mt-0.5 text-[10px] text-zinc-400 truncate">
-                        {hasMultipleFiles && s.source_file && (
-                          <span className="text-amber-400/90 font-mono truncate">
-                            [{s.source_file.replace(/\.[^/.]+$/, '')}]
-                          </span>
-                        )}
-                        <span className="truncate">{s.description || 'No description added'}</span>
-                      </div>
-                    </div>
-
-                    {sheets.length > 1 && (
+                      {/* Prominent Inclusion Checkbox */}
                       <button
                         type="button"
                         onClick={(e) => {
                           e.stopPropagation();
-                          deleteSheet(s.id);
+                          toggleSheetSelection(s.id);
                         }}
-                        className="p-1.5 sm:p-1 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 transition shrink-0"
-                        title="Delete view"
+                        className={`w-6 h-6 sm:w-4 sm:h-4 rounded flex items-center justify-center border transition shrink-0 ${isKept
+                            ? 'bg-amber-400 border-amber-400 text-zinc-950'
+                            : 'bg-zinc-900 border-zinc-700 text-transparent hover:border-zinc-500'
+                          }`}
+                        title={isKept ? 'Included in plan (click to exclude)' : 'Excluded from plan (click to include)'}
                       >
-                        <Trash2 className="w-3.5 h-3.5" />
+                        <Check className="w-3 h-3 stroke-[3]" />
                       </button>
+
+                      <div className="min-w-0 flex-1">
+                        <div className="flex items-center gap-1.5 font-medium text-xs truncate">
+                          <span className={`truncate ${!isKept ? 'line-through text-zinc-500' : ''}`}>
+                            {s.name}
+                          </span>
+                          {s.is_custom_window && (
+                            <span className="px-1.5 py-0.5 rounded bg-amber-400/15 border border-amber-400/25 text-amber-300 text-[9px] font-mono font-medium shrink-0">
+                              Custom Box
+                            </span>
+                          )}
+                          {!isKept && (
+                            <span className="px-1.5 py-0.5 rounded bg-zinc-800 text-zinc-500 text-[9px] font-medium shrink-0">
+                              Excluded
+                            </span>
+                          )}
+                        </div>
+                        <div className="flex items-center gap-2 mt-0.5 text-[10px] text-zinc-400 truncate">
+                          {hasMultipleFiles && s.source_file && (
+                            <span className="text-amber-400/90 font-mono truncate">
+                              [{s.source_file.replace(/\.[^/.]+$/, '')}]
+                            </span>
+                          )}
+                          <span className="truncate">
+                            {isDraftRow && s.ai_reason
+                              ? s.ai_reason
+                              : s.description || 'No description added'}
+                          </span>
+                        </div>
+                      </div>
+
+                      {sheets.length > 1 && (
+                        <button
+                          type="button"
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            deleteSheet(s.id);
+                          }}
+                          className="p-1.5 sm:p-1 rounded-lg text-zinc-500 hover:text-rose-400 hover:bg-rose-500/10 transition shrink-0"
+                          title="Delete view"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                        </button>
+                      )}
+                    </div>
+                  );
+                };
+
+                return (
+                  <>
+                    {primarySheets.map((s) => renderSheetCard(s, false))}
+                    {filteredSheets.length > 0 && (
+                      <div className="pt-1">
+                        <button
+                          type="button"
+                          onClick={() => setShowFilteredDrafts((v) => !v)}
+                          className="w-full flex items-center justify-between px-2.5 py-1.5 rounded-lg bg-zinc-950/60 border border-zinc-800/80 hover:border-zinc-700 text-[11px] text-zinc-400 hover:text-zinc-200 transition"
+                        >
+                          <span className="flex items-center gap-1.5">
+                            {showFilteredDrafts ? (
+                              <ChevronDown className="w-3.5 h-3.5 text-zinc-500" />
+                            ) : (
+                              <ChevronRight className="w-3.5 h-3.5 text-zinc-500" />
+                            )}
+                            <span>Filtered / Drafts</span>
+                          </span>
+                          <span className="font-mono tabular-nums text-zinc-500">
+                            {filteredSheets.length}
+                          </span>
+                        </button>
+                        {showFilteredDrafts && (
+                          <div className="mt-1.5 space-y-1.5">
+                            {filteredSheets.map((s) => renderSheetCard(s, true))}
+                          </div>
+                        )}
+                      </div>
                     )}
-                  </div>
+                  </>
                 );
-              })}
+              })()}
             </div>
 
             {/* Active Sheet Metadata Editor */}

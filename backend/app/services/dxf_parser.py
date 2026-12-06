@@ -1,7 +1,7 @@
 import math
 import re
 import zlib
-from collections import Counter
+from collections import Counter, defaultdict
 from pathlib import Path
 from typing import Dict, List, Any, Optional, Tuple
 import ezdxf
@@ -235,6 +235,8 @@ def _classify_sheet_view_type(
 ) -> str:
     """Classify a CAD sheet into floor_plan, vertical_section, facade_elevation, or detail_schedule."""
     tu_main = (main_title or "").upper()
+    if category == "floor_plan" or any(k in tu_main for k in ("FLOOR PLAN", "WORKING PLAN", "LAYOUT PLAN", "TERRACE", "STAIR CABIN", "ROOF PLAN", "BASEMENT")):
+        return "floor_plan"
     if category == "section" or "SECTION" in tu_main:
         return "vertical_section"
     if category == "elevation" or "ELEVATION" in tu_main:
@@ -270,19 +272,279 @@ def _classify_sheet_view_type(
     return "floor_plan"
 
 
+_MAJOR_TITLE_RE = re.compile(
+    r"\b(?:FLOOR\s*PLAN|TERRACE(?:\s*FLOOR)?(?:\s*PLAN)?|STAIR\s*CABIN(?:\s*TERRACE)?|"
+    r"WORKING\s*PLAN|LAYOUT\s*PLAN|FRAMING\s*PLAN|CENTERLINE\s*PLAN|LINEOUT\s*PLAN|"
+    r"FOUNDATION\s*PLAN|FOOTING\s*PLAN|ROOF\s*PLAN|BASEMENT\s*PLAN|"
+    r"ELEVATION(?:\s*[-:]\s*[A-Z0-9]+)?|SECTION(?:\s*[-:]\s*[A-Z0-9-]+)?|"
+    r"SCHEDULE|DETAIL)\b",
+    re.I,
+)
+_TITLE_SKIP_RE = re.compile(
+    r"\b(?:COMMENCEMENT|CONSIDER|DIMENSION|AMBIGUITY|ARCHITECT|SLAB\s*LVL|FINISHED\s*FLOOR|"
+    r"GROUND\s*FLOOR\s*SLAB|FIRST\s*FLOOR\s*SLAB|BEAM\s*BOTTOM|LVL\s*:)\b",
+    re.I,
+)
+
+
+def _build_sheet_entry(
+    *,
+    sheet_id: str,
+    x1: float,
+    y1: float,
+    x2: float,
+    y2: float,
+    lyr: str,
+    raw_texts: List[Dict[str, Any]],
+    raw_polylines: List[Dict[str, Any]],
+    scale_to_m: float,
+    detection_source: str,
+    entity_count: int,
+    preferred_title: Optional[str] = None,
+    fallback_idx: int = 1,
+    require_title_or_min_texts: bool = True,
+) -> Optional[Dict[str, Any]]:
+    in_texts = [
+        t for t in raw_texts
+        if x1 <= t["x"] <= x2 and y1 <= t["y"] <= y2 and len((t.get("text") or "").strip()) >= 2
+    ]
+    if require_title_or_min_texts and len(in_texts) < 2 and not preferred_title:
+        return None
+
+    title_keywords = [
+        "WORKING PLAN",
+        "FLOOR PLAN",
+        "CENTERLINE PLAN",
+        "LINEOUT PLAN",
+        "KHUNT PLAN",
+        "LAYOUT PLAN",
+        "FRAMING PLAN",
+        "STRUCTURAL",
+        "BEAM",
+        "COLUMN",
+        "FOOTING",
+        "FOUNDATION",
+        "PLINTH",
+        "SLAB",
+        "SCHEDULE",
+        "REINFORCEMENT",
+        "ELEVATION",
+        "SECTION",
+        "DETAIL",
+        "TERRACE",
+        "STAIR CABIN",
+    ]
+
+    main_title = preferred_title.strip() if preferred_title and preferred_title.strip() else None
+    main_title_prio: Tuple[float, int] = (0.0, 99)
+    block_label = None
+    room_keywords_found = 0
+    structural_keywords_found = 0
+    title_block_candidates: List[str] = []
+
+    w_frame = max(1.0, x2 - x1)
+    h_frame = max(1.0, y2 - y1)
+
+    # Prioritize tallest texts first so title_block_texts always retains prominent headings
+    for t in sorted(in_texts, key=lambda item: -float(item.get("height") or 0.0)):
+        txt_clean = " ".join(str(t.get("text") or "").split())
+        tu = txt_clean.upper()
+        t_lyr_u = str(t.get("layer") or "").upper()
+        is_title_lyr = any(
+            k in t_lyr_u for k in ["TITEL", "TITLE", "BORDER", "SHEET", "HEADER", "SHT", "NAME PLATE", "NAMEPLATE", "FORMET"]
+        )
+        in_title_corner = (t["x"] >= x1 + 0.55 * w_frame) or (t["y"] <= y1 + 0.25 * h_frame)
+        if (is_title_lyr or in_title_corner or float(t.get("height") or 0.0) >= 0.35 / max(scale_to_m, 1e-5)) and 2 <= len(tu) <= 80:
+            if txt_clean not in title_block_candidates and len(title_block_candidates) < 15:
+                title_block_candidates.append(txt_clean)
+
+        if _TITLE_SKIP_RE.search(tu):
+            continue
+        if "BLOCK" in tu and len(tu) <= 28 and (is_title_lyr or block_label is None):
+            block_label = txt_clean
+        elif not main_title and (any(k in tu for k in title_keywords) or _PLAN_WORD_RE.search(tu)) and len(tu) <= 64:
+            prio = (-round(float(t.get("height") or 0), 3), 1 if is_title_lyr else (2 if in_title_corner else 3))
+            if prio < main_title_prio:
+                main_title = txt_clean
+                main_title_prio = prio
+        if any(rk in tu for rk in ["BED ROOM", "KITCHEN", "TOILET", "LIVING", "DRG.ROOM", "DINING", "CLASS ROOM", "CLASSROOM", "CORRIDOR", "VERANDAH", "PASSAGE"]):
+            room_keywords_found += 1
+        if any(sk in tu for sk in ["STIRRUP", "REBAR", "C/C", "T12", "T16", "T20", "FE500", "M25"]):
+            structural_keywords_found += 1
+
+    if preferred_title and preferred_title.strip() and preferred_title.strip() not in title_block_candidates:
+        title_block_candidates.insert(0, preferred_title.strip())
+        title_block_candidates = title_block_candidates[:15]
+
+    if not main_title:
+        if room_keywords_found >= 2:
+            main_title = "ARCHITECTURAL FLOOR PLAN"
+        elif structural_keywords_found >= 2:
+            main_title = f"STRUCTURAL SHEET {fallback_idx}"
+        elif block_label:
+            main_title = f"DRAWING SHEET ({block_label})"
+        elif len(in_texts) >= 5:
+            main_title = title_block_candidates[0] if title_block_candidates else f"DRAWING SHEET {fallback_idx}"
+        elif detection_source == "island" and entity_count >= 40:
+            main_title = title_block_candidates[0] if title_block_candidates else f"UNTITLED VIEW {fallback_idx}"
+        else:
+            return None
+
+    tu_main = main_title.upper()
+    if any(k in tu_main for k in ["GROUND", "1ST", "2ND", "3RD", "4TH", "5TH", "TYPICAL", "TERRACE", "STAIR CABIN", "FLOOR PLAN", "WORKING PLAN", "LAYOUT PLAN", "BASEMENT", "ROOF"]):
+        category = "floor_plan"
+        sort_order = 1
+    elif any(k in tu_main for k in ["CENTERLINE", "LINEOUT", "KHUNT", "COLUMN", "FOOTING", "FOUNDATION", "BEAM", "PLINTH", "SLAB", "FRAMING", "SCHEDULE", "STRUCTURAL"]):
+        category = "structural_plan"
+        sort_order = 2
+    elif "SECTION" in tu_main or "DETAIL" in tu_main:
+        category = "section"
+        sort_order = 3
+    elif "ELEVATION" in tu_main:
+        category = "elevation"
+        sort_order = 4
+    else:
+        category = "other"
+        sort_order = 5
+
+    in_polylines = [
+        pl for pl in raw_polylines
+        if pl.get("points") and all(x1 <= p[0] <= x2 and y1 <= p[1] <= y2 for p in pl["points"])
+    ]
+    view_type = _classify_sheet_view_type(
+        category, main_title, in_texts, in_polylines, scale_to_m, room_keywords_found
+    )
+
+    display_name = f"{main_title} ({block_label})" if block_label and block_label not in main_title else main_title
+    sheet_no = _find_sheet_number(raw_texts, x1, y1, x2, y2)
+    if sheet_no:
+        display_name = f"{display_name} · {sheet_no}"
+
+    return {
+        "id": sheet_id,
+        "name": display_name,
+        "title": main_title,
+        "subtitle": block_label or "",
+        "sheet_number": sheet_no or "",
+        "category": category,
+        "view_type": view_type,
+        "sort_order": sort_order,
+        "layer": lyr,
+        "detection_source": detection_source,
+        "entity_count": entity_count,
+        "title_block_texts": title_block_candidates[:15],
+        "bbox": {
+            "min_x": round(x1, 3),
+            "min_y": round(y1, 3),
+            "max_x": round(x2, 3),
+            "max_y": round(y2, 3),
+            "width": round(x2 - x1, 3),
+            "height": round(y2 - y1, 3),
+        },
+        "text_count": len(in_texts),
+    }
+
+
+def _split_island_by_titles(
+    prims: List[Tuple[List[List[float]], float, float, float, float, float, float]],
+    anchors: List[Dict[str, Any]],
+    to_units: Any,
+    depth: int = 0,
+) -> List[Tuple[List[Tuple[List[List[float]], float, float, float, float, float, float]], List[Dict[str, Any]]]]:
+    """Recursively splits a multi-title spatial island at lowest-density valleys between title anchors."""
+    if len(anchors) <= 1 or not prims or depth >= 3:
+        return [(prims, anchors)]
+
+    xs = [float(a["x"]) for a in anchors]
+    ys = [float(a["y"]) for a in anchors]
+    span_x = max(xs) - min(xs)
+    span_y = max(ys) - min(ys)
+    if max(span_x, span_y) < to_units(6.0):
+        return [(prims, anchors)]
+
+    use_x = span_x >= span_y
+    coord = (lambda a: float(a["x"])) if use_x else (lambda a: float(a["y"]))
+    prim_coord = (lambda pr: pr[5]) if use_x else (lambda pr: pr[6])
+    sorted_anchors = sorted(anchors, key=coord)
+
+    # Find consecutive anchor pairs separated along this axis by >= 6m
+    split_groups: List[Tuple[float, List[Dict[str, Any]]]] = []
+    cur_group = [sorted_anchors[0]]
+    for anc in sorted_anchors[1:]:
+        if coord(anc) - coord(cur_group[-1]) >= to_units(6.0):
+            split_groups.append((coord(cur_group[-1]), cur_group))
+            cur_group = [anc]
+        else:
+            cur_group.append(anc)
+    split_groups.append((coord(cur_group[0]), cur_group))
+
+    if len(split_groups) <= 1:
+        # Try the orthogonal axis if dominant axis had anchors aligned
+        if depth == 0 and min(span_x, span_y) >= to_units(6.0):
+            return _split_island_by_titles(prims, anchors, to_units, depth=1)
+        return [(prims, anchors)]
+
+    bin_size = max(to_units(0.5), 1e-4)
+    margin = to_units(1.0)
+    cut_positions: List[float] = []
+    prim_vals = [prim_coord(pr) for pr in prims]
+
+    for idx in range(len(split_groups) - 1):
+        left_pos = max(coord(a) for a in split_groups[idx][1])
+        right_pos = min(coord(a) for a in split_groups[idx + 1][1])
+        lo = left_pos + margin
+        hi = right_pos - margin
+        if lo >= hi:
+            cut_positions.append((left_pos + right_pos) / 2.0)
+            continue
+
+        n_bins = max(2, int((hi - lo) / bin_size))
+        bins = [0] * n_bins
+        for pv in prim_vals:
+            if lo <= pv <= hi:
+                b_idx = min(n_bins - 1, max(0, int((pv - lo) / (hi - lo) * n_bins)))
+                bins[b_idx] += 1
+        mid_bin = n_bins / 2.0
+        best_bin = min(range(n_bins), key=lambda b: (bins[b], abs(b + 0.5 - mid_bin)))
+        cut_positions.append(lo + (best_bin + 0.5) * (hi - lo) / n_bins)
+
+    buckets: List[List[Tuple[List[List[float]], float, float, float, float, float, float]]] = [
+        [] for _ in range(len(split_groups))
+    ]
+    for pr in prims:
+        val = prim_coord(pr)
+        b_idx = 0
+        while b_idx < len(cut_positions) and val > cut_positions[b_idx]:
+            b_idx += 1
+        buckets[b_idx].append(pr)
+
+    results: List[Tuple[List[Tuple[List[List[float]], float, float, float, float, float, float]], List[Dict[str, Any]]]] = []
+    for b_prims, (_, b_anchors) in zip(buckets, split_groups):
+        if not b_prims:
+            continue
+        results.extend(_split_island_by_titles(b_prims, b_anchors, to_units, depth=depth + 1))
+    return results if results else [(prims, anchors)]
+
+
 def _detect_drawing_sheets(
     raw_polylines: List[Dict[str, Any]],
     raw_texts: List[Dict[str, Any]],
     scale_to_m: float,
+    raw_lines: Optional[List[Dict[str, Any]]] = None,
+    doc: Optional[Any] = None,
 ) -> List[Dict[str, Any]]:
     """
-    Detects individual CAD drawing sheets / titleblock frames arranged in Modelspace
-    (common in working drawings where multiple floor plans, sections, and elevations
-    sit side-by-side in one DWG file).
+    Hybrid multi-pass CAD sheet detector:
+    Pass 1: Strict-confidence titleblock frames in Modelspace.
+    Pass 2: Residual spatial-island clustering + title-anchored valley splitting for unframed views.
+    Pass 3: PaperSpace VIEWPORT fallback when Modelspace yields 0 sheets.
     """
-    candidate_frames: List[Tuple[float, float, float, float, str, int]] = []
-    min_sheet_span = 12.0 / max(scale_to_m, 1e-5)
-    max_sheet_span = 260.0 / max(scale_to_m, 1e-5)
+    s = max(scale_to_m, 1e-5)
+    to_units = lambda m: m / s  # noqa: E731
+
+    candidate_frames: List[Tuple[float, float, float, float, str, int, float, float]] = []
+    min_sheet_span = to_units(12.0)
+    max_sheet_span = to_units(260.0)
 
     for pl in raw_polylines:
         pts = pl.get("points", [])
@@ -306,27 +568,26 @@ def _detect_drawing_sheets(
         if on_perim < len(pts) * 0.75:
             continue
 
-        lyr_u = pl["layer"].upper()
-        is_title_layer = any(k in lyr_u for k in ["TITEL", "TITLE", "BORDER", "FRAME", "SHEET", "SHT"])
+        lyr_u = str(pl.get("layer") or "").upper()
+        is_title_layer = any(k in lyr_u for k in ["TITEL", "TITLE", "BORDER", "FRAME", "SHEET", "SHT", "FORMET", "FORMAT"])
         priority = 1 if is_title_layer else 2
-        candidate_frames.append((minx, miny, maxx, maxy, pl["layer"], priority))
+        candidate_frames.append((minx, miny, maxx, maxy, pl["layer"], priority, w, h))
 
     # Largest area first within each priority so outer sheet frames beat inner table/notes boxes
-    candidate_frames.sort(key=lambda f: (f[5], -(f[2] - f[0]) * (f[3] - f[1])))
+    candidate_frames.sort(key=lambda f: (f[5], -f[6] * f[7]))
 
-    def _inside(a: Tuple[float, float, float, float, str, int], b: Tuple[float, float, float, float, str]) -> bool:
+    def _inside(a: Tuple[float, ...], b: Tuple[float, ...]) -> bool:
         tx = (b[2] - b[0]) * 0.015
         ty = (b[3] - b[1]) * 0.015
         return a[0] >= b[0] - tx and a[1] >= b[1] - ty and a[2] <= b[2] + tx and a[3] <= b[3] + ty
 
-    deduped_frames: List[Tuple[float, float, float, float, str]] = []
+    deduped_frames: List[Tuple[float, float, float, float, str, int, float, float]] = []
     for f in candidate_frames:
-        (x1, y1, x2, y2, lyr, prio) = f
-        w, h = x2 - x1, y2 - y1
+        (x1, y1, x2, y2, lyr, prio, w, h) = f
         tol_x, tol_y = w * 0.12, h * 0.12
         if any(
             abs(fx1 - x1) < tol_x and abs(fy1 - y1) < tol_y and abs(fx2 - x2) < tol_x and abs(fy2 - y2) < tol_y
-            for (fx1, fy1, fx2, fy2, _) in deduped_frames
+            for (fx1, fy1, fx2, fy2, _, _, _, _) in deduped_frames
         ):
             continue
         if any(_inside(f, d) for d in deduped_frames):
@@ -334,144 +595,306 @@ def _detect_drawing_sheets(
         if prio > 1:
             overlaps_existing = any(
                 not (x2 < fx1 or x1 > fx2 or y2 < fy1 or y1 > fy2)
-                for (fx1, fy1, fx2, fy2, _) in deduped_frames
+                for (fx1, fy1, fx2, fy2, _, _, _, _) in deduped_frames
             )
             if overlaps_existing:
                 continue
-        deduped_frames.append((x1, y1, x2, y2, lyr))
+        deduped_frames.append(f)
 
-    if not deduped_frames:
-        return []
-
-    title_keywords = [
-        "WORKING PLAN",
-        "FLOOR PLAN",
-        "CENTERLINE PLAN",
-        "LINEOUT PLAN",
-        "KHUNT PLAN",
-        "LAYOUT PLAN",
-        "FRAMING PLAN",
-        "STRUCTURAL",
-        "BEAM",
-        "COLUMN",
-        "FOOTING",
-        "FOUNDATION",
-        "PLINTH",
-        "SLAB",
-        "SCHEDULE",
-        "REINFORCEMENT",
-        "ELEVATION",
-        "SECTION",
-        "DETAIL",
-    ]
-
+    # Pass 1: Strict frame confidence gate so building footprints (e.g. plinth/wall rectangles) are rejected
+    building_layer_kws = ("WALL", "SILL", "PLINTH", "SLAB", "BEAM", "COL", "ELEVATION", "HATCH", "DIM")
+    meta_kws = ("DRG", "DWG", "SCALE", "REV", "DATE", "CLIENT", "PROJECT", "SHEET", "TITLE")
     sheets: List[Dict[str, Any]] = []
-    for idx, (x1, y1, x2, y2, lyr) in enumerate(deduped_frames):
+    accepted_frames: List[Tuple[float, float, float, float]] = []
+
+    for idx, (x1, y1, x2, y2, lyr, prio, w, h) in enumerate(deduped_frames):
+        lyr_u = lyr.upper()
+        is_title_layer = prio == 1
+        is_building_layer = any(k in lyr_u for k in building_layer_kws)
         in_texts = [
-            t for t in raw_texts if x1 <= t["x"] <= x2 and y1 <= t["y"] <= y2 and len(t["text"]) >= 3
+            t for t in raw_texts
+            if x1 <= t["x"] <= x2 and y1 <= t["y"] <= y2 and len((t.get("text") or "").strip()) >= 2
         ]
-        if len(in_texts) < 2:
+        sheet_no = _find_sheet_number(raw_texts, x1, y1, x2, y2)
+        repeat_count = sum(
+            1 for (_, _, _, _, _, _, cw, ch) in candidate_frames
+            if abs(cw - w) <= w * 0.03 and abs(ch - h) <= h * 0.03
+        )
+        has_title_kw = any(
+            _MAJOR_TITLE_RE.search(t.get("text") or "") or _PLAN_WORD_RE.search((t.get("text") or "").upper())
+            for t in in_texts
+        )
+        meta_hits = sum(
+            1 for k in meta_kws
+            if any(k in (t.get("text") or "").upper() for t in in_texts)
+        )
+        large_frame_with_meta = (w >= to_units(25.0) and h >= to_units(18.0) and meta_hits >= 2)
+        confident = (
+            is_title_layer
+            or bool(sheet_no)
+            or (repeat_count >= 2 and not is_building_layer and (has_title_kw or len(in_texts) >= 15))
+            or (large_frame_with_meta and not is_building_layer)
+        )
+        if not confident:
             continue
 
-        main_title = None
-        main_title_prio: Tuple[float, int] = (0.0, 99)
-        block_label = None
-        room_keywords_found = 0
-        structural_keywords_found = 0
-        title_block_candidates: List[str] = []
-
-        w_frame = max(1.0, x2 - x1)
-        h_frame = max(1.0, y2 - y1)
-
-        for t in in_texts:
-            tu = t["text"].upper().strip()
-            t_lyr_u = t["layer"].upper()
-            is_title_lyr = any(k in t_lyr_u for k in ["TITEL", "TITLE", "BORDER", "SHEET", "HEADER", "SHT"])
-            in_title_corner = (t["x"] >= x1 + 0.55 * w_frame) or (t["y"] <= y1 + 0.25 * h_frame)
-            if (is_title_lyr or in_title_corner) and 3 <= len(tu) <= 80:
-                if t["text"].strip() not in title_block_candidates and len(title_block_candidates) < 15:
-                    title_block_candidates.append(t["text"].strip())
-
-            if any(k in tu for k in ["COMMENCEMENT", "CONSIDER", "DIMENSION", "AMBIGUITY", "ARCHITECT", "SLAB LVL", "FINISHED FLOOR"]):
-                continue
-            if "BLOCK" in tu and len(tu) <= 28 and (is_title_lyr or block_label is None):
-                block_label = t["text"]
-            elif (any(k in tu for k in title_keywords) or _PLAN_WORD_RE.search(tu)) and len(tu) <= 64:
-                prio = (-round(float(t.get("height") or 0), 3), 1 if is_title_lyr else (2 if in_title_corner else 3))
-                if main_title is None or prio < main_title_prio:
-                    main_title = t["text"]
-                    main_title_prio = prio
-            if any(rk in tu for rk in ["BED ROOM", "KITCHEN", "TOILET", "LIVING", "DRG.ROOM", "DINING"]):
-                room_keywords_found += 1
-            if any(sk in tu for sk in ["STIRRUP", "REBAR", "C/C", "T12", "T16", "T20", "FE500", "M25"]):
-                structural_keywords_found += 1
-
-        if not main_title:
-            if room_keywords_found >= 2:
-                main_title = "ARCHITECTURAL FLOOR PLAN"
-            elif structural_keywords_found >= 2:
-                main_title = f"STRUCTURAL SHEET {idx + 1}"
-            elif block_label:
-                main_title = f"DRAWING SHEET ({block_label})"
-            elif len(in_texts) >= 5:
-                main_title = title_block_candidates[0] if title_block_candidates else f"DRAWING SHEET {idx + 1}"
-            else:
-                continue
-
-        tu_main = main_title.upper()
-        if any(k in tu_main for k in ["GROUND", "1ST", "2ND", "3RD", "4TH", "5TH", "TYPICAL", "TERRACE", "FLOOR PLAN", "WORKING PLAN", "LAYOUT PLAN", "BASEMENT"]):
-            category = "floor_plan"
-            sort_order = 1
-        elif any(k in tu_main for k in ["CENTERLINE", "LINEOUT", "KHUNT", "COLUMN", "FOOTING", "FOUNDATION", "BEAM", "PLINTH", "SLAB", "FRAMING", "SCHEDULE", "STRUCTURAL"]):
-            category = "structural_plan"
-            sort_order = 2
-        elif "SECTION" in tu_main or "DETAIL" in tu_main:
-            category = "section"
-            sort_order = 3
-        elif "ELEVATION" in tu_main:
-            category = "elevation"
-            sort_order = 4
-        else:
-            category = "other"
-            sort_order = 5
-
-        in_polylines = [
-            pl for pl in raw_polylines
-            if pl.get("points") and all(x1 <= p[0] <= x2 and y1 <= p[1] <= y2 for p in pl["points"])
-        ]
-        view_type = _classify_sheet_view_type(
-            category, main_title, in_texts, in_polylines, scale_to_m, room_keywords_found
+        ent_cnt = sum(
+            1 for ln in (raw_lines or [])
+            if x1 <= (ln["start"][0] + ln["end"][0]) * 0.5 <= x2
+            and y1 <= (ln["start"][1] + ln["end"][1]) * 0.5 <= y2
+        ) + sum(
+            1 for pl in raw_polylines
+            if pl.get("points") and x1 <= pl["points"][0][0] <= x2 and y1 <= pl["points"][0][1] <= y2
         )
 
-        display_name = f"{main_title} ({block_label})" if block_label and block_label not in main_title else main_title
-        sheet_no = _find_sheet_number(raw_texts, x1, y1, x2, y2)
-        if sheet_no:
-            display_name = f"{display_name} · {sheet_no}"
-        sheets.append({
-            "id": f"sheet_{idx + 1}",
-            "name": display_name,
-            "title": main_title,
-            "subtitle": block_label or "",
-            "sheet_number": sheet_no or "",
-            "category": category,
-            "view_type": view_type,
-            "sort_order": sort_order,
-            "layer": lyr,
-            "title_block_texts": title_block_candidates[:12],
-            "bbox": {
-                "min_x": round(x1, 3),
-                "min_y": round(y1, 3),
-                "max_x": round(x2, 3),
-                "max_y": round(y2, 3),
-                "width": round(x2 - x1, 3),
-                "height": round(y2 - y1, 3),
-            },
-            "text_count": len(in_texts),
-        })
+        entry = _build_sheet_entry(
+            sheet_id=f"sheet_{len(sheets) + 1}",
+            x1=x1,
+            y1=y1,
+            x2=x2,
+            y2=y2,
+            lyr=lyr,
+            raw_texts=raw_texts,
+            raw_polylines=raw_polylines,
+            scale_to_m=scale_to_m,
+            detection_source="frame",
+            entity_count=ent_cnt,
+            fallback_idx=idx + 1,
+            require_title_or_min_texts=True,
+        )
+        if entry:
+            sheets.append(entry)
+            accepted_frames.append((x1, y1, x2, y2))
 
-    sheets.sort(key=lambda s: (s["sort_order"], -s["bbox"]["min_y"], s["bbox"]["min_x"]))
-    for i, s in enumerate(sheets):
-        s["index"] = i + 1
+    # Pass 2: Residual spatial-island clustering on Modelspace entities not covered by Pass 1 frames
+    def _pt_in_accepted(px: float, py: float) -> bool:
+        for fx1, fy1, fx2, fy2 in accepted_frames:
+            tx = (fx2 - fx1) * 0.015
+            ty = (fy2 - fy1) * 0.015
+            if fx1 - tx <= px <= fx2 + tx and fy1 - ty <= py <= fy2 + ty:
+                return True
+        return False
+
+    max_border_span = to_units(100.0)
+    uncovered_prims: List[Tuple[List[List[float]], float, float, float, float, float, float]] = []
+    for ln in (raw_lines or []):
+        sx, sy = ln["start"][0], ln["start"][1]
+        ex, ey = ln["end"][0], ln["end"][1]
+        if abs(ex - sx) > max_border_span or abs(ey - sy) > max_border_span:
+            continue
+        mx, my = (sx + ex) * 0.5, (sy + ey) * 0.5
+        if _pt_in_accepted(mx, my):
+            continue
+        uncovered_prims.append(([[sx, sy], [ex, ey]], min(sx, ex), min(sy, ey), max(sx, ex), max(sy, ey), mx, my))
+
+    for pl in raw_polylines:
+        pts = pl.get("points") or []
+        if len(pts) < 2:
+            continue
+        xs = [p[0] for p in pts]
+        ys = [p[1] for p in pts]
+        minx, maxx = min(xs), max(xs)
+        miny, maxy = min(ys), max(ys)
+        if (maxx - minx) > max_border_span or (maxy - miny) > max_border_span:
+            continue
+        mx, my = (minx + maxx) * 0.5, (miny + maxy) * 0.5
+        if _pt_in_accepted(mx, my):
+            continue
+        uncovered_prims.append((pts, minx, miny, maxx, maxy, mx, my))
+
+    if len(uncovered_prims) >= 25:
+        cell = max(to_units(2.5), 1e-4)
+        cell_to_prims: Dict[Tuple[int, int], List[int]] = defaultdict(list)
+        prim_to_cells: List[List[Tuple[int, int]]] = []
+        for p_idx, (pts, _, _, _, _, _, _) in enumerate(uncovered_prims):
+            cset = set()
+            for pt in pts:
+                cset.add((int(math.floor(pt[0] / cell)), int(math.floor(pt[1] / cell))))
+            clist = list(cset)
+            prim_to_cells.append(clist)
+            for c in clist:
+                cell_to_prims[c].append(p_idx)
+
+        visited_cells = set()
+        raw_islands: List[List[Tuple[List[List[float]], float, float, float, float, float, float]]] = []
+        for start_cell in list(cell_to_prims.keys()):
+            if start_cell in visited_cells:
+                continue
+            q = [start_cell]
+            visited_cells.add(start_cell)
+            comp_prim_ids = set()
+            while q:
+                cx, cy = q.pop()
+                for p_idx in cell_to_prims.get((cx, cy), ()):
+                    if p_idx not in comp_prim_ids:
+                        comp_prim_ids.add(p_idx)
+                        for pc in prim_to_cells[p_idx]:
+                            if pc not in visited_cells:
+                                visited_cells.add(pc)
+                                q.append(pc)
+                for dx in (-1, 0, 1):
+                    for dy in (-1, 0, 1):
+                        nb = (cx + dx, cy + dy)
+                        if nb in cell_to_prims and nb not in visited_cells:
+                            visited_cells.add(nb)
+                            q.append(nb)
+
+            comp_prims = [uncovered_prims[i] for i in comp_prim_ids]
+            total_pts = sum(len(pr[0]) for pr in comp_prims)
+            if total_pts < 25:
+                continue
+            ix1 = min(pr[1] for pr in comp_prims)
+            iy1 = min(pr[2] for pr in comp_prims)
+            ix2 = max(pr[3] for pr in comp_prims)
+            iy2 = max(pr[4] for pr in comp_prims)
+            iw, ih = ix2 - ix1, iy2 - iy1
+            if (iw < to_units(4.0) and ih < to_units(4.0)) or iw < to_units(1.8) or ih < to_units(1.8):
+                continue
+            raw_islands.append(comp_prims)
+
+        # Collect major title anchors outside accepted Pass 1 frames
+        title_anchors: List[Dict[str, Any]] = []
+        min_title_h = to_units(0.38)
+        for t in raw_texts:
+            if _pt_in_accepted(t["x"], t["y"]):
+                continue
+            txt_clean = " ".join(str(t.get("text") or "").split())
+            if not txt_clean or len(txt_clean) > 64 or _TITLE_SKIP_RE.search(txt_clean):
+                continue
+            if not _MAJOR_TITLE_RE.search(txt_clean):
+                continue
+            t_lyr_u = str(t.get("layer") or "").upper()
+            is_title_lyr = any(k in t_lyr_u for k in ("TITEL", "TITLE", "NAME PLATE", "NAMEPLATE", "DEFPOINTS", "HEADER", "FORMET"))
+            hgt = float(t.get("height") or 0.0)
+            if hgt >= min_title_h or is_title_lyr:
+                title_anchors.append({**t, "clean_text": txt_clean})
+
+        # Assign each title anchor to its best-matching raw island
+        island_bboxes = [
+            (
+                min(pr[1] for pr in isl),
+                min(pr[2] for pr in isl),
+                max(pr[3] for pr in isl),
+                max(pr[4] for pr in isl),
+            )
+            for isl in raw_islands
+        ]
+        island_anchors: List[List[Dict[str, Any]]] = [[] for _ in raw_islands]
+        tol_x_left = to_units(5.0)
+        tol_x_right = to_units(8.0)
+        tol_below = to_units(8.0)
+        tol_above = to_units(2.0)
+
+        for anc in title_anchors:
+            ax, ay = float(anc["x"]), float(anc["y"])
+            best_idx = None
+            best_score = float("inf")
+            for i_idx, (ix1, iy1, ix2, iy2) in enumerate(island_bboxes):
+                if ix1 - tol_x_left <= ax <= ix2 + tol_x_right and iy1 - tol_below <= ay <= iy2 + tol_above:
+                    in_y = iy1 <= ay <= iy2
+                    dist_y = 0.0 if in_y else min(abs(ay - iy1), abs(ay - iy2))
+                    cx_dist = max(0.0, ix1 - ax, ax - ix2)
+                    score = dist_y + cx_dist * 2.0 + (0.0 if in_y else to_units(0.5))
+                    if score < best_score:
+                        best_score = score
+                        best_idx = i_idx
+            if best_idx is not None:
+                island_anchors[best_idx].append(anc)
+
+        # Valley-split islands that hold multiple distinct major title anchors
+        pad = to_units(1.5)
+        for isl_prims, isl_ancs in zip(raw_islands, island_anchors):
+            # Deduplicate anchors closer than 3m (keep tallest)
+            dedup_ancs: List[Dict[str, Any]] = []
+            for anc in sorted(isl_ancs, key=lambda a: -float(a.get("height") or 0.0)):
+                if all(math.hypot(anc["x"] - d["x"], anc["y"] - d["y"]) >= to_units(3.0) for d in dedup_ancs):
+                    dedup_ancs.append(anc)
+
+            sub_islands = _split_island_by_titles(isl_prims, dedup_ancs, to_units)
+            for sub_prims, sub_ancs in sub_islands:
+                if sum(len(pr[0]) for pr in sub_prims) < 20:
+                    continue
+                sx1 = min(pr[1] for pr in sub_prims)
+                sy1 = min(pr[2] for pr in sub_prims)
+                sx2 = max(pr[3] for pr in sub_prims)
+                sy2 = max(pr[4] for pr in sub_prims)
+                for anc in sub_ancs:
+                    sx1 = min(sx1, float(anc["x"]))
+                    sy1 = min(sy1, float(anc["y"]))
+                    sx2 = max(sx2, float(anc["x"]))
+                    sy2 = max(sy2, float(anc["y"]))
+                sx1 -= pad
+                sy1 -= pad
+                sx2 += pad
+                sy2 += pad
+
+                pref_title = None
+                if sub_ancs:
+                    best_anc = max(sub_ancs, key=lambda a: float(a.get("height") or 0.0))
+                    pref_title = best_anc["clean_text"]
+
+                entry = _build_sheet_entry(
+                    sheet_id=f"sheet_{len(sheets) + 1}",
+                    x1=sx1,
+                    y1=sy1,
+                    x2=sx2,
+                    y2=sy2,
+                    lyr="MODELSPACE",
+                    raw_texts=raw_texts,
+                    raw_polylines=raw_polylines,
+                    scale_to_m=scale_to_m,
+                    detection_source="island",
+                    entity_count=len(sub_prims),
+                    preferred_title=pref_title,
+                    fallback_idx=len(sheets) + 1,
+                    require_title_or_min_texts=False,
+                )
+                if entry:
+                    sheets.append(entry)
+
+    # Pass 3: PaperSpace VIEWPORT fallback if Modelspace yielded 0 sheets
+    if not sheets and doc is not None:
+        for layout in getattr(doc, "layouts", []):
+            if getattr(layout, "name", "Model") == "Model":
+                continue
+            for ent in layout:
+                if ent.dxftype() != "VIEWPORT":
+                    continue
+                vp_id = int(getattr(ent.dxf, "id", 0) or 0)
+                if vp_id <= 1:
+                    continue
+                vh = float(getattr(ent.dxf, "view_height", 0.0) or 0.0)
+                pw = float(getattr(ent.dxf, "width", 0.0) or 0.0)
+                ph = float(getattr(ent.dxf, "height", 0.0) or 0.0)
+                vcenter = getattr(ent.dxf, "view_center_point", None)
+                if vh <= 0 or pw <= 0 or ph <= 0 or vcenter is None:
+                    continue
+                vw = vh * (pw / ph)
+                cx, cy = float(vcenter[0]), float(vcenter[1])
+                vx1, vy1, vx2, vy2 = cx - vw * 0.5, cy - vh * 0.5, cx + vw * 0.5, cy + vh * 0.5
+                entry = _build_sheet_entry(
+                    sheet_id=f"sheet_{len(sheets) + 1}",
+                    x1=vx1,
+                    y1=vy1,
+                    x2=vx2,
+                    y2=vy2,
+                    lyr=layout.name,
+                    raw_texts=raw_texts,
+                    raw_polylines=raw_polylines,
+                    scale_to_m=scale_to_m,
+                    detection_source="layout",
+                    entity_count=0,
+                    preferred_title=layout.name,
+                    fallback_idx=len(sheets) + 1,
+                    require_title_or_min_texts=False,
+                )
+                if entry:
+                    sheets.append(entry)
+
+    sheets.sort(key=lambda sh: (sh["sort_order"], -sh["bbox"]["min_y"], sh["bbox"]["min_x"]))
+    for i, sh in enumerate(sheets):
+        sh["index"] = i + 1
+        sh["id"] = f"sheet_{i + 1}"
     return sheets
 
 
@@ -1509,7 +1932,7 @@ def extract_dxf_raw_entities(
                 unit_name, scale_to_m = "m", 1.0
                 unit_detection_reason = f"Drawing span = {bbox_span:.2f} units (inferred Meters)"
 
-    detected_sheets = _detect_drawing_sheets(raw_polylines, raw_texts, scale_to_m)
+    detected_sheets = _detect_drawing_sheets(raw_polylines, raw_texts, scale_to_m, raw_lines=raw_lines, doc=doc)
 
     active_layers = [v for v in layer_stats.values() if v["entity_count"] > 0]
     active_layers.sort(key=lambda x: -x["entity_count"])

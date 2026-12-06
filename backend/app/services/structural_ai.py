@@ -1170,35 +1170,46 @@ def ai_refine_detected_sheets(
 
     system_prompt = (
         "You are an expert architectural & structural CAD sheet organizer. "
-        "Given candidate rectangular frames extracted from a CAD modelspace (each with id, layer, width, height, raw_name, sheet_number, and text snippets), "
+        "Given candidate drawing sheets/views extracted from a CAD modelspace or layout (each with id, detection_source, layer, width, height, center_x, center_y, entity_count, text_count, raw_name, sheet_number, and text snippets), "
         "return strict JSON: {\"sheets\": [{\"id\": str, \"keep\": bool, \"reason\": str, \"name\": str, "
         "\"sheet_number\": str, \"category\": \"floor_plan\"|\"structural_plan\"|\"section\"|\"elevation\"|\"other\", "
         "\"view_type\": \"floor_plan\"|\"vertical_section\"|\"facade_elevation\"|\"detail_schedule\", \"description\": str}]}. "
         "Rules: "
-        "1) Set keep=true for real drawing sheets (floor plans, site/layout plans, basement plans, terrace plans, sections, elevations, structural framing/foundation/reinforcement sheets). "
-        "2) Set keep=false ONLY for small inner clutter boxes that are not standalone sheets (e.g. standalone legends, general notes boxes, area calculation tables, symbol callouts, hydrant details). "
+        "1) Set keep=true for real standalone drawing sheets & views: floor plans, terrace/roof plans, stair cabin plans, site/layout plans, basement plans, sections, elevations, structural framing/foundation/reinforcement sheets, and door/window schedules. "
+        "2) Set keep=false for: (a) untitled duplicate or working-draft copies when a clearly titled plan of similar dimensions exists elsewhere in the file, (b) standalone area calculation diagrams or notes/cover boxes (general notes, legends, title cover sheets), and (c) tiny stray callout/detail snippets (small width/height or low entity_count without a standalone sheet title). "
         "3) Make name concise and human-readable including floor/title and block if present (e.g. 'Ground Floor Plan (Block A+D)'); do NOT put newlines in name. "
         "4) Extract sheet_number like '4/18' or '2/6' if present in texts or raw_name, otherwise ''. "
-        "5) Write a helpful 1-line description (<= 90 chars) summarizing what the sheet shows."
+        "5) Write a helpful 1-line description (<= 90 chars) summarizing what the sheet shows, and give a brief reason when keep=false."
     )
 
     refined_by_id: Dict[str, Dict[str, Any]] = {}
     statuses: List[str] = []
     error_reasons: List[str] = []
-    chunk_size = 12
-    task_name = "sheet_intelligence_v1"
-    max_tokens = 2200
+    chunk_size = 30
+    task_name = "sheet_intelligence_v2"
+    max_tokens = 3500
     timeout_sec = 60
 
     chunks_meta: List[Dict[str, Any]] = []
     for start in range(0, len(sheets), chunk_size):
         chunk = sheets[start : start + chunk_size]
-        payload = [
-            {
+        payload = []
+        for s in chunk:
+            bbox = s.get("bbox") or {}
+            w_val = float(bbox.get("width") or 0)
+            h_val = float(bbox.get("height") or 0)
+            cx_val = round((float(bbox.get("min_x") or 0) + float(bbox.get("max_x") or 0)) * 0.5, 2)
+            cy_val = round((float(bbox.get("min_y") or 0) + float(bbox.get("max_y") or 0)) * 0.5, 2)
+            payload.append({
                 "id": s.get("id"),
+                "detection_source": s.get("detection_source") or "frame",
                 "layer": s.get("layer") or "",
-                "width": (s.get("bbox") or {}).get("width", 0),
-                "height": (s.get("bbox") or {}).get("height", 0),
+                "width": round(w_val, 2),
+                "height": round(h_val, 2),
+                "center_x": cx_val,
+                "center_y": cy_val,
+                "entity_count": int(s.get("entity_count") or 0),
+                "text_count": int(s.get("text_count") or 0),
                 "raw_name": " ".join(str(s.get("name") or s.get("title") or "").split()),
                 "sheet_number": s.get("sheet_number") or "",
                 "texts": [
@@ -1206,9 +1217,7 @@ def ai_refine_detected_sheets(
                     for t in (s.get("texts") or s.get("title_block_texts") or [])[:15]
                     if str(t).strip()
                 ],
-            }
-            for s in chunk
-        ]
+            })
         canonical_payload = json.dumps({"filename": filename, "sheets": payload}, sort_keys=True, ensure_ascii=False)
         hash_key = _compute_llm_hash_key(model, task_name, system_prompt, canonical_payload)
         chunks_meta.append({
