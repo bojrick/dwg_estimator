@@ -2,22 +2,27 @@ from datetime import datetime, timezone
 import gc
 import gzip
 import json
+import os
 from pathlib import Path
 import re
 import shutil
+import subprocess
+import sys
 import tempfile
+import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 import uuid
-from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, UploadFile
+from fastapi import APIRouter, Depends, File, Form, Header, HTTPException, Query, Request, UploadFile
 from fastapi.concurrency import run_in_threadpool
-from fastapi.responses import FileResponse, Response
+from fastapi.responses import FileResponse, JSONResponse, Response
 from pydantic import BaseModel
 from sqlalchemy import func
+from sqlalchemy.orm import defer
 from sqlmodel import Session, select
 
-from app.database import TMP_WORK_DIR, get_session
+from app.database import TMP_WORK_DIR, engine, get_session
 from app.models.schema import Plan, User
 from app.services.auth import (
     create_access_token,
@@ -36,6 +41,7 @@ from app.services.dwg_converter import ensure_dxf, load_ezdxf_doc
 from app.services.logger import app_logger
 from app.services.dxf_parser import (
     VALID_DISCIPLINES,
+    build_preview_lod_raw,
     clean_raw_data_to_sheet,
     crop_dxf_file_to_bbox,
     extract_dxf_raw_entities,
@@ -45,8 +51,10 @@ from app.services.dxf_parser import (
     merge_dwg_views_to_single_plan,
     render_sheet_to_pdf_bytes,
 )
+from app.services.fast_json import dumps_bytes, loads_bytes
 from app.services.storage import (
     delete_object,
+    get_decompressed_json_bytes,
     get_json_object,
     get_local_cached_path,
     get_object_bytes,
@@ -199,6 +207,30 @@ def _serialize_plan(plan: Plan) -> Dict[str, Any]:
             "plumbing": disciplines_map.get("plumbing_estimate", {}),
             "fire": disciplines_map.get("fire_estimate", {}),
         },
+        "unit_name": plan.unit_name,
+        "scale_to_m": plan.scale_to_m,
+        "storage_backend": plan.storage_backend,
+        "created_at": plan.created_at.isoformat(),
+        "updated_at": plan.updated_at.isoformat(),
+    }
+
+
+def _serialize_plan_card(plan: Plan) -> Dict[str, Any]:
+    """Lightweight serializer for dashboard plan list (skips multi-MB estimate/measurement blobs)."""
+    return {
+        "id": plan.id,
+        "name": plan.name,
+        "project_name": plan.project_name or "Default Project",
+        "discipline": plan.discipline or "architectural",
+        "share_token": plan.share_token,
+        "dwg_filename": plan.dwg_filename,
+        "has_dwg": bool(plan.dwg_key and plan.parsed_json_key),
+        "pdf_filename": plan.pdf_filename,
+        "has_pdf": bool(plan.pdf_key),
+        "active_sheet_id": plan.active_sheet_id,
+        "active_sheet_name": plan.active_sheet_name,
+        "match_reason": plan.match_reason,
+        "summary": loads_bytes(plan.summary_json or "{}"),
         "unit_name": plan.unit_name,
         "scale_to_m": plan.scale_to_m,
         "storage_backend": plan.storage_backend,
@@ -457,39 +489,55 @@ def update_auth_profile(
     }
 
 
-PREVIEW_CACHE_DIR = TMP_WORK_DIR / "preview_cache"
 PREVIEW_CACHE_TTL_SEC = 1800
 _PREVIEW_TOKEN_RE = re.compile(r"^[a-f0-9]{16,64}$")
+_BACKEND_ROOT_DIR = Path(__file__).resolve().parent.parent.parent
+_ACTIVE_JOB_PROCS: Dict[str, subprocess.Popen] = {}
 
 
-def _cleanup_expired_previews() -> None:
+def _preview_cache_dir() -> Path:
+    return TMP_WORK_DIR / "preview_cache"
+
+
+def _cad_jobs_dir() -> Path:
+    return TMP_WORK_DIR / "cad_jobs"
+
+
+def _cleanup_expired_dir(base_dir: Path, ttl_sec: int = PREVIEW_CACHE_TTL_SEC) -> None:
     try:
-        if not PREVIEW_CACHE_DIR.exists():
+        if not base_dir.exists():
             return
         now = time.time()
-        for entry in PREVIEW_CACHE_DIR.iterdir():
+        for entry in base_dir.iterdir():
             if not entry.is_dir():
                 continue
-            meta_file = entry / "meta.json"
-            try:
-                if meta_file.exists():
-                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
-                    created_at = float(meta.get("created_at", 0.0))
-                    if now - created_at > PREVIEW_CACHE_TTL_SEC:
+            for meta_name in ("meta.json", "status.json"):
+                mf = entry / meta_name
+                if mf.exists():
+                    try:
+                        meta = loads_bytes(mf.read_bytes())
+                        ts = float(meta.get("created_at") or meta.get("updated_at") or 0.0)
+                        if now - ts > ttl_sec:
+                            shutil.rmtree(entry, ignore_errors=True)
+                    except Exception:
+                        pass
+                    break
+            else:
+                try:
+                    if now - entry.stat().st_mtime > ttl_sec:
                         shutil.rmtree(entry, ignore_errors=True)
-                elif now - entry.stat().st_mtime > PREVIEW_CACHE_TTL_SEC:
-                    shutil.rmtree(entry, ignore_errors=True)
-            except Exception:
-                pass
+                except Exception:
+                    pass
     except Exception:
         pass
 
 
 def _save_preview_cache(items: List[Tuple[Path, str, Dict[str, Any]]]) -> str:
     """Persists original CAD file(s) and gzipped parsed JSON for fast Save without re-parsing."""
-    _cleanup_expired_previews()
+    base_dir = _preview_cache_dir()
+    _cleanup_expired_dir(base_dir)
     token = uuid.uuid4().hex
-    cache_dir = PREVIEW_CACHE_DIR / token
+    cache_dir = base_dir / token
     cache_dir.mkdir(parents=True, exist_ok=True)
     files_meta: List[Dict[str, str]] = []
     for idx, (orig_path, filename, parsed_data) in enumerate(items):
@@ -497,7 +545,7 @@ def _save_preview_cache(items: List[Tuple[Path, str, Dict[str, Any]]]) -> str:
         orig_rel = f"file_{idx}{ext}"
         parsed_rel = f"file_{idx}_parsed.json.gz"
         shutil.copy2(orig_path, cache_dir / orig_rel)
-        raw_bytes = json.dumps(parsed_data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        raw_bytes = dumps_bytes(parsed_data)
         (cache_dir / parsed_rel).write_bytes(gzip.compress(raw_bytes, compresslevel=5))
         files_meta.append({
             "file_id": f"file_{idx}",
@@ -505,9 +553,8 @@ def _save_preview_cache(items: List[Tuple[Path, str, Dict[str, Any]]]) -> str:
             "orig_rel": orig_rel,
             "parsed_rel": parsed_rel,
         })
-    (cache_dir / "meta.json").write_text(
-        json.dumps({"created_at": time.time(), "files": files_meta}),
-        encoding="utf-8",
+    (cache_dir / "meta.json").write_bytes(
+        dumps_bytes({"created_at": time.time(), "files": files_meta})
     )
     return token
 
@@ -515,12 +562,12 @@ def _save_preview_cache(items: List[Tuple[Path, str, Dict[str, Any]]]) -> str:
 def _load_preview_cache(token: Optional[str]) -> Optional[List[Dict[str, Any]]]:
     if not token or not _PREVIEW_TOKEN_RE.match(token.strip()):
         return None
-    cache_dir = PREVIEW_CACHE_DIR / token.strip()
+    cache_dir = _preview_cache_dir() / token.strip()
     meta_file = cache_dir / "meta.json"
     if not meta_file.exists():
         return None
     try:
-        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        meta = loads_bytes(meta_file.read_bytes())
         if time.time() - float(meta.get("created_at", 0.0)) > PREVIEW_CACHE_TTL_SEC:
             shutil.rmtree(cache_dir, ignore_errors=True)
             return None
@@ -545,7 +592,58 @@ def _read_gz_json(path: Path) -> Dict[str, Any]:
     data = path.read_bytes()
     if data[:2] == b"\x1f\x8b":
         data = gzip.decompress(data)
-    return json.loads(data.decode("utf-8"))
+    return loads_bytes(data)
+
+
+def _make_job_dir() -> Tuple[str, Path]:
+    base = _cad_jobs_dir()
+    _cleanup_expired_dir(base)
+    job_id = uuid.uuid4().hex
+    job_dir = base / job_id
+    job_dir.mkdir(parents=True, exist_ok=True)
+    return job_id, job_dir
+
+
+def _write_job_status_atomic(
+    job_dir: Path,
+    *,
+    status: str,
+    pct: int,
+    stage: str,
+    detail: Optional[str] = None,
+) -> None:
+    payload: Dict[str, Any] = {
+        "status": status,
+        "pct": max(0, min(100, int(pct))),
+        "stage": stage,
+        "updated_at": time.time(),
+    }
+    if detail:
+        payload["detail"] = detail
+    tmp = job_dir / "status.json.tmp"
+    tmp.write_bytes(dumps_bytes(payload))
+    os.replace(tmp, job_dir / "status.json")
+
+
+def _spawn_cad_subprocess_job(job_id: str, job_dir: Path, spec: Dict[str, Any]) -> None:
+    (job_dir / "job_spec.json").write_bytes(dumps_bytes(spec))
+    _write_job_status_atomic(job_dir, status="queued", pct=22, stage="Queued for CAD worker...")
+    log_path = job_dir / "worker.log"
+    log_fh = log_path.open("wb")
+    child_env = os.environ.copy()
+    child_env["PLANVAULT_TMP_WORK_DIR"] = str(TMP_WORK_DIR)
+    try:
+        proc = subprocess.Popen(
+            [sys.executable, "-m", "app.services.cad_worker", str(job_dir)],
+            cwd=str(_BACKEND_ROOT_DIR),
+            stdout=log_fh,
+            stderr=subprocess.STDOUT,
+            env=child_env,
+            start_new_session=True,
+        )
+        _ACTIVE_JOB_PROCS[job_id] = proc
+    finally:
+        log_fh.close()
 
 
 def _make_temp_work_dir(prefix: str) -> Path:
@@ -593,7 +691,7 @@ def _preview_single_sync(in_path: Path, work_dir: Path, safe_name: str) -> Tuple
         token: Optional[str] = _save_preview_cache([(in_path, safe_name, cleaned_raw)])
     except Exception:
         token = None
-    return cleaned_raw, token
+    return build_preview_lod_raw(cleaned_raw), token
 
 
 def _preview_multi_sync(file_items: List[Tuple[Path, str, Path]]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
@@ -603,14 +701,15 @@ def _preview_multi_sync(file_items: List[Tuple[Path, str, Path]]) -> Tuple[List[
         cleaned_raw = _parse_cad_path(in_path, sub_dir)
         cache_items.append((in_path, f_name, cleaned_raw))
         summary = _build_summary(cleaned_raw)
+        lod_raw = build_preview_lod_raw(cleaned_raw)
         file_id = f"file_{idx}"
         out_files.append({
             "file_id": file_id,
             "fileId": file_id,
             "filename": f_name,
             "name": Path(f_name).stem.replace("_", " ").strip(),
-            "raw_data": cleaned_raw,
-            "rawData": cleaned_raw,
+            "raw_data": lod_raw,
+            "rawData": lod_raw,
             "summary": summary,
             "sheets": [
                 {
@@ -679,6 +778,7 @@ def _merge_preview_sync(
 @router.post("/plans/preview-guest")
 async def preview_guest_cad(
     dwg_file: UploadFile = File(...),
+    async_job: bool = Query(default=False),
 ):
     safe_name = _safe_cad_filename(dwg_file.filename)
     if not safe_name:
@@ -686,6 +786,26 @@ async def preview_guest_cad(
     ext = Path(safe_name).suffix.lower()
     if ext not in (".dwg", ".dxf"):
         raise HTTPException(status_code=400, detail="CAD file must be .dwg or .dxf")
+
+    if async_job:
+        job_id, job_dir = _make_job_dir()
+        in_path = job_dir / f"input{ext}"
+        try:
+            written = await _save_upload_to_path(dwg_file, in_path)
+            if written == 0:
+                shutil.rmtree(job_dir, ignore_errors=True)
+                raise HTTPException(status_code=400, detail="Uploaded CAD file is empty")
+            _spawn_cad_subprocess_job(job_id, job_dir, {
+                "mode": "preview_single",
+                "input_path": str(in_path),
+                "filename": safe_name,
+            })
+            return JSONResponse(status_code=202, content={"job_id": job_id, "status": "queued"})
+        except HTTPException:
+            raise
+        except Exception as exc:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=f"Failed to queue CAD preview: {exc}")
 
     temp_dir = _make_temp_work_dir("guest")
     try:
@@ -721,6 +841,7 @@ async def preview_guest_cad(
 @router.post("/plans/preview-multi")
 async def preview_multi_cad(
     dwg_files: List[UploadFile] = File(...),
+    async_job: bool = Query(default=False),
 ):
     valid_files = []
     for f in dwg_files:
@@ -729,6 +850,26 @@ async def preview_multi_cad(
             valid_files.append((f, safe_name))
     if not valid_files:
         raise HTTPException(status_code=400, detail="At least one .dwg or .dxf file is required")
+
+    if async_job:
+        job_id, job_dir = _make_job_dir()
+        try:
+            spec_files: List[Dict[str, str]] = []
+            for idx, (f, safe_name) in enumerate(valid_files):
+                ext = Path(safe_name).suffix.lower()
+                in_path = job_dir / f"file_{idx}{ext}"
+                written = await _save_upload_to_path(f, in_path)
+                if written == 0:
+                    shutil.rmtree(job_dir, ignore_errors=True)
+                    raise HTTPException(status_code=400, detail=f"Uploaded CAD file '{safe_name}' is empty")
+                spec_files.append({"input_path": str(in_path), "filename": safe_name})
+            _spawn_cad_subprocess_job(job_id, job_dir, {"mode": "preview_multi", "files": spec_files})
+            return JSONResponse(status_code=202, content={"job_id": job_id, "status": "queued"})
+        except HTTPException:
+            raise
+        except Exception as exc:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=f"Failed to queue CAD preview: {exc}")
 
     temp_dir = _make_temp_work_dir("multi_preview")
     try:
@@ -762,6 +903,7 @@ async def merge_preview_cad(
     sheets_json: str = Form(...),
     active_sheet_id: Optional[str] = Form(None),
     preview_token: Optional[str] = Form(None),
+    async_job: bool = Query(default=False),
 ):
     cached_items = _load_preview_cache(preview_token) if preview_token else None
     valid_files = []
@@ -782,6 +924,32 @@ async def merge_preview_cad(
         selected_sheets = json.loads(sheets_json)
     except Exception:
         raise HTTPException(status_code=400, detail="Invalid sheets_json format")
+
+    if async_job:
+        job_id, job_dir = _make_job_dir()
+        try:
+            spec_files: List[Dict[str, str]] = []
+            if cached_items is None:
+                for idx, (f, safe_name) in enumerate(valid_files):
+                    ext = Path(safe_name).suffix.lower()
+                    in_path = job_dir / f"file_{idx}{ext}"
+                    written = await _save_upload_to_path(f, in_path)
+                    if written == 0:
+                        shutil.rmtree(job_dir, ignore_errors=True)
+                        raise HTTPException(status_code=400, detail=f"Uploaded CAD file '{safe_name}' is empty")
+                    spec_files.append({"input_path": str(in_path), "filename": safe_name})
+            _spawn_cad_subprocess_job(job_id, job_dir, {
+                "mode": "merge_preview",
+                "preview_token": preview_token if cached_items is not None else None,
+                "selected_sheets": selected_sheets,
+                "files": spec_files,
+            })
+            return JSONResponse(status_code=202, content={"job_id": job_id, "status": "queued"})
+        except HTTPException:
+            raise
+        except Exception as exc:
+            shutil.rmtree(job_dir, ignore_errors=True)
+            raise HTTPException(status_code=400, detail=f"Failed to queue CAD merge: {exc}")
 
     temp_dir = _make_temp_work_dir("merge_preview")
     try:
@@ -809,6 +977,81 @@ async def merge_preview_cad(
         shutil.rmtree(temp_dir, ignore_errors=True)
 
 
+@router.get("/plans/jobs/{job_id}")
+def get_cad_job_status(job_id: str):
+    if not _PREVIEW_TOKEN_RE.match(job_id.strip()):
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    job_dir = _cad_jobs_dir() / job_id.strip()
+    status_path = job_dir / "status.json"
+    if not status_path.exists():
+        raise HTTPException(status_code=404, detail="Job not found or expired")
+
+    st = loads_bytes(status_path.read_bytes())
+    proc = _ACTIVE_JOB_PROCS.get(job_id)
+    if proc is not None:
+        rc = proc.poll()
+        if rc is not None:
+            _ACTIVE_JOB_PROCS.pop(job_id, None)
+            st = loads_bytes(status_path.read_bytes())
+            if st.get("status") in ("queued", "running"):
+                err_detail = f"CAD worker exited unexpectedly (code {rc})"
+                if rc == -9:
+                    err_detail = "CAD worker ran out of server memory (exit -9). Try saving fewer sheets or simplifying the drawing."
+                else:
+                    log_path = job_dir / "worker.log"
+                    if log_path.exists():
+                        tail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-300:]
+                        if tail:
+                            err_detail = f"{err_detail}: {tail}"
+                _write_job_status_atomic(job_dir, status="error", pct=100, stage="Failed", detail=err_detail)
+                st = loads_bytes(status_path.read_bytes())
+    elif st.get("status") in ("queued", "running") and isinstance(st.get("pid"), int):
+        # Cross-worker dead-process check
+        try:
+            os.kill(int(st["pid"]), 0)
+        except ProcessLookupError:
+            st = loads_bytes(status_path.read_bytes())
+            if st.get("status") in ("queued", "running"):
+                err_detail = "CAD worker terminated unexpectedly (likely server memory limit)."
+                log_path = job_dir / "worker.log"
+                if log_path.exists():
+                    tail = log_path.read_text(encoding="utf-8", errors="replace").strip()[-300:]
+                    if tail:
+                        err_detail = f"{err_detail} ({tail})"
+                _write_job_status_atomic(job_dir, status="error", pct=100, stage="Failed", detail=err_detail)
+                st = loads_bytes(status_path.read_bytes())
+        except PermissionError:
+            pass
+
+    return st
+
+
+@router.get("/plans/jobs/{job_id}/result")
+def get_cad_job_result(job_id: str, request: Request):
+    if not _PREVIEW_TOKEN_RE.match(job_id.strip()):
+        raise HTTPException(status_code=400, detail="Invalid job id")
+    job_dir = _cad_jobs_dir() / job_id.strip()
+    result_path = job_dir / "result.json.gz"
+    if not result_path.exists():
+        status_path = job_dir / "status.json"
+        if status_path.exists():
+            st = loads_bytes(status_path.read_bytes())
+            if st.get("status") == "error":
+                raise HTTPException(status_code=400, detail=st.get("detail") or "CAD job failed")
+            raise HTTPException(status_code=409, detail="CAD job is still running")
+        raise HTTPException(status_code=404, detail="Job result not found or expired")
+
+    gz_bytes = result_path.read_bytes()
+    accept_enc = (request.headers.get("accept-encoding") or "").lower()
+    if "gzip" in accept_enc:
+        return Response(
+            content=gz_bytes,
+            media_type="application/json",
+            headers={"Content-Encoding": "gzip", "Vary": "Accept-Encoding"},
+        )
+    return Response(content=gzip.decompress(gz_bytes), media_type="application/json")
+
+
 @router.get("/plans")
 def list_plans(
     session: Session = Depends(get_session),
@@ -825,13 +1068,22 @@ def list_plans(
             "plans": [],
         }
 
-    stmt = select(Plan).where(Plan.user_id == uid).order_by(Plan.updated_at.desc())
+    stmt = (
+        select(Plan)
+        .options(
+            defer(Plan.structural_estimate_json),
+            defer(Plan.measurements_json),
+            defer(Plan.sheets_json),
+        )
+        .where(Plan.user_id == uid)
+        .order_by(Plan.updated_at.desc())
+    )
     plans = session.exec(stmt).all()
     projects = sorted({p.project_name or "Default Project" for p in plans})
     return {
         "storage_backend": get_storage_backend_name(),
         "projects": projects,
-        "plans": [_serialize_plan(p) for p in plans],
+        "plans": [_serialize_plan_card(p) for p in plans],
     }
 
 
@@ -918,6 +1170,185 @@ def _create_merged_plan_sync(
         gc.collect()
 
 
+def _build_plan_payload_bytes(
+    plan: Plan,
+    preloaded_raw: Optional[Dict[str, Any]] = None,
+) -> bytes:
+    plan_bytes = dumps_bytes(_serialize_plan(plan))
+    if preloaded_raw is not None:
+        raw_bytes = dumps_bytes(preloaded_raw)
+    elif plan.parsed_json_key:
+        try:
+            raw_bytes = get_decompressed_json_bytes(plan.parsed_json_key)
+        except Exception:
+            raw_bytes = b"null"
+    else:
+        raw_bytes = b"null"
+
+    full_bytes = b"null"
+    if plan.full_parsed_json_key and plan.full_parsed_json_key != plan.parsed_json_key:
+        try:
+            full_bytes = get_decompressed_json_bytes(plan.full_parsed_json_key)
+        except Exception:
+            full_bytes = b"null"
+    elif plan.full_parsed_json_key and raw_bytes == b"null":
+        try:
+            full_bytes = get_decompressed_json_bytes(plan.full_parsed_json_key)
+        except Exception:
+            full_bytes = b"null"
+
+    return b'{"plan":' + plan_bytes + b',"raw":' + raw_bytes + b',"fullRaw":' + full_bytes + b"}"
+
+
+def _build_plan_http_response(
+    plan: Plan,
+    preloaded_raw: Optional[Dict[str, Any]] = None,
+) -> Response:
+    return Response(
+        content=_build_plan_payload_bytes(plan, preloaded_raw=preloaded_raw),
+        media_type="application/json",
+    )
+
+
+def _execute_create_plan_sync(
+    *,
+    session: Session,
+    uid: Optional[str],
+    default_title: str,
+    resolved_project: str,
+    resolved_discipline: str,
+    name: Optional[str],
+    sheets_json: Optional[str],
+    active_sheet_id: Optional[str],
+    pdf_bytes: Optional[bytes],
+    pdf_name: str,
+    cached_files: Optional[List[Dict[str, Any]]],
+    uploaded_dwg_items: List[Tuple[str, bytes]],
+    is_raster_upload: bool,
+    status_cb: Optional[Any] = None,
+) -> Tuple[Plan, Optional[Dict[str, Any]]]:
+    plan = Plan(
+        user_id=uid,
+        name=default_title,
+        project_name=resolved_project,
+        discipline=resolved_discipline,
+        storage_backend=get_storage_backend_name(),
+    )
+    session.add(plan)
+    session.commit()
+    session.refresh(plan)
+
+    prefix = f"plans/plan_{plan.id}"
+    cleaned_raw: Optional[Dict[str, Any]] = None
+
+    try:
+        if pdf_bytes:
+            plan.pdf_filename = pdf_name
+            plan.pdf_key = put_object(f"{prefix}/{pdf_name}", pdf_bytes, content_type="application/pdf")
+
+        if cached_files and not is_raster_upload:
+            if status_cb:
+                status_cb(45, "Isolating & compressing selected sheets...")
+            if len(cached_files) > 1:
+                source_items = [
+                    (
+                        Path(c["filename"]).name,
+                        Path(c["orig_path"]).read_bytes(),
+                        _read_gz_json(c["parsed_path"]),
+                    )
+                    for c in cached_files
+                ]
+                cleaned_raw = _create_merged_plan_sync(plan, source_items, sheets_json)
+            else:
+                c0 = cached_files[0]
+                custom_sheets_parsed = None
+                if sheets_json and sheets_json.strip():
+                    try:
+                        custom_sheets_parsed = json.loads(sheets_json)
+                    except Exception:
+                        pass
+                preloaded_raw = _read_gz_json(c0["parsed_path"])
+                orig_bytes = Path(c0["orig_path"]).read_bytes()
+                cleaned_raw = _process_dwg_for_plan(
+                    plan=plan,
+                    dwg_bytes=orig_bytes,
+                    dwg_filename=Path(c0["filename"]).name,
+                    pdf_bytes=pdf_bytes,
+                    pdf_filename=pdf_name,
+                    custom_sheets=custom_sheets_parsed,
+                    preferred_active_sheet_id=active_sheet_id,
+                    preloaded_full_raw=preloaded_raw,
+                )
+                if not (name or "").strip() and plan.active_sheet_name and plan.active_sheet_name != "Full Drawing View":
+                    plan.name = plan.active_sheet_name
+        elif len(uploaded_dwg_items) > 1:
+            if status_cb:
+                status_cb(45, "Converting & merging CAD files...")
+            source_items = [(fname, fbytes, None) for fname, fbytes in uploaded_dwg_items]
+            cleaned_raw = _create_merged_plan_sync(plan, source_items, sheets_json)
+        elif len(uploaded_dwg_items) == 1 and is_raster_upload:
+            if status_cb:
+                status_cb(45, "Processing raster blueprint...")
+            raster_name, raster_bytes = uploaded_dwg_items[0]
+            plan.dwg_filename = raster_name
+            full_raw, cleaned_raw = ingest_raster_blueprint(
+                file_bytes=raster_bytes,
+                filename=raster_name,
+                plan_id=plan.id,
+            )
+            plan.full_parsed_json_key = put_json_object(f"{prefix}/full_parsed.json.gz", full_raw)
+            plan.parsed_json_key = put_json_object(f"{prefix}/cleaned_parsed.json.gz", cleaned_raw)
+            active_sheet = cleaned_raw.get("active_sheet")
+            plan.sheets_json = json.dumps(full_raw.get("sheets", []))
+            plan.active_sheet_id = active_sheet["id"] if active_sheet else "page_1"
+            plan.active_sheet_name = active_sheet["name"] if active_sheet else "Page 1"
+            plan.match_reason = "Raster blueprint (uncalibrated)"
+            plan.unit_name = "px"
+            plan.scale_to_m = 1.0
+            plan.summary_json = json.dumps({
+                "source_kind": "raster",
+                "unit_name": "px",
+                "scale_to_m": 1.0,
+                "is_calibrated": False,
+                "total_sheets_in_dwg": len(full_raw.get("sheets", [])),
+            })
+            plan.storage_backend = get_storage_backend_name()
+        elif len(uploaded_dwg_items) == 1:
+            if status_cb:
+                status_cb(45, "Converting & extracting CAD drawing...")
+            dwg_name, dwg_bytes = uploaded_dwg_items[0]
+            custom_sheets_parsed = None
+            if sheets_json and sheets_json.strip():
+                try:
+                    custom_sheets_parsed = json.loads(sheets_json)
+                except Exception:
+                    pass
+            cleaned_raw = _process_dwg_for_plan(
+                plan=plan,
+                dwg_bytes=dwg_bytes,
+                dwg_filename=dwg_name,
+                pdf_bytes=pdf_bytes,
+                pdf_filename=pdf_name,
+                custom_sheets=custom_sheets_parsed,
+                preferred_active_sheet_id=active_sheet_id,
+            )
+            if not (name or "").strip() and plan.active_sheet_name and plan.active_sheet_name != "Full Drawing View":
+                plan.name = plan.active_sheet_name
+
+        plan.updated_at = datetime.now(timezone.utc)
+        session.add(plan)
+        session.commit()
+        session.refresh(plan)
+        return plan, cleaned_raw
+    except Exception:
+        try:
+            session.delete(plan)
+            session.commit()
+        except Exception:
+            session.rollback()
+        raise
+
+
 @router.post("/plans")
 async def create_plan(
     dwg_files: Optional[List[UploadFile]] = File(None),
@@ -929,6 +1360,7 @@ async def create_plan(
     sheets_json: Optional[str] = Form(None),
     active_sheet_id: Optional[str] = Form(None),
     preview_token: Optional[str] = Form(None),
+    async_job: bool = Query(default=False),
     session: Session = Depends(get_session),
     user_id: Optional[str] = Depends(get_current_user_id),
 ):
@@ -979,17 +1411,20 @@ async def create_plan(
         pdf_name = Path(pdf_file.filename).name
         pdf_bytes = await pdf_file.read()
 
+    uploaded_dwg_items: List[Tuple[str, bytes]] = []
+    if not (cached_files and not is_raster_upload):
+        for f in collected_dwgs:
+            uploaded_dwg_items.append((Path(f.filename).name, await f.read()))
+
     default_title = (
         (name or "").strip()
         or Path(pdf_name or dwg_name).stem.replace("_", " ").strip()
         or "Untitled Plan"
     )
 
-    proj_stmt = select(Plan).where(Plan.user_id == uid) if uid else select(Plan)
+    proj_stmt = select(Plan.project_name).where(Plan.user_id == uid) if uid else select(Plan.project_name)
     existing_projects = [
-        p.project_name
-        for p in session.exec(proj_stmt).all()
-        if p.project_name and p.project_name != "Default Project"
+        pn for pn in session.exec(proj_stmt).all() if pn and pn != "Default Project"
     ]
     resolved_project = (
         (project_name or "").strip()
@@ -1002,136 +1437,69 @@ async def create_plan(
         else infer_discipline(dwg_name, pdf_name, default_title)
     )
 
-    plan = Plan(
-        user_id=uid,
-        name=default_title,
-        project_name=resolved_project,
-        discipline=resolved_discipline,
-        storage_backend=get_storage_backend_name(),
-    )
-    session.add(plan)
-    session.commit()
-    session.refresh(plan)
+    if async_job:
+        job_id, job_dir = _make_job_dir()
+        _write_job_status_atomic(job_dir, status="running", pct=28, stage="Saving plan to Cloud Vault...")
 
-    prefix = f"plans/plan_{plan.id}"
-    cleaned_raw: Optional[Dict[str, Any]] = None
+        def _bg_save() -> None:
+            try:
+                def _cb(pct: int, stage: str) -> None:
+                    _write_job_status_atomic(job_dir, status="running", pct=pct, stage=stage)
+
+                with Session(engine) as bg_session:
+                    bg_plan, bg_cleaned = _execute_create_plan_sync(
+                        session=bg_session,
+                        uid=uid,
+                        default_title=default_title,
+                        resolved_project=resolved_project,
+                        resolved_discipline=resolved_discipline,
+                        name=name,
+                        sheets_json=sheets_json,
+                        active_sheet_id=active_sheet_id,
+                        pdf_bytes=pdf_bytes,
+                        pdf_name=pdf_name,
+                        cached_files=cached_files,
+                        uploaded_dwg_items=uploaded_dwg_items,
+                        is_raster_upload=is_raster_upload,
+                        status_cb=_cb,
+                    )
+                    _write_job_status_atomic(job_dir, status="running", pct=92, stage="Packaging plan payload...")
+                    payload_bytes = _build_plan_payload_bytes(bg_plan, preloaded_raw=bg_cleaned)
+                    del bg_cleaned
+                    gc.collect()
+                    gz_bytes = gzip.compress(payload_bytes, compresslevel=5)
+                    tmp = job_dir / "result.json.gz.tmp"
+                    tmp.write_bytes(gz_bytes)
+                    os.replace(tmp, job_dir / "result.json.gz")
+                    _write_job_status_atomic(job_dir, status="done", pct=100, stage="Plan saved")
+            except Exception as exc:
+                app_logger.exception("Async create_plan job failed", extra={"category": "cad_pipeline"})
+                _write_job_status_atomic(job_dir, status="error", pct=100, stage="Failed", detail=str(exc))
+
+        threading.Thread(target=_bg_save, name=f"plan-save-{job_id[:8]}", daemon=True).start()
+        return JSONResponse(status_code=202, content={"job_id": job_id, "status": "queued"})
 
     try:
-        if pdf_bytes:
-            plan.pdf_filename = pdf_name
-            plan.pdf_key = put_object(f"{prefix}/{pdf_name}", pdf_bytes, content_type="application/pdf")
-
-        if cached_files and not is_raster_upload:
-            if len(cached_files) > 1:
-                source_items = [
-                    (
-                        Path(c["filename"]).name,
-                        Path(c["orig_path"]).read_bytes(),
-                        _read_gz_json(c["parsed_path"]),
-                    )
-                    for c in cached_files
-                ]
-                cleaned_raw = await run_in_threadpool(
-                    _create_merged_plan_sync,
-                    plan,
-                    source_items,
-                    sheets_json,
-                )
-            else:
-                c0 = cached_files[0]
-                custom_sheets_parsed = None
-                if sheets_json and sheets_json.strip():
-                    try:
-                        custom_sheets_parsed = json.loads(sheets_json)
-                    except Exception:
-                        pass
-                preloaded_raw = await run_in_threadpool(_read_gz_json, c0["parsed_path"])
-                orig_bytes = Path(c0["orig_path"]).read_bytes()
-                cleaned_raw = await run_in_threadpool(
-                    _process_dwg_for_plan,
-                    plan=plan,
-                    dwg_bytes=orig_bytes,
-                    dwg_filename=Path(c0["filename"]).name,
-                    pdf_bytes=pdf_bytes,
-                    pdf_filename=pdf_name,
-                    custom_sheets=custom_sheets_parsed,
-                    preferred_active_sheet_id=active_sheet_id,
-                    preloaded_full_raw=preloaded_raw,
-                )
-                if not (name or "").strip() and plan.active_sheet_name and plan.active_sheet_name != "Full Drawing View":
-                    plan.name = plan.active_sheet_name
-        elif len(collected_dwgs) > 1:
-            source_items = []
-            for f in collected_dwgs:
-                source_items.append((Path(f.filename).name, await f.read(), None))
-            cleaned_raw = await run_in_threadpool(
-                _create_merged_plan_sync,
-                plan,
-                source_items,
-                sheets_json,
-            )
-        elif len(collected_dwgs) == 1 and is_raster_upload:
-            raster_f = collected_dwgs[0]
-            raster_bytes = await raster_f.read()
-            raster_name = Path(raster_f.filename).name
-            plan.dwg_filename = raster_name
-            full_raw, cleaned_raw = await run_in_threadpool(
-                ingest_raster_blueprint,
-                file_bytes=raster_bytes,
-                filename=raster_name,
-                plan_id=plan.id,
-            )
-            plan.full_parsed_json_key = put_json_object(f"{prefix}/full_parsed.json.gz", full_raw)
-            plan.parsed_json_key = put_json_object(f"{prefix}/cleaned_parsed.json.gz", cleaned_raw)
-            active_sheet = cleaned_raw.get("active_sheet")
-            plan.sheets_json = json.dumps(full_raw.get("sheets", []))
-            plan.active_sheet_id = active_sheet["id"] if active_sheet else "page_1"
-            plan.active_sheet_name = active_sheet["name"] if active_sheet else "Page 1"
-            plan.match_reason = "Raster blueprint (uncalibrated)"
-            plan.unit_name = "px"
-            plan.scale_to_m = 1.0
-            plan.summary_json = json.dumps({
-                "source_kind": "raster",
-                "unit_name": "px",
-                "scale_to_m": 1.0,
-                "is_calibrated": False,
-                "total_sheets_in_dwg": len(full_raw.get("sheets", [])),
-            })
-            plan.storage_backend = get_storage_backend_name()
-        elif len(collected_dwgs) == 1:
-            dwg_f = collected_dwgs[0]
-            dwg_bytes = await dwg_f.read()
-            dwg_name = Path(dwg_f.filename).name
-            custom_sheets_parsed = None
-            if sheets_json and sheets_json.strip():
-                try:
-                    custom_sheets_parsed = json.loads(sheets_json)
-                except Exception:
-                    pass
-
-            cleaned_raw = await run_in_threadpool(
-                _process_dwg_for_plan,
-                plan=plan,
-                dwg_bytes=dwg_bytes,
-                dwg_filename=dwg_name,
-                pdf_bytes=pdf_bytes,
-                pdf_filename=pdf_name,
-                custom_sheets=custom_sheets_parsed,
-                preferred_active_sheet_id=active_sheet_id,
-            )
-            if not (name or "").strip() and plan.active_sheet_name and plan.active_sheet_name != "Full Drawing View":
-                plan.name = plan.active_sheet_name
-
-        plan.updated_at = datetime.now(timezone.utc)
-        session.add(plan)
-        session.commit()
-        session.refresh(plan)
+        plan, cleaned_raw = await run_in_threadpool(
+            _execute_create_plan_sync,
+            session=session,
+            uid=uid,
+            default_title=default_title,
+            resolved_project=resolved_project,
+            resolved_discipline=resolved_discipline,
+            name=name,
+            sheets_json=sheets_json,
+            active_sheet_id=active_sheet_id,
+            pdf_bytes=pdf_bytes,
+            pdf_name=pdf_name,
+            cached_files=cached_files,
+            uploaded_dwg_items=uploaded_dwg_items,
+            is_raster_upload=is_raster_upload,
+        )
     except Exception as exc:
-        session.delete(plan)
-        session.commit()
         raise HTTPException(status_code=400, detail=str(exc))
 
-    return _load_plan_payload(plan, preloaded_raw=cleaned_raw)
+    return _build_plan_http_response(plan, preloaded_raw=cleaned_raw)
 
 
 def _load_plan_payload(plan: Plan, preloaded_raw: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:
@@ -1163,6 +1531,7 @@ def _load_plan_payload(plan: Plan, preloaded_raw: Optional[Dict[str, Any]] = Non
 def get_plan(
     plan_id: int,
     share: Optional[str] = None,
+    request: Request = None,  # type: ignore[assignment]
     session: Session = Depends(get_session),
     user_id: Optional[str] = Depends(get_optional_user_id),
 ):
@@ -1170,14 +1539,14 @@ def get_plan(
     if not plan:
         raise HTTPException(status_code=404, detail="Plan not found")
     if share and share == plan.share_token:
-        return _load_plan_payload(plan)
+        return _build_plan_http_response(plan) if request is not None else _load_plan_payload(plan)
 
     uid = _resolve_uid(user_id)
     if not uid:
         raise HTTPException(status_code=401, detail="Authentication required to access plan")
     if plan.user_id != uid:
         raise HTTPException(status_code=404, detail="Plan not found")
-    return _load_plan_payload(plan)
+    return _build_plan_http_response(plan) if request is not None else _load_plan_payload(plan)
 
 
 @router.get("/plans/{plan_id}/raster/{sheet_id}")
@@ -1212,11 +1581,15 @@ def get_plan_raster_sheet(
 
 
 @router.get("/plans/share/{share_token}")
-def get_shared_plan(share_token: str, session: Session = Depends(get_session)):
+def get_shared_plan(
+    share_token: str,
+    request: Request = None,  # type: ignore[assignment]
+    session: Session = Depends(get_session),
+):
     plan = session.exec(select(Plan).where(Plan.share_token == share_token)).first()
     if not plan:
         raise HTTPException(status_code=404, detail="Shared plan link not found")
-    return _load_plan_payload(plan)
+    return _build_plan_http_response(plan) if request is not None else _load_plan_payload(plan)
 
 
 @router.post("/plans/{plan_id}/pdf")

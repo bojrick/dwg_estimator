@@ -2,6 +2,7 @@ import os
 from pathlib import Path
 from dotenv import load_dotenv
 from sqlalchemy import event, inspect, text
+from sqlalchemy.orm import defer
 from sqlmodel import SQLModel, Session, create_engine, select
 
 BASE_DIR = Path(__file__).resolve().parent.parent.parent
@@ -59,6 +60,10 @@ def init_db() -> None:
         _add_column_if_missing(conn, cols, "user_id", "ALTER TABLE plan ADD COLUMN user_id VARCHAR")
         _add_column_if_missing(conn, cols, "structural_estimate_json", "ALTER TABLE plan ADD COLUMN structural_estimate_json TEXT NOT NULL DEFAULT '{}'")
         _add_column_if_missing(conn, cols, "measurements_json", "ALTER TABLE plan ADD COLUMN measurements_json TEXT NOT NULL DEFAULT '[]'")
+        try:
+            conn.execute(text("CREATE INDEX IF NOT EXISTS ix_plan_user_updated ON plan (user_id, updated_at DESC)"))
+        except Exception:
+            pass
 
     from app.models.schema import Plan, User
     from app.services.auth import is_supabase_enabled
@@ -68,7 +73,15 @@ def init_db() -> None:
         users = session.exec(select(User)).all()
         valid_uids = {u.id for u in users}
         supabase_enabled = is_supabase_enabled()
-        plans = session.exec(select(Plan).order_by(Plan.id)).all()
+        plans = session.exec(
+            select(Plan)
+            .options(
+                defer(Plan.structural_estimate_json),
+                defer(Plan.measurements_json),
+                defer(Plan.sheets_json),
+            )
+            .order_by(Plan.id)
+        ).all()
         known_projects = [p.project_name for p in plans if p.project_name and p.project_name != "Default Project"]
         dirty = False
         for p in plans:

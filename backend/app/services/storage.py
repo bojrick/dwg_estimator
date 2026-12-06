@@ -14,6 +14,7 @@ import urllib.request
 from dotenv import load_dotenv
 
 from app.database import CLOUD_FALLBACK_DIR
+from app.services.fast_json import dumps_bytes, loads_bytes
 
 _storage_logger = logging.getLogger("planvault.storage")
 _R2_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="r2-sync")
@@ -163,17 +164,22 @@ def put_object(
 def put_json_object(key: str, payload: Any, sync_r2: bool = False) -> str:
     """Serializes payload as compact gzipped JSON (.json.gz) and stores locally + R2."""
     gz_key = key if key.endswith(".gz") else f"{key}.gz"
-    raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    raw_bytes = dumps_bytes(payload)
     gz_bytes = gzip.compress(raw_bytes, compresslevel=5)
     return put_object(gz_key, gz_bytes, content_type="application/gzip", sync_r2=sync_r2)
 
 
-def get_json_object(key: str) -> Any:
-    """Reads JSON from storage, transparently decompressing gzipped .json.gz or legacy .json."""
+def get_decompressed_json_bytes(key: str) -> bytes:
+    """Returns raw UTF-8 JSON bytes from storage, decompressing .json.gz transparently."""
     data = get_object_bytes(key)
     if data[:2] == b"\x1f\x8b":
         data = gzip.decompress(data)
-    return json.loads(data.decode("utf-8"))
+    return data
+
+
+def get_json_object(key: str) -> Any:
+    """Reads JSON from storage, transparently decompressing gzipped .json.gz or legacy .json."""
+    return loads_bytes(get_decompressed_json_bytes(key))
 
 
 def get_object_bytes(key: str) -> bytes:

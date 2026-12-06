@@ -492,13 +492,83 @@ export function App() {
       updateTick();
       const timer = window.setInterval(updateTick, 250);
 
+      const asyncPaths = new Set([
+        '/api/plans',
+        '/api/plans/preview-guest',
+        '/api/plans/preview-multi',
+        '/api/plans/merge-preview',
+      ]);
+      const useAsyncJob = asyncPaths.has(url.split('?')[0]);
+      const requestPath = useAsyncJob
+        ? `${url}${url.includes('?') ? '&' : '?'}async_job=1`
+        : url;
+
       const xhr = new XMLHttpRequest();
-      xhr.open('POST', apiUrl(url), true);
+      xhr.open('POST', apiUrl(requestPath), true);
       xhr.timeout = 240000;
       const token = getStoredSession()?.access_token;
       if (token) {
         xhr.setRequestHeader('Authorization', `Bearer ${token}`);
       }
+
+      const pollCadJob = async (jobId: string) => {
+        let transientErrors = 0;
+        while (true) {
+          await new Promise((r) => window.setTimeout(r, 1200));
+          try {
+            const stRes = await authFetch(`/api/plans/jobs/${encodeURIComponent(jobId)}`);
+            if (!stRes.ok) {
+              if (stRes.status >= 500 && transientErrors < 4) {
+                transientErrors += 1;
+                continue;
+              }
+              const errBody = await stRes.json().catch(() => ({}));
+              throw new Error(errBody.detail || `Job check failed (HTTP ${stRes.status})`);
+            }
+            transientErrors = 0;
+            const st = await stRes.json();
+            const elapsedSec = Math.max(0, Math.round((Date.now() - startTime) / 1000));
+            if (st.status === 'done') {
+              setUploadProgress({
+                pct: 99,
+                stage: 'Downloading processed drawing...',
+                elapsedSec,
+                remainingSec: 0,
+              });
+              const resData = await authFetch(`/api/plans/jobs/${encodeURIComponent(jobId)}/result`);
+              if (!resData.ok) {
+                const errBody = await resData.json().catch(() => ({}));
+                throw new Error(errBody.detail || `Failed to fetch job result (HTTP ${resData.status})`);
+              }
+              const payload = await resData.json();
+              setUploadProgress({
+                pct: 100,
+                stage: 'Complete. Opening cleaned plan...',
+                elapsedSec: Math.round((Date.now() - startTime) / 1000),
+                remainingSec: 0,
+              });
+              resolve(payload);
+              return;
+            }
+            if (st.status === 'error') {
+              throw new Error(st.detail || 'CAD processing failed on server');
+            }
+            setUploadProgress({
+              pct: Math.min(98, Math.max(26, Number(st.pct) || 35)),
+              stage: st.stage || 'Processing CAD drawing...',
+              elapsedSec,
+              remainingSec: 0,
+            });
+          } catch (pollErr: any) {
+            if (/Failed to fetch|NetworkError|network/i.test(pollErr?.message || '') && transientErrors < 4) {
+              transientErrors += 1;
+              continue;
+            }
+            reject(pollErr instanceof Error ? pollErr : new Error(String(pollErr)));
+            return;
+          }
+        }
+      };
 
       xhr.upload.onprogress = (ev) => {
         if (ev.lengthComputable && ev.total > 0) {
@@ -517,6 +587,23 @@ export function App() {
 
       xhr.onload = () => {
         window.clearInterval(timer);
+        if (xhr.status === 202) {
+          try {
+            const accepted = JSON.parse(xhr.responseText);
+            if (accepted?.job_id) {
+              setUploadProgress({
+                pct: 28,
+                stage: 'Queued on server CAD worker...',
+                elapsedSec: Math.max(0, Math.round((Date.now() - startTime) / 1000)),
+                remainingSec: 0,
+              });
+              void pollCadJob(String(accepted.job_id));
+              return;
+            }
+          } catch {
+            // fall through to invalid response
+          }
+        }
         if (xhr.status >= 200 && xhr.status < 300) {
           setUploadProgress({
             pct: 100,
@@ -692,7 +779,8 @@ export function App() {
     setSheetSaveError(null);
 
     if (isGuest) {
-      if (configuredSheets.length > 1 || dwgFiles.length > 1) {
+      const isLodPreview = Boolean(sheetSelectorData.parsed?.raw_data?.is_preview_lod && previewToken);
+      if (configuredSheets.length > 1 || dwgFiles.length > 1 || isLodPreview) {
         setUploading(true);
         try {
           const buildMergeForm = (useToken: boolean) => {

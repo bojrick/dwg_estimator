@@ -11,3 +11,4 @@ Pillow>=10.0.0
 pymupdf>=1.24.0,<1.26
 python-dotenv>=1.0.0
 structlog>=24.1.0
+orjson>=3.10.0

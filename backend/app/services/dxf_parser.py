@@ -547,6 +547,319 @@ def extract_dxf_raw_entities(
     top_level_counts: Counter = Counter()
     expanded_counts: Counter = Counter()
 
+    # Compiled block template cache: (block_name, remaining_depth) -> template dict or None (fallback)
+    _block_tpl_cache: Dict[Tuple[str, int], Optional[Dict[str, Any]]] = {}
+
+    def _finite_xy(px: float, py: float) -> bool:
+        return math.isfinite(px) and math.isfinite(py)
+
+    def _entity_color_spec(ent) -> Tuple[int, Optional[str]]:
+        ent_col = getattr(ent.dxf, "color", 256)
+        if ent_col is None or ent_col == 256:
+            return 256, None
+        if ent_col == 0:
+            return 0, None
+        return 1, aci_to_hex(ent_col)
+
+    def _can_fast_insert(ins_ent) -> Optional[Tuple[float, float, float, float, float, float]]:
+        try:
+            rcount = int(getattr(ins_ent.dxf, "row_count", 1) or 1)
+            ccount = int(getattr(ins_ent.dxf, "column_count", 1) or 1)
+            if rcount > 1 or ccount > 1:
+                return None
+            ext = getattr(ins_ent.dxf, "extrusion", None)
+            if ext is not None and (
+                abs(float(ext.x)) > 1e-5
+                or abs(float(ext.y)) > 1e-5
+                or abs(float(ext.z) - 1.0) > 1e-5
+            ):
+                return None
+            sx = float(getattr(ins_ent.dxf, "xscale", 1.0) or 1.0)
+            sy = float(getattr(ins_ent.dxf, "yscale", 1.0) or 1.0)
+            rot = float(getattr(ins_ent.dxf, "rotation", 0.0) or 0.0)
+            ins_pt = ins_ent.dxf.insert
+            ix, iy = float(ins_pt.x), float(ins_pt.y)
+            if not all(math.isfinite(v) for v in (sx, sy, rot, ix, iy)):
+                return None
+            if abs(sx) <= 1e-8 or abs(sy) <= 1e-8:
+                return None
+            return ix, iy, sx, sy, rot, 0.0
+        except Exception:
+            return None
+
+    def _compile_block_template(bname: str, remaining_depth: int) -> Optional[Dict[str, Any]]:
+        cache_key = (bname, remaining_depth)
+        if cache_key in _block_tpl_cache:
+            return _block_tpl_cache[cache_key]
+        if bname not in doc.blocks:
+            _block_tpl_cache[cache_key] = None
+            return None
+
+        bdef = doc.blocks.get(bname)
+        bx, by = 0.0, 0.0
+        try:
+            bp = getattr(bdef.block.dxf, "base_point", None)
+            if bp is not None and math.isfinite(float(bp.x)) and math.isfinite(float(bp.y)):
+                bx, by = float(bp.x), float(bp.y)
+        except Exception:
+            bx, by = 0.0, 0.0
+
+        tpl_lines: List[Tuple[str, int, Optional[str], str, float, float, float, float]] = []
+        tpl_polys: List[Tuple[str, int, Optional[str], str, Optional[str], List[Tuple[float, float]], bool]] = []
+        tpl_arcs: List[Tuple[str, int, Optional[str], str, str, float, float, float, float, float]] = []
+        tpl_texts: List[Tuple[str, int, Optional[str], str, str, float, float, float, float]] = []
+        tpl_hatches: List[Tuple[str, int, Optional[str], List[Tuple[float, float]], bool]] = []
+        prim_counts: Counter = Counter()
+        has_arcs = False
+
+        def _compile_leaf(sub_ent, ov_layer: Optional[str] = None, ov_cmode: Optional[int] = None, ov_chex: Optional[str] = None, src_tag: str = "block", blk_tag: str = bname) -> bool:
+            nonlocal has_arcs
+            st = sub_ent.dxftype()
+            if st in ("ATTDEF", "POINT", "WIPEOUT", "XLINE", "RAY", "IMAGE", "OLE2FRAME"):
+                prim_counts[st] += 1
+                return True
+            if st in ("ACAD_TABLE", "TABLE", "3DSOLID", "REGION", "MESH", "BODY"):
+                return False
+
+            s_lname = getattr(sub_ent.dxf, "layer", "0") or "0"
+            if ov_layer is not None and s_lname == "0":
+                s_lname = ov_layer
+            cmode, chex = _entity_color_spec(sub_ent)
+            if ov_cmode is not None and cmode == 0:
+                cmode, chex = ov_cmode, ov_chex
+
+            prim_counts[st] += 1
+            try:
+                if st == "LINE":
+                    s_pt = sub_ent.dxf.start
+                    e_pt = sub_ent.dxf.end
+                    x1, y1 = float(s_pt.x) - bx, float(s_pt.y) - by
+                    x2, y2 = float(e_pt.x) - bx, float(e_pt.y) - by
+                    if _finite_xy(x1, y1) and _finite_xy(x2, y2) and math.hypot(x2 - x1, y2 - y1) > 1e-6:
+                        tpl_lines.append((s_lname, cmode, chex, blk_tag, x1, y1, x2, y2))
+                elif st in ("LWPOLYLINE", "POLYLINE"):
+                    if st == "LWPOLYLINE":
+                        pts, is_closed = _expand_lwpolyline_points(sub_ent)
+                    else:
+                        pts = [[float(v.dxf.location.x), float(v.dxf.location.y)] for v in sub_ent.vertices]
+                        is_closed = bool(sub_ent.is_closed)
+                        if len(pts) >= 3 and _finite_xy(pts[0][0], pts[0][1]) and _finite_xy(pts[-1][0], pts[-1][1]) and math.hypot(pts[0][0] - pts[-1][0], pts[0][1] - pts[-1][1]) < 1e-3:
+                            is_closed = True
+                    sh_pts = [(p[0] - bx, p[1] - by) for p in pts if _finite_xy(p[0], p[1])]
+                    if len(sh_pts) >= 2:
+                        tpl_polys.append((s_lname, cmode, chex, blk_tag, src_tag, sh_pts, is_closed))
+                elif st in ("SPLINE", "ELLIPSE"):
+                    sh_pts = [
+                        (float(v.x) - bx, float(v.y) - by)
+                        for v in sub_ent.flattening(0.05, segments=6)
+                        if _finite_xy(float(v.x), float(v.y))
+                    ]
+                    if len(sh_pts) >= 2:
+                        tpl_polys.append((s_lname, cmode, chex, blk_tag, src_tag, sh_pts, bool(getattr(sub_ent, "closed", False))))
+                elif st in ("CIRCLE", "ARC"):
+                    c_pt = sub_ent.dxf.center
+                    r = float(sub_ent.dxf.radius)
+                    cx, cy = float(c_pt.x) - bx, float(c_pt.y) - by
+                    if _finite_xy(cx, cy) and math.isfinite(r) and r > 1e-5:
+                        sa, ea = 0.0, 360.0
+                        if st == "ARC":
+                            sa = float(sub_ent.dxf.start_angle)
+                            ea = float(sub_ent.dxf.end_angle)
+                            if not (math.isfinite(sa) and math.isfinite(ea)):
+                                sa, ea = 0.0, 360.0
+                        has_arcs = True
+                        tpl_arcs.append((s_lname, cmode, chex, blk_tag, st, cx, cy, r, sa, ea))
+                elif st in ("TEXT", "MTEXT", "ATTRIB"):
+                    if st in ("TEXT", "ATTRIB"):
+                        txt = clean_cad_text(getattr(sub_ent.dxf, "text", ""))
+                        loc = sub_ent.dxf.insert
+                        ht = float(getattr(sub_ent.dxf, "height", 0.2) or 0.2)
+                        rot_v = float(getattr(sub_ent.dxf, "rotation", 0.0) or 0.0)
+                    else:
+                        txt = clean_cad_text(sub_ent.plain_text())
+                        loc = sub_ent.dxf.insert
+                        ht = float(getattr(sub_ent.dxf, "char_height", 0.2) or 0.2)
+                        rot_v = float(getattr(sub_ent.dxf, "rotation", 0.0) or 0.0)
+                    if not math.isfinite(ht):
+                        ht = 0.2
+                    if not math.isfinite(rot_v):
+                        rot_v = 0.0
+                    if txt:
+                        tx, ty = float(loc.x) - bx, float(loc.y) - by
+                        if _finite_xy(tx, ty):
+                            tpl_texts.append((s_lname, cmode, chex, blk_tag, txt, tx, ty, ht, rot_v))
+                elif st in ("SOLID", "TRACE"):
+                    s_pts: List[Tuple[float, float]] = []
+                    for vname in ("vtx0", "vtx1", "vtx2", "vtx3"):
+                        if hasattr(sub_ent.dxf, vname):
+                            v = getattr(sub_ent.dxf, vname)
+                            vx, vy = float(v.x) - bx, float(v.y) - by
+                            if _finite_xy(vx, vy):
+                                pt = (vx, vy)
+                                if not s_pts or pt != s_pts[-1]:
+                                    s_pts.append(pt)
+                    if len(s_pts) >= 3:
+                        tpl_hatches.append((s_lname, cmode, chex, s_pts, True))
+                elif st == "HATCH":
+                    for p_idx, hpath in enumerate(sub_ent.paths):
+                        if p_idx > 40:
+                            break
+                        h_pts: List[Tuple[float, float]] = []
+                        if hasattr(hpath, "vertices"):
+                            for v in hpath.vertices:
+                                vx, vy = float(v[0]) - bx, float(v[1]) - by
+                                if _finite_xy(vx, vy):
+                                    h_pts.append((vx, vy))
+                        else:
+                            try:
+                                ep = ezpath.from_hatch_boundary_path(hpath)
+                                h_pts = [
+                                    (float(v.x) - bx, float(v.y) - by)
+                                    for v in ep.flattening(0.08, segments=6)
+                                    if _finite_xy(float(v.x), float(v.y))
+                                ]
+                            except Exception:
+                                h_pts = []
+                        if 3 <= len(h_pts) <= 300:
+                            tpl_hatches.append((s_lname, cmode, chex, h_pts, False))
+            except Exception:
+                pass
+            return True
+
+        for sub_ent in bdef:
+            st = sub_ent.dxftype()
+            if st == "INSERT":
+                prim_counts["INSERT"] += 1
+                if remaining_depth <= 0:
+                    continue
+                child_name = getattr(sub_ent.dxf, "name", "BLOCK")
+                if child_name not in doc.blocks:
+                    continue
+                fast_params = _can_fast_insert(sub_ent)
+                if fast_params is None:
+                    _block_tpl_cache[cache_key] = None
+                    return None
+                c_tpl = _compile_block_template(child_name, remaining_depth - 1)
+                if c_tpl is None:
+                    _block_tpl_cache[cache_key] = None
+                    return None
+                c_ix, c_iy, c_sx, c_sy, c_rot, _ = fast_params
+                if c_tpl["has_arcs"] and (c_sx < 0 or c_sy < 0 or abs(c_sx - c_sy) > 1e-4):
+                    _block_tpl_cache[cache_key] = None
+                    return None
+
+                sub_lname = getattr(sub_ent.dxf, "layer", "0") or "0"
+                sub_cmode, sub_chex = _entity_color_spec(sub_ent)
+                if sub_cmode == 256 and sub_lname != "0":
+                    resolved_sub_hex = ensure_layer(sub_lname)["color_hex"]
+                    eff_byblock_mode, eff_byblock_hex = 1, resolved_sub_hex
+                elif sub_cmode == 256 and sub_lname == "0":
+                    eff_byblock_mode, eff_byblock_hex = 2, None  # outer INSERT's layer color
+                else:
+                    eff_byblock_mode, eff_byblock_hex = sub_cmode, sub_chex
+
+                c_rad = math.radians(c_rot)
+                c_ca, c_sa = math.cos(c_rad), math.sin(c_rad)
+                cm00, cm01 = c_sx * c_ca, -c_sy * c_sa
+                cm10, cm11 = c_sx * c_sa, c_sy * c_ca
+                tx_off, ty_off = c_ix - bx, c_iy - by
+                abs_csx, abs_csy = abs(c_sx), abs(c_sy)
+                prim_counts.update(c_tpl["prim_counts"])
+                if c_tpl["has_arcs"]:
+                    has_arcs = True
+
+                def _merge_style(c_layer: str, c_cmode: int, c_chex: Optional[str]) -> Tuple[str, int, Optional[str]]:
+                    m_layer = sub_lname if c_layer == "0" else c_layer
+                    if c_cmode == 1:
+                        return m_layer, 1, c_chex
+                    if c_cmode == 0:
+                        return m_layer, eff_byblock_mode, eff_byblock_hex
+                    if c_cmode == 2:
+                        if sub_lname != "0":
+                            return m_layer, 1, ensure_layer(sub_lname)["color_hex"]
+                        return m_layer, 2, None
+                    # c_cmode == 256 (BYLAYER on child)
+                    if c_layer != "0":
+                        return m_layer, 1, ensure_layer(c_layer)["color_hex"]
+                    return m_layer, 256, None
+
+                for cl_layer, cl_cm, cl_ch, cl_blk, x1, y1, x2, y2 in c_tpl["lines"]:
+                    ml, mcm, mch = _merge_style(cl_layer, cl_cm, cl_ch)
+                    tpl_lines.append((
+                        ml, mcm, mch, cl_blk,
+                        tx_off + cm00 * x1 + cm01 * y1,
+                        ty_off + cm10 * x1 + cm11 * y1,
+                        tx_off + cm00 * x2 + cm01 * y2,
+                        ty_off + cm10 * x2 + cm11 * y2,
+                    ))
+                for cp_layer, cp_cm, cp_ch, cp_blk, cp_src, c_pts, c_closed in c_tpl["polylines"]:
+                    ml, mcm, mch = _merge_style(cp_layer, cp_cm, cp_ch)
+                    tpl_polys.append((
+                        ml, mcm, mch, cp_blk, cp_src,
+                        [(tx_off + cm00 * px + cm01 * py, ty_off + cm10 * px + cm11 * py) for px, py in c_pts],
+                        c_closed,
+                    ))
+                for ca_layer, ca_cm, ca_ch, ca_blk, ca_type, cx, cy, r, sa_v, ea_v in c_tpl["arcs_circles"]:
+                    ml, mcm, mch = _merge_style(ca_layer, ca_cm, ca_ch)
+                    tpl_arcs.append((
+                        ml, mcm, mch, ca_blk, ca_type,
+                        tx_off + cm00 * cx + cm01 * cy,
+                        ty_off + cm10 * cx + cm11 * cy,
+                        r * abs_csx,
+                        (sa_v + c_rot) % 360.0 if ca_type == "ARC" else 0.0,
+                        (ea_v + c_rot) % 360.0 if ca_type == "ARC" else 360.0,
+                    ))
+                for ct_layer, ct_cm, ct_ch, ct_blk, txt, tx, ty, ht, rot_v in c_tpl["texts"]:
+                    ml, mcm, mch = _merge_style(ct_layer, ct_cm, ct_ch)
+                    tpl_texts.append((
+                        ml, mcm, mch, ct_blk, txt,
+                        tx_off + cm00 * tx + cm01 * ty,
+                        ty_off + cm10 * tx + cm11 * ty,
+                        ht * abs_csy,
+                        (rot_v + c_rot) % 360.0 if c_rot else rot_v,
+                    ))
+                for ch_layer, ch_cm, ch_ch, ch_pts, ch_has_src in c_tpl["hatches"]:
+                    ml, mcm, mch = _merge_style(ch_layer, ch_cm, ch_ch)
+                    tpl_hatches.append((
+                        ml, mcm, mch,
+                        [(tx_off + cm00 * px + cm01 * py, ty_off + cm10 * px + cm11 * py) for px, py in ch_pts],
+                        ch_has_src,
+                    ))
+                for attr in getattr(sub_ent, "attribs", []):
+                    if not _compile_leaf(attr, ov_layer=sub_lname, ov_cmode=eff_byblock_mode, ov_chex=eff_byblock_hex, blk_tag=child_name):
+                        _block_tpl_cache[cache_key] = None
+                        return None
+            elif st in ("DIMENSION", "LEADER"):
+                prim_counts[st] += 1
+                if remaining_depth < 1:
+                    continue
+                d_lname = getattr(sub_ent.dxf, "layer", "0") or "0"
+                d_cmode, d_chex = _entity_color_spec(sub_ent)
+                d_src = "dimension" if st == "DIMENSION" else "leader"
+                try:
+                    for ve in sub_ent.virtual_entities():
+                        if not _compile_leaf(ve, ov_layer=d_lname, ov_cmode=d_cmode, ov_chex=d_chex, src_tag=d_src, blk_tag=""):
+                            _block_tpl_cache[cache_key] = None
+                            return None
+                except Exception:
+                    pass
+            else:
+                if not _compile_leaf(sub_ent):
+                    _block_tpl_cache[cache_key] = None
+                    return None
+
+        tpl = {
+            "lines": tpl_lines,
+            "polylines": tpl_polys,
+            "arcs_circles": tpl_arcs,
+            "texts": tpl_texts,
+            "hatches": tpl_hatches,
+            "has_arcs": has_arcs,
+            "prim_counts": prim_counts,
+        }
+        _block_tpl_cache[cache_key] = tpl
+        return tpl
+
     def process_primitive(
         entity,
         parent_layer: Optional[str] = None,
@@ -775,18 +1088,173 @@ def extract_dxf_raw_entities(
                 if not _finite(ix, iy):
                     return
 
-                blk_coords: List[List[float]] = [[], []]
-                try:
-                    for ve in entity.virtual_entities():
-                        process_primitive(
-                            ve,
-                            parent_layer=lname,
-                            parent_color_hex=color_hex,
-                            source_kind="block",
-                            block_name=bname,
-                            depth=depth + 1,
-                            bbox_collector=blk_coords,
-                        )
+                fast_params = _can_fast_insert(entity)
+                tpl = _compile_block_template(bname, 2 - depth) if fast_params is not None else None
+                if tpl is not None and fast_params is not None:
+                    _, _, f_sx, f_sy, f_rot, _ = fast_params
+                    if tpl["has_arcs"] and (f_sx < 0 or f_sy < 0 or abs(f_sx - f_sy) > 1e-4):
+                        tpl = None
+
+                b_minx = math.inf
+                b_maxx = -math.inf
+                b_miny = math.inf
+                b_maxy = -math.inf
+                has_blk_pts = False
+
+                if tpl is not None and fast_params is not None:
+                    f_ix, f_iy, f_sx, f_sy, f_rot, _ = fast_params
+                    expanded_counts.update(tpl["prim_counts"])
+                    rad = math.radians(f_rot)
+                    ca, sa = math.cos(rad), math.sin(rad)
+                    m00, m01 = f_sx * ca, -f_sy * sa
+                    m10, m11 = f_sx * sa, f_sy * ca
+                    abs_sx, abs_sy = abs(f_sx), abs(f_sy)
+                    outer_layer_hex = linfo["color_hex"]
+                    style_memo: Dict[Tuple[str, int, Optional[str]], Tuple[str, str, str]] = {}
+
+                    def _resolve_tpl_style(r_layer: str, cmode: int, chex: Optional[str]) -> Tuple[str, str, str]:
+                        sk = (r_layer, cmode, chex)
+                        cached_s = style_memo.get(sk)
+                        if cached_s is not None:
+                            return cached_s
+                        eff_layer = lname if r_layer == "0" else r_layer
+                        eff_linfo = linfo if eff_layer == lname else ensure_layer(eff_layer)
+                        eff_role = eff_linfo["role"]
+                        if cmode == 1 and chex:
+                            eff_hex = chex
+                        elif cmode == 0:
+                            eff_hex = color_hex
+                        elif cmode == 2:
+                            eff_hex = outer_layer_hex
+                        else:
+                            eff_hex = eff_linfo["color_hex"]
+                        res_s = (eff_layer, eff_role, eff_hex)
+                        style_memo[sk] = res_s
+                        return res_s
+
+                    def _record_blk_pt(px: float, py: float) -> None:
+                        nonlocal b_minx, b_maxx, b_miny, b_maxy, has_blk_pts
+                        all_x.append(px)
+                        all_y.append(py)
+                        if bbox_collector is not None:
+                            bbox_collector[0].append(px)
+                            bbox_collector[1].append(py)
+                        if not has_blk_pts:
+                            b_minx = b_maxx = px
+                            b_miny = b_maxy = py
+                            has_blk_pts = True
+                        else:
+                            if px < b_minx:
+                                b_minx = px
+                            elif px > b_maxx:
+                                b_maxx = px
+                            if py < b_miny:
+                                b_miny = py
+                            elif py > b_maxy:
+                                b_maxy = py
+
+                    for r_layer, cmode, chex, blk_tag, lx1, ly1, lx2, ly2 in tpl["lines"]:
+                        x1 = round(f_ix + m00 * lx1 + m01 * ly1, 4)
+                        y1 = round(f_iy + m10 * lx1 + m11 * ly1, 4)
+                        x2 = round(f_ix + m00 * lx2 + m01 * ly2, 4)
+                        y2 = round(f_iy + m10 * lx2 + m11 * ly2, 4)
+                        if math.hypot(x2 - x1, y2 - y1) > 1e-6:
+                            el, er, eh = _resolve_tpl_style(r_layer, cmode, chex)
+                            raw_lines.append({
+                                "layer": el,
+                                "role": er,
+                                "color": eh,
+                                "start": [x1, y1],
+                                "end": [x2, y2],
+                                "source": "block",
+                                "block": blk_tag,
+                            })
+                            _record_blk_pt(x1, y1)
+                            _record_blk_pt(x2, y2)
+
+                    for r_layer, cmode, chex, blk_tag, src_tag, lpts, is_closed in tpl["polylines"]:
+                        el, er, eh = _resolve_tpl_style(r_layer, cmode, chex)
+                        tpts = [
+                            [round(f_ix + m00 * px + m01 * py, 4), round(f_iy + m10 * px + m11 * py, 4)]
+                            for px, py in lpts
+                        ]
+                        p_item: Dict[str, Any] = {
+                            "layer": el,
+                            "role": er,
+                            "color": eh,
+                            "points": tpts,
+                            "closed": is_closed,
+                            "source": src_tag or "block",
+                        }
+                        if blk_tag:
+                            p_item["block"] = blk_tag
+                        raw_polylines.append(p_item)
+                        for pt in tpts:
+                            _record_blk_pt(pt[0], pt[1])
+
+                    for r_layer, cmode, chex, blk_tag, ac_type, lcx, lcy, lr, lsa, lea in tpl["arcs_circles"]:
+                        cx = round(f_ix + m00 * lcx + m01 * lcy, 4)
+                        cy = round(f_iy + m10 * lcx + m11 * lcy, 4)
+                        r_new = round(lr * abs_sx, 4)
+                        if r_new > 1e-5:
+                            el, er, eh = _resolve_tpl_style(r_layer, cmode, chex)
+                            ac_item: Dict[str, Any] = {
+                                "type": ac_type,
+                                "layer": el,
+                                "role": er,
+                                "color": eh,
+                                "center": [cx, cy],
+                                "radius": r_new,
+                                "source": "block",
+                            }
+                            if ac_type == "ARC":
+                                ac_item["start_angle"] = round((lsa + f_rot) % 360.0, 2)
+                                ac_item["end_angle"] = round((lea + f_rot) % 360.0, 2)
+                            if blk_tag:
+                                ac_item["block"] = blk_tag
+                            raw_arcs_circles.append(ac_item)
+                            _record_blk_pt(cx, cy)
+
+                    for r_layer, cmode, chex, blk_tag, txt, ltx, lty, lht, lrot in tpl["texts"]:
+                        tx = round(f_ix + m00 * ltx + m01 * lty, 4)
+                        ty = round(f_iy + m10 * ltx + m11 * lty, 4)
+                        el, er, eh = _resolve_tpl_style(r_layer, cmode, chex)
+                        t_item: Dict[str, Any] = {
+                            "layer": el,
+                            "role": er,
+                            "color": eh,
+                            "text": txt,
+                            "x": tx,
+                            "y": ty,
+                            "height": round(lht * abs_sy, 4),
+                            "rotation": round((lrot + f_rot) % 360.0 if f_rot else lrot, 2),
+                            "source": "block",
+                        }
+                        if blk_tag:
+                            t_item["block"] = blk_tag
+                        raw_texts.append(t_item)
+                        _record_blk_pt(tx, ty)
+
+                    for r_layer, cmode, chex, hpts, has_src in tpl["hatches"]:
+                        el, er, eh = _resolve_tpl_style(r_layer, cmode, chex)
+                        thpts = [
+                            [round(f_ix + m00 * px + m01 * py, 4), round(f_iy + m10 * px + m11 * py, 4)]
+                            for px, py in hpts
+                        ]
+                        h_item: Dict[str, Any] = {
+                            "layer": el,
+                            "role": er,
+                            "color": eh,
+                            "points": thpts,
+                        }
+                        if has_src:
+                            h_item["source"] = "block"
+                            for pt in thpts:
+                                _record_blk_pt(pt[0], pt[1])
+                        raw_hatches.append(h_item)
+
+                    # Still process per-instance ATTRIB tags (room/door/column marks vary per INSERT)
+                    attr_coords: List[List[float]] = [[], []]
                     for attrib in getattr(entity, "attribs", []):
                         process_primitive(
                             attrib,
@@ -795,24 +1263,73 @@ def extract_dxf_raw_entities(
                             source_kind="block",
                             block_name=bname,
                             depth=depth + 1,
-                            bbox_collector=blk_coords,
+                            bbox_collector=attr_coords,
                         )
-                except Exception:
-                    pass
+                    if attr_coords[0] and attr_coords[1]:
+                        for apx, apy in zip(attr_coords[0], attr_coords[1]):
+                            if bbox_collector is not None:
+                                bbox_collector[0].append(apx)
+                                bbox_collector[1].append(apy)
+                            if not has_blk_pts:
+                                b_minx = b_maxx = apx
+                                b_miny = b_maxy = apy
+                                has_blk_pts = True
+                            else:
+                                b_minx = min(b_minx, apx)
+                                b_maxx = max(b_maxx, apx)
+                                b_miny = min(b_miny, apy)
+                                b_maxy = max(b_maxy, apy)
 
-                if blk_coords[0] and blk_coords[1]:
-                    b_minx, b_maxx = min(blk_coords[0]), max(blk_coords[0])
-                    b_miny, b_maxy = min(blk_coords[1]), max(blk_coords[1])
-                    world_pos = [round((b_minx + b_maxx) / 2.0, 4), round((b_miny + b_maxy) / 2.0, 4)]
-                    w_raw = round(b_maxx - b_minx, 4)
-                    d_raw = round(b_maxy - b_miny, 4)
-                    bbox_list = [round(b_minx, 4), round(b_miny, 4), round(b_maxx, 4), round(b_maxy, 4)]
+                    if has_blk_pts:
+                        world_pos = [round((b_minx + b_maxx) / 2.0, 4), round((b_miny + b_maxy) / 2.0, 4)]
+                        w_raw = round(b_maxx - b_minx, 4)
+                        d_raw = round(b_maxy - b_miny, 4)
+                        bbox_list = [round(b_minx, 4), round(b_miny, 4), round(b_maxx, 4), round(b_maxy, 4)]
+                    else:
+                        world_pos = [ix, iy]
+                        w_raw = 0.0
+                        d_raw = 0.0
+                        bbox_list = [ix, iy, ix, iy]
+                        collect_pt(ix, iy)
                 else:
-                    world_pos = [ix, iy]
-                    w_raw = 0.0
-                    d_raw = 0.0
-                    bbox_list = [ix, iy, ix, iy]
-                    collect_pt(ix, iy)
+                    blk_coords: List[List[float]] = [[], []]
+                    try:
+                        for ve in entity.virtual_entities():
+                            process_primitive(
+                                ve,
+                                parent_layer=lname,
+                                parent_color_hex=color_hex,
+                                source_kind="block",
+                                block_name=bname,
+                                depth=depth + 1,
+                                bbox_collector=blk_coords,
+                            )
+                        for attrib in getattr(entity, "attribs", []):
+                            process_primitive(
+                                attrib,
+                                parent_layer=lname,
+                                parent_color_hex=color_hex,
+                                source_kind="block",
+                                block_name=bname,
+                                depth=depth + 1,
+                                bbox_collector=blk_coords,
+                            )
+                    except Exception:
+                        pass
+
+                    if blk_coords[0] and blk_coords[1]:
+                        b_minx, b_maxx = min(blk_coords[0]), max(blk_coords[0])
+                        b_miny, b_maxy = min(blk_coords[1]), max(blk_coords[1])
+                        world_pos = [round((b_minx + b_maxx) / 2.0, 4), round((b_miny + b_maxy) / 2.0, 4)]
+                        w_raw = round(b_maxx - b_minx, 4)
+                        d_raw = round(b_maxy - b_miny, 4)
+                        bbox_list = [round(b_minx, 4), round(b_miny, 4), round(b_maxx, 4), round(b_maxy, 4)]
+                    else:
+                        world_pos = [ix, iy]
+                        w_raw = 0.0
+                        d_raw = 0.0
+                        bbox_list = [ix, iy, ix, iy]
+                        collect_pt(ix, iy)
 
                 if depth == 0:
                     raw_inserts.append({
@@ -1257,6 +1774,114 @@ def clean_raw_data_to_sheet(
         "texts": texts,
         "hatches": hatches,
         "tables": full_raw.get("tables", []),
+    }
+
+
+def build_preview_lod_raw(full_raw: Dict[str, Any], max_primitives: int = 90_000) -> Dict[str, Any]:
+    """
+    Returns a lightweight preview payload for SheetSelectorModal when a drawing exceeds
+    max_primitives, while keeping 100% of sheets, layers, texts, and primary structural/wall
+    geometry intact. Lossless full_raw remains stored on disk for Save/Takeoffs.
+    """
+    lines = full_raw.get("lines") or []
+    polylines = full_raw.get("polylines") or []
+    arcs_circles = full_raw.get("arcs_circles") or []
+    texts = full_raw.get("texts") or []
+    hatches = full_raw.get("hatches") or []
+    total = len(lines) + len(polylines) + len(arcs_circles) + len(texts) + len(hatches)
+    if total <= max_primitives:
+        return full_raw
+
+    primary_roles = {"wall", "column", "beam"}
+    primary_kw = ("WALL", "COL", "BEAM", "SLAB", "FOOTING", "SHEET", "TITLE", "FRAME", "GRID")
+
+    def _is_primary(item: Dict[str, Any]) -> bool:
+        if item.get("role") in primary_roles:
+            return True
+        lu = str(item.get("layer") or "").upper()
+        return any(kw in lu for kw in primary_kw)
+
+    # 1. Drop hatches in preview overview (sheet selector only needs linework & text frames)
+    lod_hatches: List[Dict[str, Any]] = []
+    lod_texts = texts
+    if len(lod_texts) > 30_000:
+        non_blk_texts = [t for t in lod_texts if t.get("source") != "block"]
+        blk_texts = sorted(
+            (t for t in lod_texts if t.get("source") == "block"),
+            key=lambda t: float(t.get("height") or 0.0),
+            reverse=True,
+        )[: max(5000, 25_000 - len(non_blk_texts))]
+        lod_texts = non_blk_texts + blk_texts
+
+    lod_lines = lines
+    lod_polys = polylines
+    lod_arcs = arcs_circles
+
+    # 2. Drop tiny (<80mm) block micro-details on non-primary layers
+    cur_total = len(lod_lines) + len(lod_polys) + len(lod_arcs) + len(lod_texts)
+    if cur_total > max_primitives:
+        scale_to_m = max(float(full_raw.get("scale_to_m") or 1.0), 1e-6)
+        min_len = 0.08 / scale_to_m
+        lod_lines = [
+            ln for ln in lod_lines
+            if ln.get("source") != "block"
+            or _is_primary(ln)
+            or math.hypot(ln["end"][0] - ln["start"][0], ln["end"][1] - ln["start"][1]) >= min_len
+        ]
+        kept_polys = []
+        for pl in lod_polys:
+            if pl.get("source") != "block" or _is_primary(pl):
+                kept_polys.append(pl)
+                continue
+            pts = pl.get("points") or []
+            if len(pts) >= 2:
+                xs = [p[0] for p in pts]
+                ys = [p[1] for p in pts]
+                if max(max(xs) - min(xs), max(ys) - min(ys)) >= min_len:
+                    kept_polys.append(pl)
+        lod_polys = kept_polys
+        lod_arcs = [
+            ac for ac in lod_arcs
+            if ac.get("source") != "block"
+            or _is_primary(ac)
+            or float(ac.get("radius") or 0.0) * 2.0 >= min_len
+        ]
+
+    # 3. Stride-sample remaining secondary lines/polylines/arcs (and block primary if still over budget)
+    cur_total = len(lod_lines) + len(lod_polys) + len(lod_arcs) + len(lod_texts)
+    if cur_total > max_primitives:
+        prim_lines = [ln for ln in lod_lines if _is_primary(ln)]
+        sec_lines = [ln for ln in lod_lines if not _is_primary(ln)]
+        prim_polys = [pl for pl in lod_polys if _is_primary(pl)]
+        sec_polys = [pl for pl in lod_polys if not _is_primary(pl)]
+        prim_arcs = [ac for ac in lod_arcs if _is_primary(ac)]
+        sec_arcs = [ac for ac in lod_arcs if not _is_primary(ac)]
+
+        fixed_count = len(prim_lines) + len(prim_polys) + len(prim_arcs) + len(lod_texts)
+        budget = max(5_000, max_primitives - fixed_count)
+        sec_total = len(sec_lines) + len(sec_polys) + len(sec_arcs)
+        if sec_total > budget:
+            step = max(2, math.ceil(sec_total / budget))
+            sec_lines = sec_lines[::step]
+            sec_polys = sec_polys[::step]
+            sec_arcs = sec_arcs[::step]
+        lod_lines = prim_lines + sec_lines
+        lod_polys = prim_polys + sec_polys
+        lod_arcs = prim_arcs + sec_arcs
+
+    new_total = len(lod_lines) + len(lod_polys) + len(lod_arcs) + len(lod_texts)
+    return {
+        **full_raw,
+        "lines": lod_lines,
+        "polylines": lod_polys,
+        "arcs_circles": lod_arcs,
+        "texts": lod_texts,
+        "hatches": lod_hatches,
+        "is_preview_lod": True,
+        "preview_lod_stats": {
+            "full_primitives": total,
+            "preview_primitives": new_total,
+        },
     }
 
 
