@@ -48,14 +48,16 @@ import json, os, sys
 release = json.load(sys.stdin)
 os_name = os.environ["OS"]
 arch = os.environ["ARCH"]
-target = f"{os_name}-{arch}"
+arch_aliases = ("x86_64", "amd64") if arch == "amd64" else ("arm64", "aarch64")
+targets = [f"{os_name}-{a}" for a in arch_aliases]
 urls = [a.get("browser_download_url", "") for a in release.get("assets", [])]
 for ext in (".tar.gz", ".zip"):
-    for u in urls:
-        name = u.rsplit("/", 1)[-1].lower()
-        if target in name and name.endswith(ext):
-            print(u)
-            sys.exit(0)
+    for t in targets:
+        for u in urls:
+            name = u.rsplit("/", 1)[-1].lower()
+            if name.startswith("litestream-") and not name.startswith("litestream-vfs-") and t in name and name.endswith(ext):
+                print(u)
+                sys.exit(0)
 sys.exit(1)
 ')"
 
