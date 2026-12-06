@@ -142,8 +142,9 @@ echo ">> [4/8] Configuring UFW firewall rules..."
 ufw allow 22/tcp comment 'SSH'
 ufw allow 80/tcp comment 'HTTP Nginx'
 ufw allow 443/tcp comment 'HTTPS Nginx'
-# Ensure backend port 8000 is NOT exposed publicly
+# Ensure backend port 8000 and VictoriaLogs port 9428 are NOT exposed publicly
 ufw deny 8000/tcp comment 'Block Direct FastAPI Access' || true
+ufw deny 9428/tcp comment 'Block Direct VictoriaLogs Access' || true
 ufw --force enable
 echo "✓ Firewall active: only 22, 80, and 443 permitted"
 

@@ -48,7 +48,7 @@ if [ "${SWAP_MB:-0}" -lt 2048 ] && [ ! -f /swapfile ]; then
         (grep -q '^/swapfile ' /etc/fstab || echo '/swapfile none swap sw 0 0' >> /etc/fstab)
     ) || echo "WARNING: Could not configure swapfile"
 fi
-mkdir -p "$INSTALL_DIR/storage/logs"
+mkdir -p "$INSTALL_DIR/storage/logs" "$INSTALL_DIR/storage/victorialogs"
 chown -R planvault:www-data "$INSTALL_DIR/storage"
 
 PROTECT_HOME="true"
@@ -58,7 +58,8 @@ fi
 
 chmod +x "$INSTALL_DIR/deploy/scripts/litestream_run.sh" \
     "$INSTALL_DIR/scripts/restore_db.sh" \
-    "$INSTALL_DIR/scripts/install_litestream.sh"
+    "$INSTALL_DIR/scripts/install_litestream.sh" \
+    "$INSTALL_DIR/scripts/install_victorialogs.sh"
 
 sed -e "s|/opt/dwg_estimator|$INSTALL_DIR|g" \
     -e "s|/home/ubuntu/dwg_estimator|$INSTALL_DIR|g" \
@@ -76,6 +77,23 @@ if "$INSTALL_DIR/scripts/install_litestream.sh" /usr/local/bin; then
 else
     echo "WARNING: Litestream installation failed; continuing without updating litestream service."
     systemctl daemon-reload
+fi
+
+if "$INSTALL_DIR/scripts/install_victorialogs.sh" /usr/local/bin; then
+    sed -e "s|/opt/dwg_estimator|$INSTALL_DIR|g" \
+        -e "s|/home/ubuntu/dwg_estimator|$INSTALL_DIR|g" \
+        -e "s|ProtectHome=true|ProtectHome=$PROTECT_HOME|g" \
+        "$INSTALL_DIR/deploy/systemd/victorialogs.service" > /etc/systemd/system/victorialogs.service
+    systemctl daemon-reload
+    systemctl enable victorialogs
+    systemctl restart victorialogs
+else
+    echo "WARNING: VictoriaLogs installation failed; falling back to JSONL file logs only."
+fi
+
+if command -v ufw >/dev/null 2>&1; then
+    ufw deny 8000/tcp comment 'Block Direct FastAPI Access' >/dev/null 2>&1 || true
+    ufw deny 9428/tcp comment 'Block Direct VictoriaLogs Access' >/dev/null 2>&1 || true
 fi
 
 systemctl restart planvault
