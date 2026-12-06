@@ -183,6 +183,46 @@ def _expand_lwpolyline_points(entity) -> Tuple[List[List[float]], bool]:
 _DATUM_RE = re.compile(r"(?:^|[\s:(])([+-]\s*\d+\.\d{1,3})\s*(?:M|MT|MTR)?(?:\b|$)", re.I)
 _DATUM_LABEL_RE = re.compile(r"\b(SLAB\s*LVL|PLINTH\s*LVL|BEAM\s*BOTTOM|TERRACE\s*LVL|PARAPET\s*LVL|ROAD\s*LVL)\b", re.I)
 _DETAIL_TITLE_RE = re.compile(r"\b(SCHEDULE|DETAIL|KHUNT|LINEOUT|CENTERLINE|FOOTING|FOUNDATION|REINFORCEMENT)\b", re.I)
+_SHEET_TOTAL_RE = re.compile(r"^\s*/\s*(\d{1,3})\s*$")
+_SHEET_JOINED_RE = re.compile(r"^\s*(\d{1,3})\s*/\s*(\d{1,3})\s*$")
+_SHEET_NUM_RE = re.compile(r"^\s*(\d{1,3})\s*$")
+_PLAN_WORD_RE = re.compile(r"\bPLAN\b")
+
+
+def _find_sheet_number(
+    raw_texts: List[Dict[str, Any]], x1: float, y1: float, x2: float, y2: float
+) -> Optional[str]:
+    """Find N/M sheet number inside frame (joined or adjacent 'N' + '/M' texts near title block corners)."""
+    inside = [t for t in raw_texts if x1 <= t["x"] <= x2 and y1 <= t["y"] <= y2]
+    found: List[Tuple[Dict[str, Any], str]] = []
+    for t in inside:
+        txt = t.get("text") or ""
+        hgt = float(t.get("height") or 0.25)
+        m = _SHEET_JOINED_RE.match(txt)
+        if m and 0 < int(m.group(1)) <= int(m.group(2)):
+            found.append((t, f"{int(m.group(1))}/{int(m.group(2))}"))
+            continue
+        m = _SHEET_TOTAL_RE.match(txt)
+        if not m:
+            continue
+        total = int(m.group(1))
+        nums = [
+            n
+            for n in inside
+            if _SHEET_NUM_RE.match(n.get("text") or "")
+            and abs(n["y"] - t["y"]) < max(hgt * 2.5, 0.5)
+            and 0 <= t["x"] - n["x"] < max(hgt * 8.0, 2.0)
+            and 0 < int((n.get("text") or "").strip()) <= total
+        ]
+        if nums:
+            n = min(nums, key=lambda n_item: t["x"] - n_item["x"])
+            found.append((t, f"{int(n['text'].strip())}/{total}"))
+    if not found:
+        return None
+    return min(
+        found,
+        key=lambda ft: (x2 - ft[0]["x"]) + min(abs(ft[0]["y"] - y1), abs(y2 - ft[0]["y"])),
+    )[1]
 
 
 def _classify_sheet_view_type(
@@ -267,20 +307,29 @@ def _detect_drawing_sheets(
             continue
 
         lyr_u = pl["layer"].upper()
-        is_title_layer = any(k in lyr_u for k in ["TITEL", "TITLE", "BORDER", "FRAME", "SHEET"])
+        is_title_layer = any(k in lyr_u for k in ["TITEL", "TITLE", "BORDER", "FRAME", "SHEET", "SHT"])
         priority = 1 if is_title_layer else 2
         candidate_frames.append((minx, miny, maxx, maxy, pl["layer"], priority))
 
-    candidate_frames.sort(key=lambda f: (f[5], (f[2] - f[0]) * (f[3] - f[1])))
+    # Largest area first within each priority so outer sheet frames beat inner table/notes boxes
+    candidate_frames.sort(key=lambda f: (f[5], -(f[2] - f[0]) * (f[3] - f[1])))
+
+    def _inside(a: Tuple[float, float, float, float, str, int], b: Tuple[float, float, float, float, str]) -> bool:
+        tx = (b[2] - b[0]) * 0.015
+        ty = (b[3] - b[1]) * 0.015
+        return a[0] >= b[0] - tx and a[1] >= b[1] - ty and a[2] <= b[2] + tx and a[3] <= b[3] + ty
 
     deduped_frames: List[Tuple[float, float, float, float, str]] = []
-    for (x1, y1, x2, y2, lyr, prio) in candidate_frames:
+    for f in candidate_frames:
+        (x1, y1, x2, y2, lyr, prio) = f
         w, h = x2 - x1, y2 - y1
         tol_x, tol_y = w * 0.12, h * 0.12
         if any(
             abs(fx1 - x1) < tol_x and abs(fy1 - y1) < tol_y and abs(fx2 - x2) < tol_x and abs(fy2 - y2) < tol_y
             for (fx1, fy1, fx2, fy2, _) in deduped_frames
         ):
+            continue
+        if any(_inside(f, d) for d in deduped_frames):
             continue
         if prio > 1:
             overlaps_existing = any(
@@ -325,7 +374,7 @@ def _detect_drawing_sheets(
             continue
 
         main_title = None
-        main_title_prio = 99
+        main_title_prio: Tuple[float, int] = (0.0, 99)
         block_label = None
         room_keywords_found = 0
         structural_keywords_found = 0
@@ -337,7 +386,7 @@ def _detect_drawing_sheets(
         for t in in_texts:
             tu = t["text"].upper().strip()
             t_lyr_u = t["layer"].upper()
-            is_title_lyr = any(k in t_lyr_u for k in ["TITEL", "TITLE", "BORDER", "SHEET", "HEADER"])
+            is_title_lyr = any(k in t_lyr_u for k in ["TITEL", "TITLE", "BORDER", "SHEET", "HEADER", "SHT"])
             in_title_corner = (t["x"] >= x1 + 0.55 * w_frame) or (t["y"] <= y1 + 0.25 * h_frame)
             if (is_title_lyr or in_title_corner) and 3 <= len(tu) <= 80:
                 if t["text"].strip() not in title_block_candidates and len(title_block_candidates) < 15:
@@ -347,8 +396,8 @@ def _detect_drawing_sheets(
                 continue
             if "BLOCK" in tu and len(tu) <= 28 and (is_title_lyr or block_label is None):
                 block_label = t["text"]
-            elif any(k in tu for k in title_keywords) and len(tu) <= 64:
-                prio = 1 if is_title_lyr else (2 if in_title_corner else 3)
+            elif (any(k in tu for k in title_keywords) or _PLAN_WORD_RE.search(tu)) and len(tu) <= 64:
+                prio = (-round(float(t.get("height") or 0), 3), 1 if is_title_lyr else (2 if in_title_corner else 3))
                 if main_title is None or prio < main_title_prio:
                     main_title = t["text"]
                     main_title_prio = prio
@@ -370,7 +419,7 @@ def _detect_drawing_sheets(
                 continue
 
         tu_main = main_title.upper()
-        if any(k in tu_main for k in ["GROUND", "1ST", "2ND", "3RD", "4TH", "5TH", "TYPICAL", "TERRACE", "FLOOR PLAN", "WORKING PLAN"]):
+        if any(k in tu_main for k in ["GROUND", "1ST", "2ND", "3RD", "4TH", "5TH", "TYPICAL", "TERRACE", "FLOOR PLAN", "WORKING PLAN", "LAYOUT PLAN", "BASEMENT"]):
             category = "floor_plan"
             sort_order = 1
         elif any(k in tu_main for k in ["CENTERLINE", "LINEOUT", "KHUNT", "COLUMN", "FOOTING", "FOUNDATION", "BEAM", "PLINTH", "SLAB", "FRAMING", "SCHEDULE", "STRUCTURAL"]):
@@ -395,11 +444,15 @@ def _detect_drawing_sheets(
         )
 
         display_name = f"{main_title} ({block_label})" if block_label and block_label not in main_title else main_title
+        sheet_no = _find_sheet_number(raw_texts, x1, y1, x2, y2)
+        if sheet_no:
+            display_name = f"{display_name} · {sheet_no}"
         sheets.append({
             "id": f"sheet_{idx + 1}",
             "name": display_name,
             "title": main_title,
             "subtitle": block_label or "",
+            "sheet_number": sheet_no or "",
             "category": category,
             "view_type": view_type,
             "sort_order": sort_order,

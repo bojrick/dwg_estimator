@@ -51,6 +51,7 @@ from app.services.storage import (
     put_object,
 )
 from app.services.structural_ai import (
+    ai_refine_detected_sheets,
     analyze_sheets_and_specs,
     associate_sections_and_callouts,
     audit_bbs_is456,
@@ -110,6 +111,12 @@ class ShareTableRequest(BaseModel):
 class AnalyzeSheetsSpecsRequest(BaseModel):
     sheets: List[Dict[str, Any]] = []
     general_notes_texts: List[str] = []
+
+
+class AiCleanSheetsRequest(BaseModel):
+    filename: str = ""
+    plan_id: Optional[int] = None
+    sheets: List[Dict[str, Any]] = []
 
 
 class NormalizeTablesRequest(BaseModel):
@@ -1492,6 +1499,21 @@ def delete_project(
 
     session.commit()
     return {"deleted": True, "project_name": decoded_name, "count": count}
+
+
+@router.post("/plans/ai-clean-sheets")
+def api_ai_clean_sheets(
+    req: AiCleanSheetsRequest,
+    session: Session = Depends(get_session),
+    user_id: Optional[str] = Depends(get_optional_user_id),
+):
+    return ai_refine_detected_sheets(
+        session=session,
+        sheets=req.sheets,
+        filename=req.filename,
+        user_id=user_id,
+        plan_id=req.plan_id,
+    )
 
 
 @router.post("/plans/{plan_id}/structural-ai/analyze-sheets")

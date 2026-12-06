@@ -60,6 +60,24 @@ class LlmCache(SQLModel, table=True):
     created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc))
 
 
+class LlmUsageLog(SQLModel, table=True):
+    id: Optional[int] = Field(default=None, primary_key=True)
+    task: str = Field(index=True)
+    model: str = Field(index=True)
+    prompt_tokens: int = Field(default=0)
+    completion_tokens: int = Field(default=0)
+    total_tokens: int = Field(default=0)
+    estimated_cost_usd: float = Field(default=0.0)
+    latency_ms: float = Field(default=0.0)
+    cache_hit: bool = Field(default=False, index=True)
+    status: str = Field(default="ok", index=True)  # ok | cache_hit | fallback | error
+    error_message: Optional[str] = Field(default=None)
+    user_id: Optional[str] = Field(default=None, index=True)
+    plan_id: Optional[int] = Field(default=None, index=True)
+    filename: Optional[str] = Field(default=None)
+    created_at: datetime = Field(default_factory=lambda: datetime.now(timezone.utc), index=True)
+
+
 class RatePreset(SQLModel, table=True):
     id: Optional[int] = Field(default=None, primary_key=True)
     user_id: str = Field(index=True)

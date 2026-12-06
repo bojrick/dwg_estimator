@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useRef, useCallback } from 'react';
+import React, { useState, useEffect, useRef, useCallback, useMemo } from 'react';
 import {
   Maximize2,
   ZoomIn,
@@ -13,6 +13,8 @@ import {
   Layers,
   Files,
   CheckSquare,
+  Wand2,
+  RefreshCw,
 } from 'lucide-react';
 import { authFetch } from '../auth';
 import { logWarn } from '../utils/logger';
@@ -23,6 +25,10 @@ export interface SheetConfig {
   description: string;
   file_id?: string;
   source_file?: string;
+  layer?: string;
+  category?: string;
+  view_type?: string;
+  sheet_number?: string;
   bbox: {
     min_x: number;
     min_y: number;
@@ -107,6 +113,10 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
               description: s.description || '',
               file_id: fid,
               source_file: f.filename,
+              layer: s.layer || '',
+              category: s.category || '',
+              view_type: s.view_type || '',
+              sheet_number: s.sheet_number || '',
               bbox: { ...s.bbox },
               is_custom_window: false,
             });
@@ -141,6 +151,10 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
         description: s.description || (s.title ? `${s.title} ${s.subtitle || ''}`.trim() : ''),
         file_id: 'file_0',
         source_file: dwgFilename,
+        layer: s.layer || '',
+        category: s.category || '',
+        view_type: s.view_type || '',
+        sheet_number: s.sheet_number || '',
         bbox: { ...s.bbox },
         is_custom_window: false,
       }));
@@ -193,6 +207,65 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
   // Mode: 'pan' or 'draw-window'
   const [mode, setMode] = useState<'pan' | 'draw-window'>('pan');
   const [sheetSnapshots, setSheetSnapshots] = useState<Record<string, string>>({});
+  const [aiCleaning, setAiCleaning] = useState<boolean>(false);
+  const [aiStatusMsg, setAiStatusMsg] = useState<string | null>(null);
+
+  // Offscreen CAD bitmap cache & rAF refs for 60fps pan/zoom on huge drawings
+  const cadCacheRef = useRef<HTMLCanvasElement | null>(null);
+  const panOffsetRef = useRef<{ dx: number; dy: number }>({ dx: 0, dy: 0 });
+  const cacheRafRef = useRef<number | null>(null);
+  const overlayRafRef = useRef<number | null>(null);
+  const wheelRafRef = useRef<number | null>(null);
+  const wheelAccumRef = useRef<{ sx: number; sy: number; factor: number } | null>(null);
+  const viewStateRef = useRef({ viewCenter, zoom, canvasSize });
+  viewStateRef.current = { viewCenter, zoom, canvasSize };
+  const modeRef = useRef<'pan' | 'draw-window'>(mode);
+  modeRef.current = mode;
+
+  // Precompute polyline & hatch bounding boxes once per drawing for O(1) viewport culling
+  const polylineBounds = useMemo(() => {
+    const pls = currentRawData?.polylines;
+    if (!Array.isArray(pls)) return [] as Array<[number, number, number, number] | null>;
+    return pls.map((pl: any) => {
+      const pts = pl?.points;
+      if (!Array.isArray(pts) || pts.length < 2) return null;
+      let minX = pts[0][0];
+      let maxX = pts[0][0];
+      let minY = pts[0][1];
+      let maxY = pts[0][1];
+      for (let i = 1; i < pts.length; i++) {
+        const x = pts[i][0];
+        const y = pts[i][1];
+        if (x < minX) minX = x;
+        else if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        else if (y > maxY) maxY = y;
+      }
+      return [minX, minY, maxX, maxY] as [number, number, number, number];
+    });
+  }, [currentRawData]);
+
+  const hatchBounds = useMemo(() => {
+    const hs = currentRawData?.hatches;
+    if (!Array.isArray(hs)) return [] as Array<[number, number, number, number] | null>;
+    return hs.map((h: any) => {
+      const pts = h?.points;
+      if (!Array.isArray(pts) || pts.length < 3) return null;
+      let minX = pts[0][0];
+      let maxX = pts[0][0];
+      let minY = pts[0][1];
+      let maxY = pts[0][1];
+      for (let i = 1; i < pts.length; i++) {
+        const x = pts[i][0];
+        const y = pts[i][1];
+        if (x < minX) minX = x;
+        else if (x > maxX) maxX = x;
+        if (y < minY) minY = y;
+        else if (y > maxY) maxY = y;
+      }
+      return [minX, minY, maxX, maxY] as [number, number, number, number];
+    });
+  }, [currentRawData]);
 
   const getRawForSheet = useCallback(
     (s: SheetConfig) => {
@@ -326,10 +399,14 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
   }, []);
 
   // Filter sheets visible in current file's canvas
-  const visibleSheetsInFile = sheets.filter((s) => {
-    if (!hasMultipleFiles) return true;
-    return (s.file_id || 'file_0') === activeFileId;
-  });
+  const visibleSheetsInFile = useMemo(
+    () =>
+      sheets.filter((s) => {
+        if (!hasMultipleFiles) return true;
+        return (s.file_id || 'file_0') === activeFileId;
+      }),
+    [sheets, hasMultipleFiles, activeFileId]
+  );
 
   // Sheet selection helpers
   // In default single-sheet mode, clicking any sheet card switches the single kept sheet to that view.
@@ -368,194 +445,37 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
     }
   };
 
-  // Render High-DPI CAD drawing and sheet bounding boxes
-  useEffect(() => {
+  const drawingBoxRef = useRef<{ x1: number; y1: number; x2: number; y2: number } | null>(null);
+  drawingBoxRef.current = drawingBox;
+
+  // Lightweight overlay renderer: blits cached CAD bitmap + draws sheet boxes & draw-window box
+  const renderOverlay = useCallback(() => {
     const canvas = canvasRef.current;
     if (!canvas || !currentRawData) return;
     const ctx = canvas.getContext('2d');
     if (!ctx) return;
 
-    // Retina / HiDPI support
     const dpr = window.devicePixelRatio || 1;
-    canvas.width = canvasSize.w * dpr;
-    canvas.height = canvasSize.h * dpr;
+    const targetW = canvasSize.w * dpr;
+    const targetH = canvasSize.h * dpr;
+    if (canvas.width !== targetW || canvas.height !== targetH) {
+      canvas.width = targetW;
+      canvas.height = targetH;
+    }
     ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
 
-    // Dark CAD background matching OpenCadViewer
     ctx.fillStyle = '#060b14';
     ctx.fillRect(0, 0, canvasSize.w, canvasSize.h);
 
-    const [wMinX, wMaxY] = screenToWorld(0, 0);
-    const [wMaxX, wMinY] = screenToWorld(canvasSize.w, canvasSize.h);
-    const padX = (wMaxX - wMinX) * 0.1;
-    const padY = (wMaxY - wMinY) * 0.1;
-    const cullMinX = wMinX - padX;
-    const cullMaxX = wMaxX + padX;
-    const cullMinY = wMinY - padY;
-    const cullMaxY = wMaxY + padY;
-
-    // Subtle CAD Grid
-    const rawStep = Math.pow(10, Math.floor(Math.log10(110 / Math.max(zoom, 1e-9))));
-    const gridStep = rawStep * zoom < 40 ? rawStep * 5 : rawStep * zoom < 80 ? rawStep * 2 : rawStep;
-    if (gridStep * zoom >= 20) {
-      ctx.strokeStyle = 'rgba(148, 163, 184, 0.05)';
-      ctx.lineWidth = 1;
-      ctx.beginPath();
-      const startX = Math.floor(wMinX / gridStep) * gridStep;
-      for (let gx = startX; gx <= wMaxX; gx += gridStep) {
-        const [sx] = worldToScreen(gx, 0);
-        ctx.moveTo(sx, 0);
-        ctx.lineTo(sx, canvasSize.h);
-      }
-      const startY = Math.floor(wMinY / gridStep) * gridStep;
-      for (let gy = startY; gy <= wMaxY; gy += gridStep) {
-        const [, sy] = worldToScreen(0, gy);
-        ctx.moveTo(0, sy);
-        ctx.lineTo(canvasSize.w, sy);
-      }
-      ctx.stroke();
+    const { dx, dy } = panOffsetRef.current;
+    if (cadCacheRef.current && cadCacheRef.current.width > 0 && cadCacheRef.current.height > 0) {
+      ctx.drawImage(cadCacheRef.current, dx, dy, canvasSize.w, canvasSize.h);
     }
 
-    // Hatches (walls, column fills)
-    if (currentRawData.hatches) {
-      ctx.save();
-      ctx.globalAlpha = 0.15;
-      for (const h of currentRawData.hatches) {
-        if (!h.points || h.points.length < 3) continue;
-        const p0 = h.points[0];
-        if (p0[0] < cullMinX || p0[0] > cullMaxX || p0[1] < cullMinY || p0[1] > cullMaxY) continue;
-        ctx.fillStyle = getEntityColor(h.color);
-        ctx.beginPath();
-        const [sx0, sy0] = worldToScreen(p0[0], p0[1]);
-        ctx.moveTo(sx0, sy0);
-        for (let i = 1; i < h.points.length; i++) {
-          const [sxi, syi] = worldToScreen(h.points[i][0], h.points[i][1]);
-          ctx.lineTo(sxi, syi);
-        }
-        ctx.closePath();
-        ctx.fill();
-      }
-      ctx.restore();
+    ctx.save();
+    if (dx !== 0 || dy !== 0) {
+      ctx.translate(dx, dy);
     }
-
-    // Lines batched by true color
-    if (currentRawData.lines) {
-      const buckets = new Map<string, number[][]>();
-      for (const ln of currentRawData.lines) {
-        const [x1, y1] = ln.start;
-        const [x2, y2] = ln.end;
-        if (
-          Math.max(x1, x2) < cullMinX ||
-          Math.min(x1, x2) > cullMaxX ||
-          Math.max(y1, y2) < cullMinY ||
-          Math.min(y1, y2) > cullMaxY
-        ) {
-          continue;
-        }
-        const col = getEntityColor(ln.color);
-        let b = buckets.get(col);
-        if (!b) {
-          b = [];
-          buckets.set(col, b);
-        }
-        b.push([x1, y1, x2, y2]);
-      }
-      ctx.lineWidth = 1.05;
-      for (const [col, segs] of buckets.entries()) {
-        ctx.strokeStyle = col;
-        ctx.beginPath();
-        for (let i = 0; i < segs.length; i++) {
-          const s = segs[i];
-          const [sx1, sy1] = worldToScreen(s[0], s[1]);
-          const [sx2, sy2] = worldToScreen(s[2], s[3]);
-          ctx.moveTo(sx1, sy1);
-          ctx.lineTo(sx2, sy2);
-        }
-        ctx.stroke();
-      }
-    }
-
-    // Polylines batched by true color
-    if (currentRawData.polylines) {
-      const polyBuckets = new Map<string, any[]>();
-      for (const pl of currentRawData.polylines) {
-        if (!pl.points || pl.points.length < 2) continue;
-        const col = getEntityColor(pl.color);
-        let b = polyBuckets.get(col);
-        if (!b) {
-          b = [];
-          polyBuckets.set(col, b);
-        }
-        b.push(pl);
-      }
-      ctx.lineWidth = 1.15;
-      for (const [col, pls] of polyBuckets.entries()) {
-        ctx.strokeStyle = col;
-        ctx.beginPath();
-        for (const pl of pls) {
-          const pts = pl.points;
-          const [sx0, sy0] = worldToScreen(pts[0][0], pts[0][1]);
-          ctx.moveTo(sx0, sy0);
-          for (let j = 1; j < pts.length; j++) {
-            const [sxj, syj] = worldToScreen(pts[j][0], pts[j][1]);
-            ctx.lineTo(sxj, syj);
-          }
-          if (pl.closed) ctx.closePath();
-        }
-        ctx.stroke();
-      }
-    }
-
-    // Circles & Arcs (doors, curves, columns)
-    if (currentRawData.arcs_circles) {
-      ctx.lineWidth = 1.05;
-      for (const ac of currentRawData.arcs_circles) {
-        const [cx, cy] = ac.center;
-        const r = ac.radius;
-        if (cx + r < cullMinX || cx - r > cullMaxX || cy + r < cullMinY || cy - r > cullMaxY) continue;
-        const sr = r * zoom;
-        if (sr < 0.5) continue;
-        const [sx, sy] = worldToScreen(cx, cy);
-        ctx.strokeStyle = getEntityColor(ac.color);
-        ctx.beginPath();
-        if (ac.type === 'CIRCLE') {
-          ctx.arc(sx, sy, sr, 0, Math.PI * 2);
-        } else {
-          const startRad = -(ac.start_angle || 0) * (Math.PI / 180);
-          const endRad = -(ac.end_angle || 0) * (Math.PI / 180);
-          ctx.arc(sx, sy, sr, startRad, endRad, true);
-        }
-        ctx.stroke();
-      }
-    }
-
-    // Text with Level-Of-Detail (LOD) culling & rotation
-    // Prevents giant smeared overlapping text blobs when zoomed out
-    if (currentRawData.texts) {
-      ctx.save();
-      for (const t of currentRawData.texts) {
-        if (t.x < cullMinX || t.x > cullMaxX || t.y < cullMinY || t.y > cullMaxY) continue;
-        const pxHeight = (t.height || 0.2) * zoom;
-        // Clean LOD: hide small text until user zooms in so text never balloons into blobs
-        if (pxHeight < 7.5) continue;
-        const [sx, sy] = worldToScreen(t.x, t.y);
-        const fontPx = Math.min(26, pxHeight);
-        ctx.font = `${fontPx > 12 ? '600' : '400'} ${fontPx.toFixed(1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
-        ctx.fillStyle = getEntityColor(t.color);
-        if (t.rotation) {
-          ctx.save();
-          ctx.translate(sx, sy);
-          ctx.rotate((-t.rotation * Math.PI) / 180);
-          ctx.fillText(t.text, 0, 0);
-          ctx.restore();
-        } else {
-          ctx.fillText(t.text, sx, sy);
-        }
-      }
-      ctx.restore();
-    }
-
-    // Render defined sheets for this file
     visibleSheetsInFile.forEach((s) => {
       const isSelected = s.id === activeSheetId;
       const isKept = selectedSheetIds.has(s.id);
@@ -573,7 +493,6 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
         ctx.fillRect(Math.min(sx1, sx2), Math.min(sy1, sy2), sw, sh);
         ctx.strokeRect(Math.min(sx1, sx2), Math.min(sy1, sy2), sw, sh);
 
-        // Highlight header badge
         const badgeX = Math.min(sx1, sx2);
         const badgeY = Math.max(16, Math.min(sy1, sy2) - 24);
         ctx.fillStyle = isKept ? '#0284c7' : '#475569';
@@ -592,7 +511,6 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
         ctx.font = '500 10px ui-monospace, monospace';
         ctx.fillText(`✓ ${s.name}`, Math.min(sx1, sx2) + 4, Math.min(sy1, sy2) - 4);
       } else {
-        // Excluded sheet: draw faint outline so user sees it will be discarded
         ctx.strokeStyle = 'rgba(100, 116, 139, 0.25)';
         ctx.lineWidth = 1;
         ctx.setLineDash([6, 6]);
@@ -600,11 +518,12 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
       }
       ctx.restore();
     });
+    ctx.restore();
 
-    // Temporary window drawing box
-    if (drawingBox) {
-      const [sx1, sy1] = worldToScreen(drawingBox.x1, drawingBox.y1);
-      const [sx2, sy2] = worldToScreen(drawingBox.x2, drawingBox.y2);
+    const activeDrawBox = drawingBoxRef.current;
+    if (activeDrawBox) {
+      const [sx1, sy1] = worldToScreen(activeDrawBox.x1, activeDrawBox.y1);
+      const [sx2, sy2] = worldToScreen(activeDrawBox.x2, activeDrawBox.y2);
       const sw = Math.abs(sx2 - sx1);
       const sh = Math.abs(sy2 - sy1);
 
@@ -621,12 +540,240 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
       ctx.fillText('+ New Sheet Window Box', Math.min(sx1, sx2) + 6, Math.min(sy1, sy2) - 6);
       ctx.restore();
     }
+  }, [currentRawData, visibleSheetsInFile, activeSheetId, selectedSheetIds, canvasSize, worldToScreen]);
+
+  const renderOverlayRef = useRef(renderOverlay);
+  renderOverlayRef.current = renderOverlay;
+
+  const scheduleOverlayRender = useCallback(() => {
+    if (overlayRafRef.current !== null) return;
+    overlayRafRef.current = window.requestAnimationFrame(() => {
+      overlayRafRef.current = null;
+      renderOverlayRef.current();
+    });
+  }, []);
+
+  // Heavy CAD geometry pass: renders to offscreen bitmap with viewport culling + sub-pixel LOD
+  useEffect(() => {
+    if (!currentRawData) return;
+    if (cacheRafRef.current !== null) {
+      window.cancelAnimationFrame(cacheRafRef.current);
+    }
+
+    cacheRafRef.current = window.requestAnimationFrame(() => {
+      cacheRafRef.current = null;
+      let cache = cadCacheRef.current;
+      if (!cache) {
+        cache = document.createElement('canvas');
+        cadCacheRef.current = cache;
+      }
+      const dpr = window.devicePixelRatio || 1;
+      cache.width = canvasSize.w * dpr;
+      cache.height = canvasSize.h * dpr;
+      const ctx = cache.getContext('2d');
+      if (!ctx) return;
+      ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+
+      ctx.fillStyle = '#060b14';
+      ctx.fillRect(0, 0, canvasSize.w, canvasSize.h);
+
+      const [wMinX, wMaxY] = screenToWorld(0, 0);
+      const [wMaxX, wMinY] = screenToWorld(canvasSize.w, canvasSize.h);
+      const padX = (wMaxX - wMinX) * 0.1;
+      const padY = (wMaxY - wMinY) * 0.1;
+      const cullMinX = wMinX - padX;
+      const cullMaxX = wMaxX + padX;
+      const cullMinY = wMinY - padY;
+      const cullMaxY = wMaxY + padY;
+      const minSpanWorld = 0.75 / Math.max(zoom, 1e-9);
+
+      // Subtle CAD Grid
+      const rawStep = Math.pow(10, Math.floor(Math.log10(110 / Math.max(zoom, 1e-9))));
+      const gridStep = rawStep * zoom < 40 ? rawStep * 5 : rawStep * zoom < 80 ? rawStep * 2 : rawStep;
+      if (gridStep * zoom >= 20) {
+        ctx.strokeStyle = 'rgba(148, 163, 184, 0.05)';
+        ctx.lineWidth = 1;
+        ctx.beginPath();
+        const startX = Math.floor(wMinX / gridStep) * gridStep;
+        for (let gx = startX; gx <= wMaxX; gx += gridStep) {
+          const [sx] = worldToScreen(gx, 0);
+          ctx.moveTo(sx, 0);
+          ctx.lineTo(sx, canvasSize.h);
+        }
+        const startY = Math.floor(wMinY / gridStep) * gridStep;
+        for (let gy = startY; gy <= wMaxY; gy += gridStep) {
+          const [, sy] = worldToScreen(0, gy);
+          ctx.moveTo(0, sy);
+          ctx.lineTo(canvasSize.w, sy);
+        }
+        ctx.stroke();
+      }
+
+      // Hatches (viewport-culled & sub-pixel skipped)
+      if (currentRawData.hatches) {
+        ctx.save();
+        ctx.globalAlpha = 0.15;
+        const hatches = currentRawData.hatches;
+        for (let idx = 0; idx < hatches.length; idx++) {
+          const h = hatches[idx];
+          const hb = hatchBounds[idx];
+          if (!hb) continue;
+          if (hb[2] < cullMinX || hb[0] > cullMaxX || hb[3] < cullMinY || hb[1] > cullMaxY) continue;
+          if (hb[2] - hb[0] < minSpanWorld && hb[3] - hb[1] < minSpanWorld) continue;
+          ctx.fillStyle = getEntityColor(h.color);
+          ctx.beginPath();
+          const [sx0, sy0] = worldToScreen(h.points[0][0], h.points[0][1]);
+          ctx.moveTo(sx0, sy0);
+          for (let i = 1; i < h.points.length; i++) {
+            const [sxi, syi] = worldToScreen(h.points[i][0], h.points[i][1]);
+            ctx.lineTo(sxi, syi);
+          }
+          ctx.closePath();
+          ctx.fill();
+        }
+        ctx.restore();
+      }
+
+      // Lines batched by true color (viewport-culled & sub-pixel skipped)
+      if (currentRawData.lines) {
+        const buckets = new Map<string, number[][]>();
+        for (const ln of currentRawData.lines) {
+          const [x1, y1] = ln.start;
+          const [x2, y2] = ln.end;
+          if (
+            Math.max(x1, x2) < cullMinX ||
+            Math.min(x1, x2) > cullMaxX ||
+            Math.max(y1, y2) < cullMinY ||
+            Math.min(y1, y2) > cullMaxY
+          ) {
+            continue;
+          }
+          if (Math.abs(x2 - x1) < minSpanWorld && Math.abs(y2 - y1) < minSpanWorld) {
+            continue;
+          }
+          const col = getEntityColor(ln.color);
+          let b = buckets.get(col);
+          if (!b) {
+            b = [];
+            buckets.set(col, b);
+          }
+          b.push([x1, y1, x2, y2]);
+        }
+        ctx.lineWidth = 1.05;
+        for (const [col, segs] of buckets.entries()) {
+          ctx.strokeStyle = col;
+          ctx.beginPath();
+          for (let i = 0; i < segs.length; i++) {
+            const s = segs[i];
+            const [sx1, sy1] = worldToScreen(s[0], s[1]);
+            const [sx2, sy2] = worldToScreen(s[2], s[3]);
+            ctx.moveTo(sx1, sy1);
+            ctx.lineTo(sx2, sy2);
+          }
+          ctx.stroke();
+        }
+      }
+
+      // Polylines batched by true color (viewport-culled using precomputed bounds & sub-pixel skipped)
+      if (currentRawData.polylines) {
+        const polyBuckets = new Map<string, any[]>();
+        const pls = currentRawData.polylines;
+        for (let idx = 0; idx < pls.length; idx++) {
+          const pb = polylineBounds[idx];
+          if (!pb) continue;
+          if (pb[2] < cullMinX || pb[0] > cullMaxX || pb[3] < cullMinY || pb[1] > cullMaxY) {
+            continue;
+          }
+          if (pb[2] - pb[0] < minSpanWorld && pb[3] - pb[1] < minSpanWorld) {
+            continue;
+          }
+          const pl = pls[idx];
+          const col = getEntityColor(pl.color);
+          let b = polyBuckets.get(col);
+          if (!b) {
+            b = [];
+            polyBuckets.set(col, b);
+          }
+          b.push(pl);
+        }
+        ctx.lineWidth = 1.15;
+        for (const [col, plsBatch] of polyBuckets.entries()) {
+          ctx.strokeStyle = col;
+          ctx.beginPath();
+          for (const pl of plsBatch) {
+            const pts = pl.points;
+            const [sx0, sy0] = worldToScreen(pts[0][0], pts[0][1]);
+            ctx.moveTo(sx0, sy0);
+            for (let j = 1; j < pts.length; j++) {
+              const [sxj, syj] = worldToScreen(pts[j][0], pts[j][1]);
+              ctx.lineTo(sxj, syj);
+            }
+            if (pl.closed) ctx.closePath();
+          }
+          ctx.stroke();
+        }
+      }
+
+      // Circles & Arcs
+      if (currentRawData.arcs_circles) {
+        ctx.lineWidth = 1.05;
+        for (const ac of currentRawData.arcs_circles) {
+          const [cx, cy] = ac.center;
+          const r = ac.radius;
+          if (cx + r < cullMinX || cx - r > cullMaxX || cy + r < cullMinY || cy - r > cullMaxY) continue;
+          const sr = r * zoom;
+          if (sr < 0.5) continue;
+          const [sx, sy] = worldToScreen(cx, cy);
+          ctx.strokeStyle = getEntityColor(ac.color);
+          ctx.beginPath();
+          if (ac.type === 'CIRCLE') {
+            ctx.arc(sx, sy, sr, 0, Math.PI * 2);
+          } else {
+            const startRad = -(ac.start_angle || 0) * (Math.PI / 180);
+            const endRad = -(ac.end_angle || 0) * (Math.PI / 180);
+            ctx.arc(sx, sy, sr, startRad, endRad, true);
+          }
+          ctx.stroke();
+        }
+      }
+
+      // Text with LOD culling & rotation
+      if (currentRawData.texts) {
+        ctx.save();
+        for (const t of currentRawData.texts) {
+          if (t.x < cullMinX || t.x > cullMaxX || t.y < cullMinY || t.y > cullMaxY) continue;
+          const pxHeight = (t.height || 0.2) * zoom;
+          if (pxHeight < 7.5) continue;
+          const [sx, sy] = worldToScreen(t.x, t.y);
+          const fontPx = Math.min(26, pxHeight);
+          ctx.font = `${fontPx > 12 ? '600' : '400'} ${fontPx.toFixed(1)}px ui-monospace, SFMono-Regular, Menlo, monospace`;
+          ctx.fillStyle = getEntityColor(t.color);
+          if (t.rotation) {
+            ctx.save();
+            ctx.translate(sx, sy);
+            ctx.rotate((-t.rotation * Math.PI) / 180);
+            ctx.fillText(t.text, 0, 0);
+            ctx.restore();
+          } else {
+            ctx.fillText(t.text, sx, sy);
+          }
+        }
+        ctx.restore();
+      }
+
+      renderOverlayRef.current();
+    });
+
+    return () => {
+      if (cacheRafRef.current !== null) {
+        window.cancelAnimationFrame(cacheRafRef.current);
+        cacheRafRef.current = null;
+      }
+    };
   }, [
     currentRawData,
-    visibleSheetsInFile,
-    activeSheetId,
-    selectedSheetIds,
-    drawingBox,
+    polylineBounds,
+    hatchBounds,
     canvasSize,
     worldToScreen,
     screenToWorld,
@@ -634,89 +781,17 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
     getEntityColor,
   ]);
 
-  // Pointer events
-  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
-    const [wx, wy] = screenToWorld(sx, sy);
+  // Overlay-only redraw when sheet list, selection, or custom box changes
+  useEffect(() => {
+    scheduleOverlayRender();
+  }, [visibleSheetsInFile, activeSheetId, selectedSheetIds, drawingBox, canvasSize, scheduleOverlayRender]);
 
-    if (mode === 'draw-window') {
-      dragRef.current = {
-        active: true,
-        startX: sx,
-        startY: sy,
-        startCenter: [...viewCenter],
-        boxStartWorld: [wx, wy],
-        currentWorld: [wx, wy],
-      };
-      setDrawingBox({ x1: wx, y1: wy, x2: wx, y2: wy });
-    } else {
-      dragRef.current = {
-        active: true,
-        startX: sx,
-        startY: sy,
-        startCenter: [...viewCenter],
-        boxStartWorld: null,
-        currentWorld: null,
-      };
-    }
-  };
-
-  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
-    if (!dragRef.current.active) return;
-    const canvas = canvasRef.current;
-    if (!canvas) return;
-    const rect = canvas.getBoundingClientRect();
-    const sx = e.clientX - rect.left;
-    const sy = e.clientY - rect.top;
-    const [wx, wy] = screenToWorld(sx, sy);
-
-    if (mode === 'draw-window' && dragRef.current.boxStartWorld) {
-      const [bx, by] = dragRef.current.boxStartWorld;
-      setDrawingBox({ x1: bx, y1: by, x2: wx, y2: wy });
-    } else {
-      const dx = sx - dragRef.current.startX;
-      const dy = sy - dragRef.current.startY;
-      setViewCenter([
-        dragRef.current.startCenter[0] - dx / zoom,
-        dragRef.current.startCenter[1] + dy / zoom,
-      ]);
-    }
-  };
-
-  // Touch adapters reuse the mouse handlers (they only read clientX/clientY); 2 fingers pinch-zoom
-  const pinchRef = useRef<{ d: number; z: number } | null>(null);
-  const asMouse = (t: React.Touch) =>
-    ({ clientX: t.clientX, clientY: t.clientY } as unknown as React.MouseEvent<HTMLCanvasElement>);
-  const pinchDist = (e: React.TouchEvent) =>
-    Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
-  const handleTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
-    if (e.touches.length === 2) {
-      dragRef.current.active = false;
-      setDrawingBox(null);
-      pinchRef.current = { d: Math.max(10, pinchDist(e)), z: zoom };
-    } else if (e.touches.length === 1) {
-      handleMouseDown(asMouse(e.touches[0]));
-    }
-  };
-  const handleTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
-    if (e.touches.length === 2 && pinchRef.current) {
-      const next = pinchRef.current.z * (pinchDist(e) / pinchRef.current.d);
-      setZoom(Math.max(1e-5, Math.min(1000, next)));
-    } else if (e.touches.length === 1 && !pinchRef.current) {
-      handleMouseMove(asMouse(e.touches[0]));
-    }
-  };
-  const handleTouchEnd = (e: React.TouchEvent<HTMLCanvasElement>) => {
-    if (pinchRef.current) {
-      if (e.touches.length === 0) pinchRef.current = null;
-      return;
-    }
-    handleMouseUp();
-  };
+  useEffect(() => {
+    return () => {
+      if (overlayRafRef.current !== null) window.cancelAnimationFrame(overlayRafRef.current);
+      if (wheelRafRef.current !== null) window.cancelAnimationFrame(wheelRafRef.current);
+    };
+  }, []);
 
   const captureBoxSnapshot = useCallback(
     (bbox: SheetConfig['bbox']): string | null => {
@@ -750,15 +825,48 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
     [worldToScreen]
   );
 
-  const handleMouseUp = () => {
+  const dragWindowCleanupRef = useRef<(() => void) | null>(null);
+
+  const updateDragAtClientPos = useCallback(
+    (clientX: number, clientY: number) => {
+      if (!dragRef.current.active) return;
+      const canvas = canvasRef.current;
+      if (!canvas) return;
+      const rect = canvas.getBoundingClientRect();
+      const sx = clientX - rect.left;
+      const sy = clientY - rect.top;
+
+      if (modeRef.current === 'draw-window' && dragRef.current.boxStartWorld) {
+        const [wx, wy] = screenToWorld(sx, sy);
+        const [bx, by] = dragRef.current.boxStartWorld;
+        const nextBox = { x1: bx, y1: by, x2: wx, y2: wy };
+        drawingBoxRef.current = nextBox;
+        setDrawingBox(nextBox);
+      } else {
+        panOffsetRef.current = {
+          dx: sx - dragRef.current.startX,
+          dy: sy - dragRef.current.startY,
+        };
+        scheduleOverlayRender();
+      }
+    },
+    [screenToWorld, scheduleOverlayRender]
+  );
+
+  const finishDrag = useCallback(() => {
+    if (dragWindowCleanupRef.current) {
+      dragWindowCleanupRef.current();
+      dragWindowCleanupRef.current = null;
+    }
     if (!dragRef.current.active) return;
     dragRef.current.active = false;
 
-    if (mode === 'draw-window' && drawingBox) {
-      const minX = Math.min(drawingBox.x1, drawingBox.x2);
-      const maxX = Math.max(drawingBox.x1, drawingBox.x2);
-      const minY = Math.min(drawingBox.y1, drawingBox.y2);
-      const maxY = Math.max(drawingBox.y1, drawingBox.y2);
+    if (modeRef.current === 'draw-window' && drawingBoxRef.current) {
+      const box = drawingBoxRef.current;
+      const minX = Math.min(box.x1, box.x2);
+      const maxX = Math.max(box.x1, box.x2);
+      const minY = Math.min(box.y1, box.y2);
+      const maxY = Math.max(box.y1, box.y2);
       const width = maxX - minX;
       const height = maxY - minY;
 
@@ -790,12 +898,38 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
         setSelectedSheetIds((prev) => (multiSelectMode ? new Set([...prev, newId]) : new Set([newId])));
         setMode('pan');
       }
+      drawingBoxRef.current = null;
       setDrawingBox(null);
+      return;
     }
-  };
 
-  const handleWheel = (e: React.WheelEvent<HTMLCanvasElement>) => {
-    e.preventDefault();
+    const { dx, dy } = panOffsetRef.current;
+    panOffsetRef.current = { dx: 0, dy: 0 };
+    if (dx !== 0 || dy !== 0) {
+      const z = Math.max(1e-9, viewStateRef.current.zoom);
+      setViewCenter([
+        dragRef.current.startCenter[0] - dx / z,
+        dragRef.current.startCenter[1] + dy / z,
+      ]);
+    }
+  }, [activeFileId, captureBoxSnapshot, currentFilename, multiSelectMode, sheets.length]);
+
+  const finishDragRef = useRef(finishDrag);
+  finishDragRef.current = finishDrag;
+  const updateDragRef = useRef(updateDragAtClientPos);
+  updateDragRef.current = updateDragAtClientPos;
+
+  useEffect(() => {
+    return () => {
+      if (dragWindowCleanupRef.current) {
+        dragWindowCleanupRef.current();
+        dragWindowCleanupRef.current = null;
+      }
+    };
+  }, []);
+
+  // Pointer events
+  const handleMouseDown = (e: React.MouseEvent<HTMLCanvasElement>) => {
     const canvas = canvasRef.current;
     if (!canvas) return;
     const rect = canvas.getBoundingClientRect();
@@ -803,10 +937,203 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
     const sy = e.clientY - rect.top;
     const [wx, wy] = screenToWorld(sx, sy);
 
-    const factor = e.deltaY < 0 ? 1.15 : 0.87;
-    const newZoom = Math.max(1e-5, Math.min(1000, zoom * factor));
-    setZoom(newZoom);
-    setViewCenter([wx - (sx - canvasSize.w / 2) / newZoom, wy + (sy - canvasSize.h / 2) / newZoom]);
+    panOffsetRef.current = { dx: 0, dy: 0 };
+    if (mode === 'draw-window') {
+      dragRef.current = {
+        active: true,
+        startX: sx,
+        startY: sy,
+        startCenter: [...viewCenter],
+        boxStartWorld: [wx, wy],
+        currentWorld: [wx, wy],
+      };
+      const initBox = { x1: wx, y1: wy, x2: wx, y2: wy };
+      drawingBoxRef.current = initBox;
+      setDrawingBox(initBox);
+    } else {
+      dragRef.current = {
+        active: true,
+        startX: sx,
+        startY: sy,
+        startCenter: [...viewCenter],
+        boxStartWorld: null,
+        currentWorld: null,
+      };
+    }
+
+    if (dragWindowCleanupRef.current) {
+      dragWindowCleanupRef.current();
+    }
+    const onWinMove = (ev: MouseEvent) => updateDragRef.current(ev.clientX, ev.clientY);
+    const onWinUp = () => finishDragRef.current();
+    window.addEventListener('mousemove', onWinMove);
+    window.addEventListener('mouseup', onWinUp);
+    window.addEventListener('blur', onWinUp);
+    dragWindowCleanupRef.current = () => {
+      window.removeEventListener('mousemove', onWinMove);
+      window.removeEventListener('mouseup', onWinUp);
+      window.removeEventListener('blur', onWinUp);
+    };
+  };
+
+  const handleMouseMove = (e: React.MouseEvent<HTMLCanvasElement>) => {
+    if (!dragRef.current.active) return;
+    updateDragAtClientPos(e.clientX, e.clientY);
+  };
+
+  const handleMouseUp = () => {
+    finishDrag();
+  };
+
+  // Touch adapters reuse the drag helpers; 2 fingers pinch-zoom
+  const pinchRef = useRef<{ d: number; z: number } | null>(null);
+  const asMouse = (t: React.Touch) =>
+    ({ clientX: t.clientX, clientY: t.clientY } as unknown as React.MouseEvent<HTMLCanvasElement>);
+  const pinchDist = (e: React.TouchEvent) =>
+    Math.hypot(e.touches[0].clientX - e.touches[1].clientX, e.touches[0].clientY - e.touches[1].clientY);
+  const handleTouchStart = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    if (e.touches.length === 2) {
+      dragRef.current.active = false;
+      panOffsetRef.current = { dx: 0, dy: 0 };
+      drawingBoxRef.current = null;
+      setDrawingBox(null);
+      pinchRef.current = { d: Math.max(10, pinchDist(e)), z: zoom };
+    } else if (e.touches.length === 1) {
+      handleMouseDown(asMouse(e.touches[0]));
+    }
+  };
+  const handleTouchMove = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    if (e.touches.length === 2 && pinchRef.current) {
+      const next = pinchRef.current.z * (pinchDist(e) / pinchRef.current.d);
+      setZoom(Math.max(1e-5, Math.min(1000, next)));
+    } else if (e.touches.length === 1 && !pinchRef.current) {
+      updateDragAtClientPos(e.touches[0].clientX, e.touches[0].clientY);
+    }
+  };
+  const handleTouchEnd = (e: React.TouchEvent<HTMLCanvasElement>) => {
+    if (pinchRef.current) {
+      if (e.touches.length === 0) pinchRef.current = null;
+      return;
+    }
+    finishDrag();
+  };
+
+  // Non-passive, rAF-throttled wheel zoom
+  useEffect(() => {
+    const canvas = canvasRef.current;
+    if (!canvas) return;
+    const onWheel = (e: WheelEvent) => {
+      e.preventDefault();
+      const rect = canvas.getBoundingClientRect();
+      const sx = e.clientX - rect.left;
+      const sy = e.clientY - rect.top;
+      const stepFactor = e.deltaY < 0 ? 1.15 : 0.87;
+      const prevFactor = wheelAccumRef.current?.factor ?? 1;
+      wheelAccumRef.current = { sx, sy, factor: prevFactor * stepFactor };
+
+      if (wheelRafRef.current === null) {
+        wheelRafRef.current = window.requestAnimationFrame(() => {
+          wheelRafRef.current = null;
+          const acc = wheelAccumRef.current;
+          wheelAccumRef.current = null;
+          if (!acc) return;
+          const { viewCenter: vc, zoom: curZoom, canvasSize: cs } = viewStateRef.current;
+          const wx = (acc.sx - cs.w / 2) / curZoom + vc[0];
+          const wy = -(acc.sy - cs.h / 2) / curZoom + vc[1];
+          const newZoom = Math.max(1e-5, Math.min(1000, curZoom * acc.factor));
+          setZoom(newZoom);
+          setViewCenter([wx - (acc.sx - cs.w / 2) / newZoom, wy + (acc.sy - cs.h / 2) / newZoom]);
+        });
+      }
+    };
+    canvas.addEventListener('wheel', onWheel, { passive: false });
+    return () => canvas.removeEventListener('wheel', onWheel);
+  }, []);
+
+  const handleAiCleanSheets = async () => {
+    if (aiCleaning || visibleSheetsInFile.length === 0) return;
+    setAiCleaning(true);
+    setAiStatusMsg('Analyzing sheets with DeepInfra...');
+    try {
+      const payloadSheets = visibleSheetsInFile.map((s) => ({
+        id: s.id,
+        name: s.name,
+        layer: s.layer || '',
+        sheet_number: s.sheet_number || '',
+        category: s.category || '',
+        view_type: s.view_type || '',
+        bbox: s.bbox,
+        texts: extractTextsInBox(getRawForSheet(s), s.bbox).slice(0, 15),
+      }));
+      const res = await authFetch('/api/plans/ai-clean-sheets', {
+        method: 'POST',
+        body: JSON.stringify({
+          filename: currentFilename,
+          sheets: payloadSheets,
+        }),
+      });
+      const data = await res.json().catch(() => ({}));
+      if (!res.ok || !Array.isArray(data.sheets)) {
+        throw new Error(data.detail || 'AI sheet cleaning failed');
+      }
+
+      const byId = new Map<string, any>();
+      for (const item of data.sheets) {
+        if (item?.id) byId.set(String(item.id), item);
+      }
+
+      setSheets((prev) =>
+        prev.map((s) => {
+          const ai = byId.get(s.id);
+          if (!ai) return s;
+          return {
+            ...s,
+            name: ai.name || s.name,
+            description: ai.description || s.description,
+            category: ai.category || s.category,
+            view_type: ai.view_type || s.view_type,
+            sheet_number: ai.sheet_number ?? s.sheet_number,
+          };
+        })
+      );
+
+      const keptVisibleIds = visibleSheetsInFile
+        .filter((s) => byId.get(s.id)?.keep !== false)
+        .map((s) => s.id);
+      const finalVisibleKept =
+        keptVisibleIds.length > 0 ? keptVisibleIds : [visibleSheetsInFile[0].id];
+
+      const visibleIdSet = new Set(visibleSheetsInFile.map((s) => s.id));
+      setSelectedSheetIds((prev) => {
+        const next = new Set<string>();
+        prev.forEach((id) => {
+          if (!visibleIdSet.has(id)) next.add(id);
+        });
+        finalVisibleKept.forEach((id) => next.add(id));
+        if (next.size > 1) setMultiSelectMode(true);
+        return next;
+      });
+      if (!finalVisibleKept.includes(activeSheetId) && finalVisibleKept[0]) {
+        setActiveSheetId(finalVisibleKept[0]);
+      }
+
+      if (data.source === 'cache') {
+        setAiStatusMsg(`Cached · ${finalVisibleKept.length}/${visibleSheetsInFile.length} sheets kept`);
+      } else if (data.source === 'ai') {
+        const rawModel = String(data.usage?.model || 'DeepInfra');
+        const shortModel = rawModel.includes('/') ? rawModel.split('/').pop() : rawModel;
+        const cost = Number(data.usage?.estimated_cost_usd || 0).toFixed(4);
+        setAiStatusMsg(
+          `${shortModel} · ${finalVisibleKept.length}/${visibleSheetsInFile.length} sheets · $${cost}`
+        );
+      } else {
+        setAiStatusMsg('AI unavailable — kept deterministic sheets');
+      }
+    } catch (err: any) {
+      setAiStatusMsg(err?.message || 'AI unavailable — kept deterministic sheets');
+    } finally {
+      setAiCleaning(false);
+    }
   };
 
   const updateActiveSheet = (updates: Partial<SheetConfig>) => {
@@ -1026,7 +1353,6 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
               onMouseDown={handleMouseDown}
               onMouseMove={handleMouseMove}
               onMouseUp={handleMouseUp}
-              onWheel={handleWheel}
               onTouchStart={handleTouchStart}
               onTouchMove={handleTouchMove}
               onTouchEnd={handleTouchEnd}
@@ -1050,14 +1376,31 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
                     {keptCount} of {sheets.length} kept in plan
                   </p>
                 </div>
-                <button
-                  onClick={() => setMode('draw-window')}
-                  className="flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-0 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-medium transition shrink-0"
-                  title="Draw a new sheet window box"
-                >
-                  <Plus className="w-3.5 h-3.5" />
-                  <span>Add Box</span>
-                </button>
+                <div className="flex items-center gap-1.5 shrink-0">
+                  <button
+                    type="button"
+                    onClick={handleAiCleanSheets}
+                    disabled={aiCleaning || visibleSheetsInFile.length === 0}
+                    className="flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-0 rounded-lg bg-amber-400/15 hover:bg-amber-400/25 disabled:opacity-50 border border-amber-400/30 text-amber-300 text-xs font-medium transition shrink-0"
+                    title="Filter clutter, name sheets cleanly, and generate descriptions with DeepInfra AI"
+                  >
+                    {aiCleaning ? (
+                      <RefreshCw className="w-3.5 h-3.5 animate-spin" />
+                    ) : (
+                      <Wand2 className="w-3.5 h-3.5" />
+                    )}
+                    <span>{aiCleaning ? 'Cleaning...' : 'AI Clean Sheets'}</span>
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => setMode('draw-window')}
+                    className="flex items-center gap-1 px-2.5 py-1.5 min-h-[36px] sm:min-h-0 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700 text-zinc-200 text-xs font-medium transition shrink-0"
+                    title="Draw a new sheet window box"
+                  >
+                    <Plus className="w-3.5 h-3.5" />
+                    <span>Add Box</span>
+                  </button>
+                </div>
               </div>
 
               {/* Quick view selection actions */}
@@ -1085,6 +1428,11 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
                   Reset
                 </button>
               </div>
+              {aiStatusMsg && (
+                <p className="text-[11px] font-mono tabular-nums text-zinc-400 truncate" title={aiStatusMsg}>
+                  {aiStatusMsg}
+                </p>
+              )}
             </div>
 
             {/* Sheet Tabs / List with Checkboxes */}

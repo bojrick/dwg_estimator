@@ -243,6 +243,55 @@ def test_merge_dwg_views_preserves_inserts_and_border_polylines():
     assert "bbox" in merged["inserts"][1]
 
 
+def test_nested_shtmu_frames_height_priority_and_split_sheet_number():
+    with tempfile.TemporaryDirectory(prefix="dxf_audit_shtmu_") as tmp:
+        dxf_path = Path(tmp) / "nested_shtmu.dxf"
+        doc = ezdxf.new("R2010")
+        doc.header["$INSUNITS"] = 6  # Meters
+        msp = doc.modelspace()
+        doc.layers.add("SHTMU")
+
+        # Outer 98 x 70 m sheet frame on SHTMU
+        msp.add_lwpolyline(
+            [(0, 0), (98, 0), (98, 70), (0, 70)],
+            close=True,
+            dxfattribs={"layer": "SHTMU"},
+        )
+        # Inner 31 x 14 m table/notes box also on SHTMU (must be swallowed by outer sheet)
+        msp.add_lwpolyline(
+            [(4, 4), (35, 4), (35, 18), (4, 18)],
+            close=True,
+            dxfattribs={"layer": "SHTMU"},
+        )
+        # Small-height note matching keyword vs larger-height main title
+        msp.add_text(
+            "FIRE HYDRANT FLOOR PLAN NOTE",
+            dxfattribs={"layer": "SHTMU", "height": 0.18},
+        ).set_placement((6, 10))
+        msp.add_text(
+            "GROUND FLOOR PLAN",
+            dxfattribs={"layer": "SHTMU", "height": 0.45},
+        ).set_placement((72, 6))
+        msp.add_text(
+            "BLOCK:- A+D",
+            dxfattribs={"layer": "SHTMU", "height": 0.35},
+        ).set_placement((72, 4))
+        # Split sheet number texts in bottom-right title corner
+        msp.add_text("4", dxfattribs={"layer": "SHTMU", "height": 0.37}).set_placement((95.0, 2.0))
+        msp.add_text("/18", dxfattribs={"layer": "SHTMU", "height": 0.37}).set_placement((95.6, 2.0))
+
+        doc.saveas(str(dxf_path))
+        payload = extract_dxf_raw_entities(dxf_path)
+        sheets = payload["sheets"]
+        assert len(sheets) == 1, f"Expected 1 outer sheet, got {sheets}"
+        sh = sheets[0]
+        assert sh["layer"] == "SHTMU"
+        assert sh["sheet_number"] == "4/18"
+        assert "GROUND FLOOR PLAN" in sh["name"]
+        assert "4/18" in sh["name"]
+        assert sh["category"] == "floor_plan"
+
+
 if __name__ == "__main__":
     test_extract_dxf_raw_entities_preserves_sheets_hatches_and_inserts()
     test_extract_dxf_raw_entities_scale_override()

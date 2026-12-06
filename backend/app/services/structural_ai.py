@@ -3,16 +3,124 @@ import json
 import math
 import os
 import re
+import time
 import urllib.request
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 from sqlmodel import Session, select
 
-from app.models.schema import LlmCache
+from app.models.schema import LlmCache, LlmUsageLog
 from app.services.logger import app_logger as logger
 
 DEEPINFRA_URL = "https://api.deepinfra.com/v1/openai/chat/completions"
 MODEL_TIER1_FAST = "meta-llama/Meta-Llama-3.1-8B-Instruct"
 MODEL_TIER2_REASON = "meta-llama/Llama-3.3-70B-Instruct"
+MODEL_SHEET_INTELLIGENCE = (
+    os.getenv("DEEPINFRA_SHEET_MODEL", "deepseek-ai/DeepSeek-V3").strip()
+    or "deepseek-ai/DeepSeek-V3"
+)
+
+# DeepInfra serverless pricing (USD per 1M input / output tokens)
+MODEL_PRICING_PER_1M: Dict[str, Tuple[float, float]] = {
+    "deepseek-ai/DeepSeek-V3": (0.25, 0.88),
+    "meta-llama/Llama-3.3-70B-Instruct-Turbo": (0.10, 0.32),
+    "meta-llama/Llama-3.3-70B-Instruct": (0.10, 0.32),
+    "openai/gpt-oss-20b": (0.04, 0.14),
+    "openai/gpt-oss-120b": (0.05, 0.45),
+    "meta-llama/Meta-Llama-3.1-8B-Instruct-Turbo": (0.02, 0.04),
+    "meta-llama/Meta-Llama-3.1-8B-Instruct": (0.02, 0.04),
+}
+
+
+def estimate_llm_cost_usd(model: str, prompt_tokens: int, completion_tokens: int) -> float:
+    """Estimates USD cost from DeepInfra per-1M token pricing."""
+    in_rate, out_rate = MODEL_PRICING_PER_1M.get(model, (0.25, 0.88))
+    cost = (max(0, prompt_tokens) * in_rate + max(0, completion_tokens) * out_rate) / 1_000_000.0
+    return round(cost, 8)
+
+
+def _record_llm_usage(
+    session: Optional[Session],
+    *,
+    task: str,
+    model: str,
+    prompt_tokens: int,
+    completion_tokens: int,
+    total_tokens: int,
+    latency_ms: float,
+    cache_hit: bool,
+    status: str,
+    error_message: Optional[str] = None,
+    user_id: Optional[str] = None,
+    plan_id: Optional[int] = None,
+    filename: Optional[str] = None,
+    cached_tokens_saved: int = 0,
+) -> Dict[str, Any]:
+    """Persists DeepInfra usage metrics to SQLite LlmUsageLog and emits structured logs."""
+    estimated_cost = 0.0 if cache_hit else estimate_llm_cost_usd(model, prompt_tokens, completion_tokens)
+    rounded_latency = round(max(0.0, latency_ms), 2)
+
+    if session is not None:
+        try:
+            session.add(
+                LlmUsageLog(
+                    task=task,
+                    model=model,
+                    prompt_tokens=prompt_tokens,
+                    completion_tokens=completion_tokens,
+                    total_tokens=total_tokens,
+                    estimated_cost_usd=estimated_cost,
+                    latency_ms=rounded_latency,
+                    cache_hit=cache_hit,
+                    status=status,
+                    error_message=error_message,
+                    user_id=user_id,
+                    plan_id=plan_id,
+                    filename=filename,
+                )
+            )
+            session.commit()
+        except Exception:
+            try:
+                session.rollback()
+            except Exception:
+                pass
+
+    log_extra: Dict[str, Any] = {
+        "category": "ai",
+        "task": task,
+        "model": model,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "estimated_cost_usd": estimated_cost,
+        "latency_ms": rounded_latency,
+        "cache_hit": cache_hit,
+        "status": status,
+        "user_id": user_id,
+        "plan_id": plan_id,
+        "cad_filename": filename,
+    }
+    if cached_tokens_saved:
+        log_extra["cached_tokens_saved"] = cached_tokens_saved
+    if error_message:
+        log_extra["error_message"] = error_message
+
+    log_fn = logger.warning if status in ("error", "fallback") else logger.info
+    log_fn(
+        f"DeepInfra {task} [{status}] model={model} tokens={total_tokens} cost=${estimated_cost:.6f} latency={rounded_latency:.1f}ms",
+        extra=log_extra,
+    )
+    return {
+        "task": task,
+        "model": model,
+        "prompt_tokens": prompt_tokens,
+        "completion_tokens": completion_tokens,
+        "total_tokens": total_tokens,
+        "estimated_cost_usd": estimated_cost,
+        "latency_ms": rounded_latency,
+        "cache_hit": cache_hit,
+        "status": status,
+    }
 
 
 def expand_compound_member_marks(
@@ -108,10 +216,16 @@ def _call_deepinfra_json(
     system_prompt: str,
     user_payload: Any,
     max_tokens: int = 900,
+    user_id: Optional[str] = None,
+    plan_id: Optional[int] = None,
+    filename: Optional[str] = None,
+    meta_out: Optional[Dict[str, Any]] = None,
 ) -> Optional[Dict[str, Any]]:
     """
-    Calls DeepInfra OpenAI-compatible chat completions with strict JSON output and SQLite hash caching.
+    Calls DeepInfra OpenAI-compatible chat completions with strict JSON output,
+    SQLite hash caching, and unified usage/cost logging.
     """
+    t0 = time.perf_counter()
     canonical_payload = json.dumps(user_payload, sort_keys=True, ensure_ascii=False)
     hash_input = f"{model}:{task_name}:{system_prompt}:{canonical_payload}"
     hash_key = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
@@ -120,12 +234,47 @@ def _call_deepinfra_json(
         cached = session.get(LlmCache, hash_key)
         if cached and cached.response_json:
             try:
-                return json.loads(cached.response_json)
+                parsed_cached = json.loads(cached.response_json)
+                usage_rec = _record_llm_usage(
+                    session,
+                    task=task_name,
+                    model=model,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    latency_ms=(time.perf_counter() - t0) * 1000.0,
+                    cache_hit=True,
+                    status="cache_hit",
+                    user_id=user_id,
+                    plan_id=plan_id,
+                    filename=filename,
+                    cached_tokens_saved=int(cached.tokens_used or 0),
+                )
+                if meta_out is not None:
+                    meta_out.update(usage_rec)
+                return parsed_cached
             except Exception:
                 pass
 
     api_key = (os.getenv("DEEPINFRA_API") or os.getenv("DEEPINFRA_API_KEY") or "").strip()
     if not api_key:
+        usage_rec = _record_llm_usage(
+            session,
+            task=task_name,
+            model=model,
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            cache_hit=False,
+            status="fallback",
+            error_message="DEEPINFRA_API not configured",
+            user_id=user_id,
+            plan_id=plan_id,
+            filename=filename,
+        )
+        if meta_out is not None:
+            meta_out.update(usage_rec)
         return None
 
     body = json.dumps({
@@ -153,7 +302,10 @@ def _call_deepinfra_json(
         with urllib.request.urlopen(req, timeout=25) as resp:
             raw_resp = json.loads(resp.read().decode("utf-8"))
             content = raw_resp["choices"][0]["message"]["content"]
-            tokens = int(raw_resp.get("usage", {}).get("total_tokens", 0))
+            usage_obj = raw_resp.get("usage") or {}
+            prompt_tokens = int(usage_obj.get("prompt_tokens", 0) or 0)
+            completion_tokens = int(usage_obj.get("completion_tokens", 0) or 0)
+            total_tokens = int(usage_obj.get("total_tokens", prompt_tokens + completion_tokens) or 0)
             parsed = json.loads(content)
             if session is not None:
                 session.merge(
@@ -162,16 +314,45 @@ def _call_deepinfra_json(
                         task=task_name,
                         model=model,
                         response_json=json.dumps(parsed),
-                        tokens_used=tokens,
+                        tokens_used=total_tokens,
                     )
                 )
                 session.commit()
+            usage_rec = _record_llm_usage(
+                session,
+                task=task_name,
+                model=model,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                latency_ms=(time.perf_counter() - t0) * 1000.0,
+                cache_hit=False,
+                status="ok",
+                user_id=user_id,
+                plan_id=plan_id,
+                filename=filename,
+            )
+            if meta_out is not None:
+                meta_out.update(usage_rec)
             return parsed
     except Exception as exc:
-        logger.warning(
-            f"DeepInfra call ({task_name}) fallback to deterministic: {exc}",
-            extra={"category": "ai"},
+        usage_rec = _record_llm_usage(
+            session,
+            task=task_name,
+            model=model,
+            prompt_tokens=0,
+            completion_tokens=0,
+            total_tokens=0,
+            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            cache_hit=False,
+            status="error",
+            error_message=str(exc)[:300],
+            user_id=user_id,
+            plan_id=plan_id,
+            filename=filename,
         )
+        if meta_out is not None:
+            meta_out.update(usage_rec)
         return None
 
 
@@ -901,5 +1082,161 @@ def infer_longitudinal_section_ai(
             pass
 
     return fallback_result
+
+
+_VALID_SHEET_CATEGORIES = {"floor_plan", "structural_plan", "section", "elevation", "other"}
+_VALID_VIEW_TYPES = {"floor_plan", "vertical_section", "facade_elevation", "detail_schedule"}
+
+
+def ai_refine_detected_sheets(
+    session: Optional[Session],
+    sheets: List[Dict[str, Any]],
+    filename: str = "",
+    user_id: Optional[str] = None,
+    plan_id: Optional[int] = None,
+) -> Dict[str, Any]:
+    """
+    Uses DeepInfra (default deepseek-ai/DeepSeek-V3) to filter out non-sheet clutter boxes,
+    assign clean sheet names (with block, floor, and sheet number), classify view types,
+    and write concise 1-line descriptions. Automatically falls back to deterministic sheets.
+    """
+    model = (os.getenv("DEEPINFRA_SHEET_MODEL") or MODEL_SHEET_INTELLIGENCE).strip() or MODEL_SHEET_INTELLIGENCE
+    usage_agg: Dict[str, Any] = {
+        "model": model,
+        "calls": 0,
+        "cache_hits": 0,
+        "prompt_tokens": 0,
+        "completion_tokens": 0,
+        "total_tokens": 0,
+        "estimated_cost_usd": 0.0,
+        "latency_ms": 0.0,
+    }
+
+    if not sheets:
+        return {"sheets": [], "usage": usage_agg, "source": "fallback"}
+
+    system_prompt = (
+        "You are an expert architectural & structural CAD sheet organizer. "
+        "Given candidate rectangular frames extracted from a CAD modelspace (each with id, layer, width, height, raw_name, sheet_number, and text snippets), "
+        "return strict JSON: {\"sheets\": [{\"id\": str, \"keep\": bool, \"reason\": str, \"name\": str, "
+        "\"sheet_number\": str, \"category\": \"floor_plan\"|\"structural_plan\"|\"section\"|\"elevation\"|\"other\", "
+        "\"view_type\": \"floor_plan\"|\"vertical_section\"|\"facade_elevation\"|\"detail_schedule\", \"description\": str}]}. "
+        "Rules: "
+        "1) Set keep=true for real drawing sheets (floor plans, site/layout plans, basement plans, terrace plans, sections, elevations, structural framing/foundation/reinforcement sheets). "
+        "2) Set keep=false ONLY for small inner clutter boxes that are not standalone sheets (e.g. standalone legends, general notes boxes, area calculation tables, symbol callouts, hydrant details). "
+        "3) Make name concise and human-readable including floor/title and block if present (e.g. 'Ground Floor Plan (Block A+D)'); do NOT put newlines in name. "
+        "4) Extract sheet_number like '4/18' or '2/6' if present in texts or raw_name, otherwise ''. "
+        "5) Write a helpful 1-line description (<= 90 chars) summarizing what the sheet shows."
+    )
+
+    refined_by_id: Dict[str, Dict[str, Any]] = {}
+    statuses: List[str] = []
+    chunk_size = 40
+
+    for start in range(0, len(sheets), chunk_size):
+        chunk = sheets[start : start + chunk_size]
+        payload = [
+            {
+                "id": s.get("id"),
+                "layer": s.get("layer") or "",
+                "width": (s.get("bbox") or {}).get("width", 0),
+                "height": (s.get("bbox") or {}).get("height", 0),
+                "raw_name": " ".join(str(s.get("name") or s.get("title") or "").split()),
+                "sheet_number": s.get("sheet_number") or "",
+                "texts": [
+                    " ".join(str(t).split())[:100]
+                    for t in (s.get("texts") or s.get("title_block_texts") or [])[:15]
+                    if str(t).strip()
+                ],
+            }
+            for s in chunk
+        ]
+        meta_out: Dict[str, Any] = {}
+        ai_resp = _call_deepinfra_json(
+            session=session,
+            task_name="sheet_intelligence_v1",
+            model=model,
+            system_prompt=system_prompt,
+            user_payload={"filename": filename, "sheets": payload},
+            max_tokens=2400,
+            user_id=user_id,
+            plan_id=plan_id,
+            filename=filename or None,
+            meta_out=meta_out,
+        )
+        status = meta_out.get("status", "fallback")
+        statuses.append(status)
+        usage_agg["calls"] += 1
+        if meta_out.get("cache_hit"):
+            usage_agg["cache_hits"] += 1
+        usage_agg["prompt_tokens"] += int(meta_out.get("prompt_tokens", 0) or 0)
+        usage_agg["completion_tokens"] += int(meta_out.get("completion_tokens", 0) or 0)
+        usage_agg["total_tokens"] += int(meta_out.get("total_tokens", 0) or 0)
+        usage_agg["estimated_cost_usd"] = round(
+            usage_agg["estimated_cost_usd"] + float(meta_out.get("estimated_cost_usd", 0.0) or 0.0),
+            8,
+        )
+        usage_agg["latency_ms"] = round(
+            usage_agg["latency_ms"] + float(meta_out.get("latency_ms", 0.0) or 0.0),
+            2,
+        )
+
+        if ai_resp and isinstance(ai_resp.get("sheets"), list):
+            for item in ai_resp["sheets"]:
+                if isinstance(item, dict) and item.get("id"):
+                    refined_by_id[str(item["id"])] = item
+
+    out_sheets: List[Dict[str, Any]] = []
+    for s in sheets:
+        sid = str(s.get("id") or "")
+        ai_item = refined_by_id.get(sid)
+        if not ai_item:
+            out_sheets.append({
+                **s,
+                "keep": True,
+                "reason": "",
+            })
+            continue
+
+        raw_name = " ".join(str(ai_item.get("name") or s.get("name") or "").split())
+        sheet_no = str(ai_item.get("sheet_number") or s.get("sheet_number") or "").strip()
+        if sheet_no and sheet_no not in raw_name:
+            display_name = f"{raw_name} · {sheet_no}"
+        else:
+            display_name = raw_name or str(s.get("name") or "")
+
+        cat = str(ai_item.get("category") or s.get("category") or "other").strip()
+        if cat not in _VALID_SHEET_CATEGORIES:
+            cat = s.get("category") if s.get("category") in _VALID_SHEET_CATEGORIES else "other"
+
+        vtype = str(ai_item.get("view_type") or s.get("view_type") or "floor_plan").strip()
+        if vtype not in _VALID_VIEW_TYPES:
+            vtype = s.get("view_type") if s.get("view_type") in _VALID_VIEW_TYPES else "floor_plan"
+
+        desc = " ".join(str(ai_item.get("description") or s.get("description") or "").split())[:160]
+        out_sheets.append({
+            **s,
+            "name": display_name,
+            "sheet_number": sheet_no,
+            "category": cat,
+            "view_type": vtype,
+            "description": desc,
+            "keep": bool(ai_item.get("keep", True)),
+            "reason": str(ai_item.get("reason") or "").strip()[:160],
+        })
+
+    if any(st == "ok" for st in statuses):
+        source = "ai"
+    elif statuses and all(st == "cache_hit" for st in statuses):
+        source = "cache"
+    else:
+        source = "fallback"
+
+    return {
+        "sheets": out_sheets,
+        "usage": usage_agg,
+        "source": source,
+    }
+
 
 
