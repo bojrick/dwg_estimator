@@ -121,8 +121,10 @@ export function App() {
     discipline: PlanDiscipline;
     parsed: any;
     filesData?: any[];
+    previewToken?: string;
     isGuest: boolean;
   } | null>(null);
+  const [sheetSaveError, setSheetSaveError] = useState<string | null>(null);
 
   // Project & Plan Management Modals
   const [confirmDeletePlan, setConfirmDeletePlan] = useState<any | null>(null);
@@ -137,9 +139,9 @@ export function App() {
   const [toastMsg, setToastMsg] = useState<string | null>(null);
   const [installPrompt, setInstallPrompt] = useState<any>(null);
 
-  const showToast = useCallback((msg: string) => {
+  const showToast = useCallback((msg: string, durationMs = 3200) => {
     setToastMsg(msg);
-    setTimeout(() => setToastMsg((prev) => (prev === msg ? null : prev)), 3200);
+    setTimeout(() => setToastMsg((prev) => (prev === msg ? null : prev)), durationMs);
   }, []);
 
   useEffect(() => {
@@ -195,7 +197,7 @@ export function App() {
         }
         if (res.ok) {
           const data = await res.json();
-          setActivePlanPayload(data);
+          setActivePlanPayload({ ...data, fullRaw: data.fullRaw || data.raw });
           logInfo('cad_render', `Opened plan ${planId}`, {
             plan_id: planId,
             duration_ms: Math.round((typeof performance !== 'undefined' ? performance.now() : Date.now()) - t0),
@@ -348,7 +350,7 @@ export function App() {
           .then((r) => (r.ok ? r.json() : null))
           .then((data) => {
             if (active && data) {
-              setActivePlanPayload(data);
+              setActivePlanPayload({ ...data, fullRaw: data.fullRaw || data.raw });
               if (viewParam) {
                 setActiveEstimatorDiscipline(viewParam);
                 if (viewParam === 'structural') setIsStructuralEstimatorOpen(true);
@@ -364,7 +366,7 @@ export function App() {
           .then((r) => (r.ok ? r.json() : null))
           .then((data) => {
             if (active && data) {
-              setActivePlanPayload(data);
+              setActivePlanPayload({ ...data, fullRaw: data.fullRaw || data.raw });
               if (viewParam) {
                 setActiveEstimatorDiscipline(viewParam);
                 if (viewParam === 'structural') setIsStructuralEstimatorOpen(true);
@@ -458,13 +460,18 @@ export function App() {
 
         if (!uploadBytesDone) {
           pct = Math.min(30, Math.max(4, Math.round(latestUploadRatio * 30)));
-          stage = 'Uploading CAD drawings...';
+          stage = dwgFile ? 'Uploading CAD drawings...' : 'Saving selected sheet configuration...';
+        } else if (elapsedSec > estTotalSec) {
+          pct = 96;
+          stage = `Processing large drawing (${elapsedSec}s elapsed)...`;
         } else {
           const procElapsed = (Date.now() - startTime) / 1000;
           const procRatio = Math.min(0.97, procElapsed / estTotalSec);
           pct = Math.min(97, Math.max(32, Math.round(30 + procRatio * 68)));
           if (pct < 55) {
-            stage = isDwg
+            stage = !dwgFile
+              ? 'Isolating sheets and compressing plan...'
+              : isDwg
               ? 'Converting DWG binary to DXF (LibreDWG)...'
               : 'Loading DXF structure...';
           } else if (pct < 80) {
@@ -476,7 +483,9 @@ export function App() {
           }
         }
 
-        const remainingSec = Math.max(1, Math.round(estTotalSec - (Date.now() - startTime) / 1000));
+        const remainingSec = elapsedSec > estTotalSec
+          ? 0
+          : Math.max(1, Math.round(estTotalSec - (Date.now() - startTime) / 1000));
         setUploadProgress({ pct, stage, elapsedSec, remainingSec });
       };
 
@@ -485,6 +494,7 @@ export function App() {
 
       const xhr = new XMLHttpRequest();
       xhr.open('POST', apiUrl(url), true);
+      xhr.timeout = 240000;
       const token = getStoredSession()?.access_token;
       if (token) {
         xhr.setRequestHeader('Authorization', `Bearer ${token}`);
@@ -523,6 +533,8 @@ export function App() {
           let detail =
             xhr.status === 413
               ? 'CAD file is too large for upload'
+              : xhr.status === 524
+              ? 'Server timed out (Cloudflare 524) while processing CAD drawing'
               : xhr.status === 502 || xhr.status === 504
               ? 'Server timed out converting CAD drawing'
               : `Upload failed (HTTP ${xhr.status})`;
@@ -597,12 +609,14 @@ export function App() {
         uploadDwgFiles.forEach((f) => form.append('dwg_files', f));
         const parsed = await runUploadWithProgress('/api/plans/preview-multi', form, uploadDwgFiles[0]);
         const first = parsed.files?.[0];
+        setSheetSaveError(null);
         setSheetSelectorData({
           dwgFiles: uploadDwgFiles,
           project: uploadProject.trim(),
           discipline: uploadDiscipline,
           parsed: first,
           filesData: parsed.files,
+          previewToken: parsed.preview_token,
           isGuest: !authSession,
         });
         setShowUploadModal(false);
@@ -610,11 +624,13 @@ export function App() {
         const form = new FormData();
         form.append('dwg_file', uploadDwgFiles[0]);
         const parsed = await runUploadWithProgress('/api/plans/preview-guest', form, uploadDwgFiles[0]);
+        setSheetSaveError(null);
         setSheetSelectorData({
           dwgFiles: uploadDwgFiles,
           project: uploadProject.trim(),
           discipline: uploadDiscipline,
           parsed,
+          previewToken: parsed.preview_token,
           isGuest: !authSession,
         });
         setShowUploadModal(false);
@@ -672,18 +688,41 @@ export function App() {
     activeSheetId: string;
   }) => {
     if (!sheetSelectorData) return;
-    const { dwgFiles, project, discipline, isGuest } = sheetSelectorData;
-    setSheetSelectorData(null);
+    const { dwgFiles, project, discipline, previewToken, isGuest } = sheetSelectorData;
+    setSheetSaveError(null);
 
     if (isGuest) {
       if (configuredSheets.length > 1 || dwgFiles.length > 1) {
         setUploading(true);
         try {
-          const form = new FormData();
-          dwgFiles.forEach((f) => form.append('dwg_files', f));
-          form.append('sheets_json', JSON.stringify(configuredSheets));
-          form.append('active_sheet_id', activeSheetId);
-          const merged = await runUploadWithProgress('/api/plans/merge-preview', form, dwgFiles[0]);
+          const buildMergeForm = (useToken: boolean) => {
+            const form = new FormData();
+            if (useToken && previewToken) {
+              form.append('preview_token', previewToken);
+            } else {
+              dwgFiles.forEach((f) => form.append('dwg_files', f));
+            }
+            form.append('sheets_json', JSON.stringify(configuredSheets));
+            form.append('active_sheet_id', activeSheetId);
+            return form;
+          };
+
+          let merged: any;
+          try {
+            merged = await runUploadWithProgress(
+              '/api/plans/merge-preview',
+              buildMergeForm(Boolean(previewToken)),
+              previewToken ? null : dwgFiles[0] || null
+            );
+          } catch (firstErr: any) {
+            if (previewToken && /expired/i.test(firstErr?.message || '') && dwgFiles.length > 0) {
+              merged = await runUploadWithProgress('/api/plans/merge-preview', buildMergeForm(false), dwgFiles[0]);
+            } else {
+              throw firstErr;
+            }
+          }
+
+          setSheetSelectorData(null);
           setGuestDwgFiles(dwgFiles);
           setActivePlanPayload({
             plan: {
@@ -700,12 +739,14 @@ export function App() {
               summary: merged.summary,
             },
             raw: merged.raw_data,
-            fullRaw: merged.full_raw_data,
+            fullRaw: merged.full_raw_data || merged.raw_data,
             isGuest: true,
           });
           showToast(dwgFiles.length > 1 ? 'Sheets merged. Sign up to save' : 'Sheets ready. Sign up to save');
         } catch (err: any) {
-          showToast(err.message || 'Failed to merge plans');
+          const msg = err.message || 'Failed to merge plans';
+          setSheetSaveError(msg);
+          showToast(msg, 7000);
         } finally {
           setUploading(false);
           setUploadProgress(null);
@@ -716,6 +757,7 @@ export function App() {
       try {
         const targetSheet = configuredSheets[0];
         const croppedRaw = cropRawDataToSheet(sheetSelectorData.parsed?.raw_data, targetSheet);
+        setSheetSelectorData(null);
         setGuestDwgFiles(dwgFiles);
         setActivePlanPayload({
           plan: {
@@ -737,39 +779,64 @@ export function App() {
         });
         showToast(`Isolated view: ${targetSheet?.name || 'Selected Sheet'}`);
       } catch (err: any) {
-        showToast(err.message || 'Failed to open sheet view');
+        const msg = err.message || 'Failed to open sheet view';
+        setSheetSaveError(msg);
+        showToast(msg, 7000);
       }
       return;
     }
 
     setUploading(true);
     try {
-      const form = new FormData();
-      if (dwgFiles.length > 1) {
-        dwgFiles.forEach((f) => form.append('dwg_files', f));
-      } else if (dwgFiles.length === 1) {
-        form.append('dwg_file', dwgFiles[0]);
-      }
-      form.append('name', confirmedTitle);
-      if (project) form.append('project_name', project);
-      form.append('discipline', discipline);
-      form.append('sheets_json', JSON.stringify(configuredSheets));
-      form.append('active_sheet_id', activeSheetId);
+      const buildSaveForm = (useToken: boolean) => {
+        const form = new FormData();
+        if (useToken && previewToken) {
+          form.append('preview_token', previewToken);
+        } else if (dwgFiles.length > 1) {
+          dwgFiles.forEach((f) => form.append('dwg_files', f));
+        } else if (dwgFiles.length === 1) {
+          form.append('dwg_file', dwgFiles[0]);
+        }
+        form.append('name', confirmedTitle);
+        if (project) form.append('project_name', project);
+        form.append('discipline', discipline);
+        form.append('sheets_json', JSON.stringify(configuredSheets));
+        form.append('active_sheet_id', activeSheetId);
+        return form;
+      };
 
-      const data = await runUploadWithProgress('/api/plans', form, dwgFiles[0] || null);
+      let data: any;
+      try {
+        data = await runUploadWithProgress(
+          '/api/plans',
+          buildSaveForm(Boolean(previewToken)),
+          previewToken ? null : dwgFiles[0] || null
+        );
+      } catch (firstErr: any) {
+        if (previewToken && /expired/i.test(firstErr?.message || '') && dwgFiles.length > 0) {
+          data = await runUploadWithProgress('/api/plans', buildSaveForm(false), dwgFiles[0]);
+        } else {
+          throw firstErr;
+        }
+      }
+
+      setSheetSelectorData(null);
+      setSheetSaveError(null);
       setUploadDwgFiles([]);
       setUploadTitle('');
       setUploadProject('');
       setDisciplineAutoDetected(false);
       await fetchVaultPlans();
       setViewerInitialMeasure(false);
-      setActivePlanPayload(data);
+      setActivePlanPayload({ ...data, fullRaw: data.fullRaw || data.raw });
       if (data?.plan?.id) {
         window.history.pushState({ planId: data.plan.id }, '', `?planId=${data.plan.id}`);
       }
       showToast(dwgFiles.length > 1 ? 'Merged plan saved' : 'Plan saved');
     } catch (err: any) {
-      showToast(err.message || 'Failed to save plan');
+      const msg = err.message || 'Failed to save plan';
+      setSheetSaveError(msg);
+      showToast(msg, 7000);
     } finally {
       setUploading(false);
       setUploadProgress(null);
@@ -797,23 +864,27 @@ export function App() {
         valid.forEach((f) => form.append('dwg_files', f));
         const parsed = await runUploadWithProgress('/api/plans/preview-multi', form, valid[0]);
         const first = parsed.files?.[0];
+        setSheetSaveError(null);
         setSheetSelectorData({
           dwgFiles: valid,
           project: 'Guest Inspection',
           discipline: detectedDisc,
           parsed: first,
           filesData: parsed.files,
+          previewToken: parsed.preview_token,
           isGuest: true,
         });
       } else {
         const form = new FormData();
         form.append('dwg_file', valid[0]);
         const data = await runUploadWithProgress('/api/plans/preview-guest', form, valid[0]);
+        setSheetSaveError(null);
         setSheetSelectorData({
           dwgFiles: valid,
           project: 'Guest Inspection',
           discipline: detectedDisc,
           parsed: data,
+          previewToken: data.preview_token,
           isGuest: true,
         });
       }
@@ -853,7 +924,7 @@ export function App() {
       const data = await runUploadWithProgress('/api/plans', form, guestDwgFiles[0] || null);
       setGuestDwgFiles([]);
       await fetchVaultPlans();
-      setActivePlanPayload({ ...data, isGuest: false });
+      setActivePlanPayload({ ...data, fullRaw: data.fullRaw || data.raw, isGuest: false });
       showToast('Plan saved to vault');
     } catch (err: any) {
       showToast(err.message || 'Failed to save plan');
@@ -1155,8 +1226,14 @@ export function App() {
       rawData={sheetSelectorData.parsed?.raw_data}
       initialSheets={sheetSelectorData.parsed?.sheets}
       filesData={sheetSelectorData.filesData}
+      saving={uploading}
+      saveError={sheetSaveError}
+      onDismissSaveError={() => setSheetSaveError(null)}
       onConfirm={handleSheetSelectorConfirm}
-      onCancel={() => setSheetSelectorData(null)}
+      onCancel={() => {
+        setSheetSaveError(null);
+        setSheetSelectorData(null);
+      }}
     />
   ) : null;
 

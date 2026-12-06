@@ -1,10 +1,12 @@
 from datetime import datetime, timezone
 import gc
+import gzip
 import json
 from pathlib import Path
 import re
 import shutil
 import tempfile
+import time
 from typing import Any, Dict, List, Optional, Tuple
 import urllib.parse
 import uuid
@@ -45,9 +47,11 @@ from app.services.dxf_parser import (
 )
 from app.services.storage import (
     delete_object,
+    get_json_object,
     get_local_cached_path,
     get_object_bytes,
     get_storage_backend_name,
+    put_json_object,
     put_object,
 )
 from app.services.structural_ai import (
@@ -211,20 +215,26 @@ def _process_dwg_for_plan(
     pdf_filename: str = "",
     custom_sheets: Optional[List[Dict[str, Any]]] = None,
     preferred_active_sheet_id: Optional[str] = None,
+    preloaded_full_raw: Optional[Dict[str, Any]] = None,
 ) -> Dict[str, Any]:
     work_dir = TMP_WORK_DIR / f"plan_{plan.id}"
     work_dir.mkdir(parents=True, exist_ok=True)
     try:
         safe_dwg_name = Path(dwg_filename).name
-        orig_path = work_dir / safe_dwg_name
-        orig_path.write_bytes(dwg_bytes)
+        if preloaded_full_raw is not None:
+            full_raw = dict(preloaded_full_raw)
+        else:
+            orig_path = work_dir / safe_dwg_name
+            orig_path.write_bytes(dwg_bytes)
 
-        dxf_path, _ = ensure_dxf(orig_path, work_dir)
-        doc = load_ezdxf_doc(dxf_path, source_dwg=orig_path)
-        full_raw = extract_dxf_raw_entities(dxf_path, doc=doc)
+            dxf_path, _ = ensure_dxf(orig_path, work_dir)
+            doc = load_ezdxf_doc(dxf_path, source_dwg=orig_path)
+            full_raw = extract_dxf_raw_entities(dxf_path, doc=doc)
+            del doc
 
         matched_sheet = None
         reason = ""
+        dedup_full_and_cleaned = False
 
         if custom_sheets:
             sheets_to_use = custom_sheets
@@ -236,7 +246,7 @@ def _process_dwg_for_plan(
                 cleaned_raw = clean_raw_data_to_sheet(full_raw, sheet_id, custom_sheet=matched_sheet)
                 cleaned_raw["sheets"] = sheets_to_use
                 cleaned_raw["bbox_full"] = matched_sheet["bbox"]
-                full_raw = dict(cleaned_raw)
+                dedup_full_and_cleaned = True
             else:
                 # 2+ sheets selected: isolate and merge only those selected sheets side-by-side, discarding all other clutter
                 merged_subset = merge_dwg_views_to_single_plan(
@@ -249,6 +259,7 @@ def _process_dwg_for_plan(
                 sheet_id = "all"
                 reason = f"Merged {len(sheets_to_use)} selected sheet views"
                 cleaned_raw = clean_raw_data_to_sheet(full_raw, "all")
+                dedup_full_and_cleaned = True
         else:
             sheets_to_use = full_raw.get("sheets", [])
             full_raw["sheets"] = sheets_to_use
@@ -266,6 +277,8 @@ def _process_dwg_for_plan(
                 )
             sheet_id = matched_sheet["id"] if matched_sheet else None
             cleaned_raw = clean_raw_data_to_sheet(full_raw, sheet_id, custom_sheet=matched_sheet)
+            if not matched_sheet:
+                dedup_full_and_cleaned = True
 
         # Defer cleaned DXF file export until user requests /file/dxf download
         plan.cleaned_dxf_key = None
@@ -273,16 +286,14 @@ def _process_dwg_for_plan(
         prefix = f"plans/plan_{plan.id}"
         plan.dwg_filename = safe_dwg_name
         plan.dwg_key = put_object(f"{prefix}/{safe_dwg_name}", dwg_bytes)
-        plan.full_parsed_json_key = put_object(
-            f"{prefix}/full_parsed.json",
-            json.dumps(full_raw).encode("utf-8"),
-            content_type="application/json",
-        )
-        plan.parsed_json_key = put_object(
-            f"{prefix}/cleaned_parsed.json",
-            json.dumps(cleaned_raw).encode("utf-8"),
-            content_type="application/json",
-        )
+        if dedup_full_and_cleaned:
+            shared_key = put_json_object(f"{prefix}/parsed.json.gz", cleaned_raw)
+            plan.full_parsed_json_key = shared_key
+            plan.parsed_json_key = shared_key
+        else:
+            plan.full_parsed_json_key = put_json_object(f"{prefix}/full_parsed.json.gz", full_raw)
+            plan.parsed_json_key = put_json_object(f"{prefix}/cleaned_parsed.json.gz", cleaned_raw)
+        del full_raw
 
         plan.active_sheet_id = sheet_id or "all"
         plan.active_sheet_name = matched_sheet["name"] if matched_sheet else "Full Drawing View"
@@ -295,6 +306,7 @@ def _process_dwg_for_plan(
         return cleaned_raw
     finally:
         shutil.rmtree(work_dir, ignore_errors=True)
+        gc.collect()
 
 
 def _resolve_uid(user_id: Any) -> Optional[str]:
@@ -445,6 +457,97 @@ def update_auth_profile(
     }
 
 
+PREVIEW_CACHE_DIR = TMP_WORK_DIR / "preview_cache"
+PREVIEW_CACHE_TTL_SEC = 1800
+_PREVIEW_TOKEN_RE = re.compile(r"^[a-f0-9]{16,64}$")
+
+
+def _cleanup_expired_previews() -> None:
+    try:
+        if not PREVIEW_CACHE_DIR.exists():
+            return
+        now = time.time()
+        for entry in PREVIEW_CACHE_DIR.iterdir():
+            if not entry.is_dir():
+                continue
+            meta_file = entry / "meta.json"
+            try:
+                if meta_file.exists():
+                    meta = json.loads(meta_file.read_text(encoding="utf-8"))
+                    created_at = float(meta.get("created_at", 0.0))
+                    if now - created_at > PREVIEW_CACHE_TTL_SEC:
+                        shutil.rmtree(entry, ignore_errors=True)
+                elif now - entry.stat().st_mtime > PREVIEW_CACHE_TTL_SEC:
+                    shutil.rmtree(entry, ignore_errors=True)
+            except Exception:
+                pass
+    except Exception:
+        pass
+
+
+def _save_preview_cache(items: List[Tuple[Path, str, Dict[str, Any]]]) -> str:
+    """Persists original CAD file(s) and gzipped parsed JSON for fast Save without re-parsing."""
+    _cleanup_expired_previews()
+    token = uuid.uuid4().hex
+    cache_dir = PREVIEW_CACHE_DIR / token
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    files_meta: List[Dict[str, str]] = []
+    for idx, (orig_path, filename, parsed_data) in enumerate(items):
+        ext = Path(filename).suffix.lower() or orig_path.suffix.lower() or ".dwg"
+        orig_rel = f"file_{idx}{ext}"
+        parsed_rel = f"file_{idx}_parsed.json.gz"
+        shutil.copy2(orig_path, cache_dir / orig_rel)
+        raw_bytes = json.dumps(parsed_data, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+        (cache_dir / parsed_rel).write_bytes(gzip.compress(raw_bytes, compresslevel=5))
+        files_meta.append({
+            "file_id": f"file_{idx}",
+            "filename": filename,
+            "orig_rel": orig_rel,
+            "parsed_rel": parsed_rel,
+        })
+    (cache_dir / "meta.json").write_text(
+        json.dumps({"created_at": time.time(), "files": files_meta}),
+        encoding="utf-8",
+    )
+    return token
+
+
+def _load_preview_cache(token: Optional[str]) -> Optional[List[Dict[str, Any]]]:
+    if not token or not _PREVIEW_TOKEN_RE.match(token.strip()):
+        return None
+    cache_dir = PREVIEW_CACHE_DIR / token.strip()
+    meta_file = cache_dir / "meta.json"
+    if not meta_file.exists():
+        return None
+    try:
+        meta = json.loads(meta_file.read_text(encoding="utf-8"))
+        if time.time() - float(meta.get("created_at", 0.0)) > PREVIEW_CACHE_TTL_SEC:
+            shutil.rmtree(cache_dir, ignore_errors=True)
+            return None
+        resolved: List[Dict[str, Any]] = []
+        for f in meta.get("files", []):
+            orig_path = cache_dir / str(f.get("orig_rel", ""))
+            parsed_path = cache_dir / str(f.get("parsed_rel", ""))
+            if not (orig_path.exists() and parsed_path.exists()):
+                return None
+            resolved.append({
+                "file_id": f["file_id"],
+                "filename": f["filename"],
+                "orig_path": orig_path,
+                "parsed_path": parsed_path,
+            })
+        return resolved or None
+    except Exception:
+        return None
+
+
+def _read_gz_json(path: Path) -> Dict[str, Any]:
+    data = path.read_bytes()
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    return json.loads(data.decode("utf-8"))
+
+
 def _make_temp_work_dir(prefix: str) -> Path:
     candidate = Path(TMP_WORK_DIR) / f"{prefix}_{uuid.uuid4().hex[:12]}"
     try:
@@ -484,10 +587,21 @@ def _parse_cad_path(in_path: Path, work_dir: Path) -> Dict[str, Any]:
     return cleaned_raw
 
 
-def _preview_multi_sync(file_items: List[Tuple[Path, str, Path]]) -> List[Dict[str, Any]]:
+def _preview_single_sync(in_path: Path, work_dir: Path, safe_name: str) -> Tuple[Dict[str, Any], Optional[str]]:
+    cleaned_raw = _parse_cad_path(in_path, work_dir)
+    try:
+        token: Optional[str] = _save_preview_cache([(in_path, safe_name, cleaned_raw)])
+    except Exception:
+        token = None
+    return cleaned_raw, token
+
+
+def _preview_multi_sync(file_items: List[Tuple[Path, str, Path]]) -> Tuple[List[Dict[str, Any]], Optional[str]]:
     out_files = []
+    cache_items: List[Tuple[Path, str, Dict[str, Any]]] = []
     for idx, (in_path, f_name, sub_dir) in enumerate(file_items):
         cleaned_raw = _parse_cad_path(in_path, sub_dir)
+        cache_items.append((in_path, f_name, cleaned_raw))
         summary = _build_summary(cleaned_raw)
         file_id = f"file_{idx}"
         out_files.append({
@@ -510,23 +624,40 @@ def _preview_multi_sync(file_items: List[Tuple[Path, str, Path]]) -> List[Dict[s
             "unit_name": cleaned_raw.get("unit_name", "m"),
             "scale_to_m": cleaned_raw.get("scale_to_m", 1.0),
         })
-    return out_files
+    try:
+        token: Optional[str] = _save_preview_cache(cache_items)
+    except Exception:
+        token = None
+    return out_files, token
 
 
 def _merge_preview_sync(
     file_items: List[Tuple[Path, str, Path]],
     selected_sheets: List[Dict[str, Any]],
+    cached_items: Optional[List[Dict[str, Any]]] = None,
 ) -> Dict[str, Any]:
     files_data: Dict[str, Dict[str, Any]] = {}
-    for idx, (in_path, f_name, sub_dir) in enumerate(file_items):
-        cleaned_raw = _parse_cad_path(in_path, sub_dir)
-        file_id = f"file_{idx}"
-        files_data[file_id] = {
-            "file_id": file_id,
-            "filename": f_name,
-            "raw_data": cleaned_raw,
-        }
-        files_data[f_name] = files_data[file_id]
+    if cached_items is not None:
+        for item in cached_items:
+            cleaned_raw = _read_gz_json(item["parsed_path"])
+            file_id = item["file_id"]
+            f_name = item["filename"]
+            files_data[file_id] = {
+                "file_id": file_id,
+                "filename": f_name,
+                "raw_data": cleaned_raw,
+            }
+            files_data[f_name] = files_data[file_id]
+    else:
+        for idx, (in_path, f_name, sub_dir) in enumerate(file_items):
+            cleaned_raw = _parse_cad_path(in_path, sub_dir)
+            file_id = f"file_{idx}"
+            files_data[file_id] = {
+                "file_id": file_id,
+                "filename": f_name,
+                "raw_data": cleaned_raw,
+            }
+            files_data[f_name] = files_data[file_id]
 
     merged_full = merge_dwg_views_to_single_plan(selected_sheets, files_data)
     merged_sheets = merged_full.get("sheets", [])
@@ -536,7 +667,7 @@ def _merge_preview_sync(
     return {
         "name": "Merged CAD Plan",
         "raw_data": cleaned_raw,
-        "full_raw_data": merged_full,
+        "full_raw_data": merged_full if target_sheet_id != "all" else None,
         "summary": summary,
         "sheets": merged_sheets,
         "active_sheet_id": target_sheet_id,
@@ -562,11 +693,12 @@ async def preview_guest_cad(
         written = await _save_upload_to_path(dwg_file, in_path)
         if written == 0:
             raise HTTPException(status_code=400, detail="Uploaded CAD file is empty")
-        cleaned_raw = await run_in_threadpool(_parse_cad_path, in_path, temp_dir)
+        cleaned_raw, preview_token = await run_in_threadpool(_preview_single_sync, in_path, temp_dir, safe_name)
         summary = _build_summary(cleaned_raw)
         return {
             "name": Path(safe_name).stem.replace("_", " ").strip(),
             "dwg_filename": safe_name,
+            "preview_token": preview_token,
             "raw_data": cleaned_raw,
             "summary": summary,
             "sheets": cleaned_raw.get("sheets", []),
@@ -610,8 +742,8 @@ async def preview_multi_cad(
                 raise HTTPException(status_code=400, detail=f"Uploaded CAD file '{safe_name}' is empty")
             file_items.append((in_path, safe_name, sub_dir))
 
-        out_files = await run_in_threadpool(_preview_multi_sync, file_items)
-        return {"files": out_files}
+        out_files, preview_token = await run_in_threadpool(_preview_multi_sync, file_items)
+        return {"files": out_files, "preview_token": preview_token}
     except HTTPException:
         raise
     except Exception as exc:
@@ -626,17 +758,25 @@ async def preview_multi_cad(
 
 @router.post("/plans/merge-preview")
 async def merge_preview_cad(
-    dwg_files: List[UploadFile] = File(...),
+    dwg_files: Optional[List[UploadFile]] = File(None),
     sheets_json: str = Form(...),
     active_sheet_id: Optional[str] = Form(None),
+    preview_token: Optional[str] = Form(None),
 ):
+    cached_items = _load_preview_cache(preview_token) if preview_token else None
     valid_files = []
-    for f in dwg_files:
-        safe_name = _safe_cad_filename(f.filename)
-        if safe_name and Path(safe_name).suffix.lower() in (".dwg", ".dxf"):
-            valid_files.append((f, safe_name))
-    if not valid_files:
-        raise HTTPException(status_code=400, detail="At least one .dwg or .dxf file is required")
+    if cached_items is None:
+        for f in (dwg_files or []):
+            safe_name = _safe_cad_filename(f.filename)
+            if safe_name and Path(safe_name).suffix.lower() in (".dwg", ".dxf"):
+                valid_files.append((f, safe_name))
+        if not valid_files:
+            detail = (
+                "Preview session expired — please re-upload the CAD files"
+                if preview_token
+                else "At least one .dwg or .dxf file is required"
+            )
+            raise HTTPException(status_code=400, detail=detail)
 
     try:
         selected_sheets = json.loads(sheets_json)
@@ -646,16 +786,17 @@ async def merge_preview_cad(
     temp_dir = _make_temp_work_dir("merge_preview")
     try:
         file_items: List[Tuple[Path, str, Path]] = []
-        for idx, (f, safe_name) in enumerate(valid_files):
-            sub_dir = temp_dir / f"file_{idx}"
-            ext = Path(safe_name).suffix.lower()
-            in_path = sub_dir / f"input{ext}"
-            written = await _save_upload_to_path(f, in_path)
-            if written == 0:
-                raise HTTPException(status_code=400, detail=f"Uploaded CAD file '{safe_name}' is empty")
-            file_items.append((in_path, safe_name, sub_dir))
+        if cached_items is None:
+            for idx, (f, safe_name) in enumerate(valid_files):
+                sub_dir = temp_dir / f"file_{idx}"
+                ext = Path(safe_name).suffix.lower()
+                in_path = sub_dir / f"input{ext}"
+                written = await _save_upload_to_path(f, in_path)
+                if written == 0:
+                    raise HTTPException(status_code=400, detail=f"Uploaded CAD file '{safe_name}' is empty")
+                file_items.append((in_path, safe_name, sub_dir))
 
-        return await run_in_threadpool(_merge_preview_sync, file_items, selected_sheets)
+        return await run_in_threadpool(_merge_preview_sync, file_items, selected_sheets, cached_items)
     except HTTPException:
         raise
     except Exception as exc:
@@ -694,6 +835,89 @@ def list_plans(
     }
 
 
+def _create_merged_plan_sync(
+    plan: Plan,
+    source_items: List[Tuple[str, bytes, Optional[Dict[str, Any]]]],
+    sheets_json: Optional[str],
+) -> Dict[str, Any]:
+    prefix = f"plans/plan_{plan.id}"
+    temp_dir = Path(TMP_WORK_DIR) / f"plan_{plan.id}_merge_{uuid.uuid4().hex[:8]}"
+    temp_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        files_data: Dict[str, Dict[str, Any]] = {}
+        for idx, (f_name, f_bytes, preloaded_raw) in enumerate(source_items):
+            if preloaded_raw is not None:
+                cleaned_entities = preloaded_raw
+            else:
+                f_path = temp_dir / f_name
+                f_path.write_bytes(f_bytes)
+                dxf_path, _ = ensure_dxf(f_path, temp_dir)
+                doc = load_ezdxf_doc(dxf_path, source_dwg=f_path)
+                raw_entities = extract_dxf_raw_entities(dxf_path, doc=doc)
+                del doc
+                cleaned_entities = clean_raw_data_to_sheet(raw_entities, None)
+            file_id = f"file_{idx}"
+            files_data[file_id] = {
+                "file_id": file_id,
+                "filename": f_name,
+                "raw_data": cleaned_entities,
+                "bytes": f_bytes,
+            }
+            files_data[f_name] = files_data[file_id]
+
+        custom_sheets_parsed: List[Dict[str, Any]] = []
+        if sheets_json and sheets_json.strip():
+            try:
+                custom_sheets_parsed = json.loads(sheets_json)
+            except Exception:
+                pass
+        if not custom_sheets_parsed:
+            for f_id, f_data in files_data.items():
+                if not f_id.startswith("file_"):
+                    continue
+                for s in f_data["raw_data"].get("sheets", []):
+                    custom_sheets_parsed.append({
+                        **s,
+                        "source_file": f_data["filename"],
+                        "file_id": f_id,
+                    })
+
+        merged_full_raw = merge_dwg_views_to_single_plan(custom_sheets_parsed, files_data)
+        merged_sheets = merged_full_raw.get("sheets", [])
+        target_sheet_id = merged_sheets[0]["id"] if len(merged_sheets) == 1 else "all"
+        cleaned_raw = clean_raw_data_to_sheet(merged_full_raw, target_sheet_id)
+
+        primary_name = source_items[0][0]
+        plan.dwg_filename = f"{len(source_items)} DWG Files ({primary_name} + {len(source_items)-1} others)"
+        plan.dwg_key = put_object(f"{prefix}/{primary_name}", files_data["file_0"]["bytes"])
+        for f_id, f_data in files_data.items():
+            if f_id.startswith("file_"):
+                put_object(f"{prefix}/sources/{f_data['filename']}", f_data["bytes"])
+
+        if target_sheet_id == "all":
+            shared_key = put_json_object(f"{prefix}/parsed.json.gz", cleaned_raw)
+            plan.full_parsed_json_key = shared_key
+            plan.parsed_json_key = shared_key
+        else:
+            plan.full_parsed_json_key = put_json_object(f"{prefix}/full_parsed.json.gz", merged_full_raw)
+            plan.parsed_json_key = put_json_object(f"{prefix}/cleaned_parsed.json.gz", cleaned_raw)
+
+        del merged_full_raw
+        active_sheet = cleaned_raw.get("active_sheet")
+        plan.active_sheet_id = active_sheet["id"] if active_sheet else "all"
+        plan.active_sheet_name = active_sheet["name"] if active_sheet else f"Merged ({len(merged_sheets)} Views)"
+        plan.match_reason = f"Merged {len(merged_sheets)} views from {len(source_items)} DWG files"
+        plan.sheets_json = json.dumps(merged_sheets)
+        plan.unit_name = "m"
+        plan.scale_to_m = 1.0
+        plan.summary_json = json.dumps(_build_summary(cleaned_raw))
+        plan.storage_backend = get_storage_backend_name()
+        return cleaned_raw
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+        gc.collect()
+
+
 @router.post("/plans")
 async def create_plan(
     dwg_files: Optional[List[UploadFile]] = File(None),
@@ -704,6 +928,7 @@ async def create_plan(
     discipline: Optional[str] = Form(None),
     sheets_json: Optional[str] = Form(None),
     active_sheet_id: Optional[str] = Form(None),
+    preview_token: Optional[str] = Form(None),
     session: Session = Depends(get_session),
     user_id: Optional[str] = Depends(get_current_user_id),
 ):
@@ -714,7 +939,14 @@ async def create_plan(
     if dwg_file and dwg_file.filename and dwg_file not in collected_dwgs:
         collected_dwgs.append(dwg_file)
 
-    if not collected_dwgs and not pdf_file:
+    cached_files = _load_preview_cache(preview_token) if preview_token else None
+    if preview_token and cached_files is None and not collected_dwgs and not pdf_file:
+        raise HTTPException(
+            status_code=400,
+            detail="Preview session expired — please retry saving or re-upload the drawing",
+        )
+
+    if not collected_dwgs and not cached_files and not pdf_file:
         raise HTTPException(status_code=400, detail="Please upload a DWG/DXF file, a PDF file, or both.")
 
     dwg_name = ""
@@ -735,6 +967,8 @@ async def create_plan(
             )
     if collected_dwgs:
         dwg_name = Path(collected_dwgs[0].filename).name
+    elif cached_files:
+        dwg_name = Path(cached_files[0]["filename"]).name
 
     pdf_bytes: Optional[bytes] = None
     pdf_name = ""
@@ -787,99 +1021,68 @@ async def create_plan(
             plan.pdf_filename = pdf_name
             plan.pdf_key = put_object(f"{prefix}/{pdf_name}", pdf_bytes, content_type="application/pdf")
 
-        if len(collected_dwgs) > 1:
-            temp_dir = Path(TMP_WORK_DIR) / f"plan_{plan.id}_merge_{datetime.now(timezone.utc).timestamp()}"
-            temp_dir.mkdir(parents=True, exist_ok=True)
-            try:
-                files_data = {}
-                for idx, f in enumerate(collected_dwgs):
-                    f_bytes = await f.read()
-                    f_name = Path(f.filename).name
-                    f_path = temp_dir / f_name
-                    f_path.write_bytes(f_bytes)
-                    dxf_path, _ = ensure_dxf(f_path, temp_dir)
-                    doc = load_ezdxf_doc(dxf_path, source_dwg=f_path)
-                    raw_entities = extract_dxf_raw_entities(dxf_path, doc=doc)
-                    cleaned_entities = clean_raw_data_to_sheet(raw_entities, None)
-                    file_id = f"file_{idx}"
-                    files_data[file_id] = {
-                        "file_id": file_id,
-                        "filename": f_name,
-                        "raw_data": cleaned_entities,
-                        "bytes": f_bytes,
-                    }
-                    files_data[f_name] = files_data[file_id]
-
-                custom_sheets_parsed = []
+        if cached_files and not is_raster_upload:
+            if len(cached_files) > 1:
+                source_items = [
+                    (
+                        Path(c["filename"]).name,
+                        Path(c["orig_path"]).read_bytes(),
+                        _read_gz_json(c["parsed_path"]),
+                    )
+                    for c in cached_files
+                ]
+                cleaned_raw = await run_in_threadpool(
+                    _create_merged_plan_sync,
+                    plan,
+                    source_items,
+                    sheets_json,
+                )
+            else:
+                c0 = cached_files[0]
+                custom_sheets_parsed = None
                 if sheets_json and sheets_json.strip():
                     try:
                         custom_sheets_parsed = json.loads(sheets_json)
                     except Exception:
                         pass
-                if not custom_sheets_parsed:
-                    for f_id, f_data in files_data.items():
-                        if not f_id.startswith("file_"):
-                            continue
-                        for s in f_data["raw_data"].get("sheets", []):
-                            custom_sheets_parsed.append({
-                                **s,
-                                "source_file": f_data["filename"],
-                                "file_id": f_id,
-                            })
-
-                merged_full_raw = merge_dwg_views_to_single_plan(custom_sheets_parsed, files_data)
-                merged_sheets = merged_full_raw.get("sheets", [])
-                target_sheet_id = merged_sheets[0]["id"] if len(merged_sheets) == 1 else "all"
-                cleaned_raw = clean_raw_data_to_sheet(merged_full_raw, target_sheet_id)
-
-                primary_name = collected_dwgs[0].filename
-                plan.dwg_filename = f"{len(collected_dwgs)} DWG Files ({primary_name} + {len(collected_dwgs)-1} others)"
-                plan.dwg_key = put_object(f"{prefix}/{primary_name}", files_data["file_0"]["bytes"])
-                for f_id, f_data in files_data.items():
-                    if f_id.startswith("file_"):
-                        put_object(f"{prefix}/sources/{f_data['filename']}", f_data["bytes"])
-
-                plan.full_parsed_json_key = put_object(
-                    f"{prefix}/full_parsed.json",
-                    json.dumps(merged_full_raw).encode("utf-8"),
-                    content_type="application/json",
+                preloaded_raw = await run_in_threadpool(_read_gz_json, c0["parsed_path"])
+                orig_bytes = Path(c0["orig_path"]).read_bytes()
+                cleaned_raw = await run_in_threadpool(
+                    _process_dwg_for_plan,
+                    plan=plan,
+                    dwg_bytes=orig_bytes,
+                    dwg_filename=Path(c0["filename"]).name,
+                    pdf_bytes=pdf_bytes,
+                    pdf_filename=pdf_name,
+                    custom_sheets=custom_sheets_parsed,
+                    preferred_active_sheet_id=active_sheet_id,
+                    preloaded_full_raw=preloaded_raw,
                 )
-                plan.parsed_json_key = put_object(
-                    f"{prefix}/cleaned_parsed.json",
-                    json.dumps(cleaned_raw).encode("utf-8"),
-                    content_type="application/json",
-                )
-                active_sheet = cleaned_raw.get("active_sheet")
-                plan.active_sheet_id = active_sheet["id"] if active_sheet else "all"
-                plan.active_sheet_name = active_sheet["name"] if active_sheet else f"Merged ({len(merged_sheets)} Views)"
-                plan.match_reason = f"Merged {len(merged_sheets)} views from {len(collected_dwgs)} DWG files"
-                plan.sheets_json = json.dumps(merged_sheets)
-                plan.unit_name = "m"
-                plan.scale_to_m = 1.0
-                plan.summary_json = json.dumps(_build_summary(cleaned_raw))
-                plan.storage_backend = get_storage_backend_name()
-            finally:
-                shutil.rmtree(temp_dir, ignore_errors=True)
+                if not (name or "").strip() and plan.active_sheet_name and plan.active_sheet_name != "Full Drawing View":
+                    plan.name = plan.active_sheet_name
+        elif len(collected_dwgs) > 1:
+            source_items = []
+            for f in collected_dwgs:
+                source_items.append((Path(f.filename).name, await f.read(), None))
+            cleaned_raw = await run_in_threadpool(
+                _create_merged_plan_sync,
+                plan,
+                source_items,
+                sheets_json,
+            )
         elif len(collected_dwgs) == 1 and is_raster_upload:
             raster_f = collected_dwgs[0]
             raster_bytes = await raster_f.read()
             raster_name = Path(raster_f.filename).name
             plan.dwg_filename = raster_name
-            full_raw, cleaned_raw = ingest_raster_blueprint(
+            full_raw, cleaned_raw = await run_in_threadpool(
+                ingest_raster_blueprint,
                 file_bytes=raster_bytes,
                 filename=raster_name,
                 plan_id=plan.id,
             )
-            plan.full_parsed_json_key = put_object(
-                f"{prefix}/full_parsed.json",
-                json.dumps(full_raw).encode("utf-8"),
-                content_type="application/json",
-            )
-            plan.parsed_json_key = put_object(
-                f"{prefix}/cleaned_parsed.json",
-                json.dumps(cleaned_raw).encode("utf-8"),
-                content_type="application/json",
-            )
+            plan.full_parsed_json_key = put_json_object(f"{prefix}/full_parsed.json.gz", full_raw)
+            plan.parsed_json_key = put_json_object(f"{prefix}/cleaned_parsed.json.gz", cleaned_raw)
             active_sheet = cleaned_raw.get("active_sheet")
             plan.sheets_json = json.dumps(full_raw.get("sheets", []))
             plan.active_sheet_id = active_sheet["id"] if active_sheet else "page_1"
@@ -906,7 +1109,8 @@ async def create_plan(
                 except Exception:
                     pass
 
-            cleaned_raw = _process_dwg_for_plan(
+            cleaned_raw = await run_in_threadpool(
+                _process_dwg_for_plan,
                 plan=plan,
                 dwg_bytes=dwg_bytes,
                 dwg_filename=dwg_name,
@@ -934,22 +1138,24 @@ def _load_plan_payload(plan: Plan, preloaded_raw: Optional[Dict[str, Any]] = Non
     raw_data = preloaded_raw
     if raw_data is None and plan.parsed_json_key:
         try:
-            raw_data = json.loads(get_object_bytes(plan.parsed_json_key).decode("utf-8"))
+            raw_data = get_json_object(plan.parsed_json_key)
         except Exception:
             raw_data = None
     full_raw_data = None
-    if plan.full_parsed_json_key:
-        if plan.full_parsed_json_key == plan.parsed_json_key and raw_data is not None:
-            full_raw_data = raw_data
-        else:
-            try:
-                full_raw_data = json.loads(get_object_bytes(plan.full_parsed_json_key).decode("utf-8"))
-            except Exception:
-                full_raw_data = None
+    if plan.full_parsed_json_key and plan.full_parsed_json_key != plan.parsed_json_key:
+        try:
+            full_raw_data = get_json_object(plan.full_parsed_json_key)
+        except Exception:
+            full_raw_data = None
+    elif plan.full_parsed_json_key and raw_data is None:
+        try:
+            full_raw_data = get_json_object(plan.full_parsed_json_key)
+        except Exception:
+            full_raw_data = None
     return {
         "plan": _serialize_plan(plan),
         "raw": raw_data,
-        "fullRaw": full_raw_data or raw_data,
+        "fullRaw": full_raw_data,
     }
 
 
@@ -1039,7 +1245,7 @@ async def attach_or_replace_pdf(
     cleaned_raw = None
     if plan.full_parsed_json_key:
         try:
-            full_raw = json.loads(get_object_bytes(plan.full_parsed_json_key).decode("utf-8"))
+            full_raw = get_json_object(plan.full_parsed_json_key)
             matched_sheet, reason = match_sheet_for_pdf(
                 sheets=full_raw.get("sheets", []),
                 raw_texts=full_raw.get("texts", []),
@@ -1048,11 +1254,7 @@ async def attach_or_replace_pdf(
             )
             sheet_id = matched_sheet["id"] if matched_sheet else plan.active_sheet_id
             cleaned_raw = clean_raw_data_to_sheet(full_raw, sheet_id, override_scale_to_m=plan.scale_to_m)
-            plan.parsed_json_key = put_object(
-                f"{prefix}/cleaned_parsed.json",
-                json.dumps(cleaned_raw).encode("utf-8"),
-                content_type="application/json",
-            )
+            plan.parsed_json_key = put_json_object(f"{prefix}/cleaned_parsed.json.gz", cleaned_raw)
             if matched_sheet:
                 plan.active_sheet_id = matched_sheet["id"]
                 plan.active_sheet_name = matched_sheet["name"]
@@ -1092,7 +1294,8 @@ async def attach_or_replace_dwg(
             pdf_bytes = None
 
     try:
-        cleaned_raw = _process_dwg_for_plan(
+        cleaned_raw = await run_in_threadpool(
+            _process_dwg_for_plan,
             plan=plan,
             dwg_bytes=dwg_bytes,
             dwg_filename=dwg_name,
@@ -1120,7 +1323,7 @@ def generate_associated_pdf_from_dwg(
     if not plan.parsed_json_key:
         raise HTTPException(status_code=404, detail="Plan DWG data not found")
 
-    cleaned_raw = json.loads(get_object_bytes(plan.parsed_json_key).decode("utf-8"))
+    cleaned_raw = get_json_object(plan.parsed_json_key)
     pdf_bytes = render_sheet_to_pdf_bytes(cleaned_raw, plan.active_sheet_name or plan.name)
     safe_stem = "".join(c if c.isalnum() or c in " -_" else "_" for c in (plan.active_sheet_name or plan.name)).strip()
     pdf_name = f"{safe_stem or 'Plan_View'}.pdf"
@@ -1160,7 +1363,7 @@ def update_plan_view_or_units(
 
     cleaned_raw = None
     if (req.sheets is not None or req.active_sheet_id is not None or req.scale_to_m is not None) and plan.full_parsed_json_key:
-        full_raw = json.loads(get_object_bytes(plan.full_parsed_json_key).decode("utf-8"))
+        full_raw = get_json_object(plan.full_parsed_json_key)
         if full_raw.get("source_kind") == "raster":
             if req.sheets is not None:
                 full_raw["sheets"] = req.sheets
@@ -1174,18 +1377,10 @@ def update_plan_view_or_units(
                 full_raw["scale_to_m"] = calibrated_scale
                 full_raw["is_calibrated"] = True
             prefix = f"plans/plan_{plan.id}"
-            plan.full_parsed_json_key = put_object(
-                f"{prefix}/full_parsed.json",
-                json.dumps(full_raw).encode("utf-8"),
-                content_type="application/json",
-            )
+            plan.full_parsed_json_key = put_json_object(f"{prefix}/full_parsed.json.gz", full_raw)
             plan.sheets_json = json.dumps(full_raw.get("sheets", []))
             cleaned_raw = build_raster_sheet_payload(full_raw, sheet_id=target_sheet_id)
-            plan.parsed_json_key = put_object(
-                f"{prefix}/cleaned_parsed.json",
-                json.dumps(cleaned_raw).encode("utf-8"),
-                content_type="application/json",
-            )
+            plan.parsed_json_key = put_json_object(f"{prefix}/cleaned_parsed.json.gz", cleaned_raw)
             active_sheet = cleaned_raw.get("active_sheet")
             plan.active_sheet_id = active_sheet["id"] if active_sheet else plan.active_sheet_id
             plan.active_sheet_name = active_sheet["name"] if active_sheet else plan.active_sheet_name
@@ -1207,11 +1402,7 @@ def update_plan_view_or_units(
             if req.sheets is not None:
                 full_raw["sheets"] = req.sheets
                 prefix = f"plans/plan_{plan.id}"
-                plan.full_parsed_json_key = put_object(
-                    f"{prefix}/full_parsed.json",
-                    json.dumps(full_raw).encode("utf-8"),
-                    content_type="application/json",
-                )
+                plan.full_parsed_json_key = put_json_object(f"{prefix}/full_parsed.json.gz", full_raw)
 
             target_sheet_id = req.active_sheet_id if req.active_sheet_id is not None else plan.active_sheet_id
             target_scale = req.scale_to_m if req.scale_to_m is not None else plan.scale_to_m
@@ -1222,11 +1413,7 @@ def update_plan_view_or_units(
                 override_scale_to_m=target_scale,
             )
             prefix = f"plans/plan_{plan.id}"
-            plan.parsed_json_key = put_object(
-                f"{prefix}/cleaned_parsed.json",
-                json.dumps(cleaned_raw).encode("utf-8"),
-                content_type="application/json",
-            )
+            plan.parsed_json_key = put_json_object(f"{prefix}/cleaned_parsed.json.gz", cleaned_raw)
             active_sheet = cleaned_raw.get("active_sheet")
             plan.active_sheet_id = active_sheet["id"] if active_sheet else "all"
             plan.active_sheet_name = active_sheet["name"] if active_sheet else "Full Uncropped Modelspace"

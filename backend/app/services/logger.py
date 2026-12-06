@@ -329,6 +329,9 @@ def _setup_logging() -> None:
     sink_handler.setFormatter(_json_formatter)
     root_logger.addHandler(sink_handler)
 
+    # Prevent ezdxf.virtual_entities() from emitting thousands of ACDB_BLOCKREPRESENTATION_DATA warnings per DWG
+    logging.getLogger("ezdxf").setLevel(logging.ERROR)
+
 
 _frontend_file_logger = logging.getLogger("planvault.frontend_jsonl")
 _frontend_file_logger.propagate = False

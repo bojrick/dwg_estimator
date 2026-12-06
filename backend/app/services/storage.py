@@ -1,14 +1,22 @@
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
+import gzip
 import hashlib
 import hmac
+import json
+import logging
 import os
 from pathlib import Path
-from typing import Optional
+import time
+from typing import Any, Optional
 import urllib.parse
 import urllib.request
 from dotenv import load_dotenv
 
 from app.database import CLOUD_FALLBACK_DIR
+
+_storage_logger = logging.getLogger("planvault.storage")
+_R2_EXECUTOR = ThreadPoolExecutor(max_workers=2, thread_name_prefix="r2-sync")
 
 # Load environment variables from backend/.env or root .env
 load_dotenv(Path(__file__).resolve().parent.parent.parent / ".env")
@@ -116,13 +124,56 @@ def _s3_request(method: str, key: str, data: Optional[bytes] = None, content_typ
         return resp.read()
 
 
-def put_object(key: str, data: bytes, content_type: str = "application/octet-stream") -> str:
+def _upload_r2_with_retry(key: str, data: bytes, content_type: str) -> None:
+    """Mirrors an object to Cloudflare R2 in the background with one retry."""
+    last_exc: Optional[Exception] = None
+    for attempt in range(2):
+        try:
+            _s3_request("PUT", key, data=data, content_type=content_type)
+            return
+        except Exception as exc:
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(1.0)
+    _storage_logger.warning(
+        "Background R2 upload failed for %s: %s",
+        key,
+        last_exc,
+        extra={"category": "storage", "storage_key": key},
+    )
+
+
+def put_object(
+    key: str,
+    data: bytes,
+    content_type: str = "application/octet-stream",
+    sync_r2: bool = False,
+) -> str:
     local_path = _safe_local_path(key)
     local_path.parent.mkdir(parents=True, exist_ok=True)
     local_path.write_bytes(data)
     if is_r2_configured():
-        _s3_request("PUT", key, data=data, content_type=content_type)
+        if sync_r2 or os.getenv("PYTEST_CURRENT_TEST"):
+            _s3_request("PUT", key, data=data, content_type=content_type)
+        else:
+            _R2_EXECUTOR.submit(_upload_r2_with_retry, key, data, content_type)
     return key
+
+
+def put_json_object(key: str, payload: Any, sync_r2: bool = False) -> str:
+    """Serializes payload as compact gzipped JSON (.json.gz) and stores locally + R2."""
+    gz_key = key if key.endswith(".gz") else f"{key}.gz"
+    raw_bytes = json.dumps(payload, separators=(",", ":"), ensure_ascii=False).encode("utf-8")
+    gz_bytes = gzip.compress(raw_bytes, compresslevel=5)
+    return put_object(gz_key, gz_bytes, content_type="application/gzip", sync_r2=sync_r2)
+
+
+def get_json_object(key: str) -> Any:
+    """Reads JSON from storage, transparently decompressing gzipped .json.gz or legacy .json."""
+    data = get_object_bytes(key)
+    if data[:2] == b"\x1f\x8b":
+        data = gzip.decompress(data)
+    return json.loads(data.decode("utf-8"))
 
 
 def get_object_bytes(key: str) -> bytes:

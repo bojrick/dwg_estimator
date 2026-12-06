@@ -23,8 +23,8 @@ ExecStart=/opt/dwg_estimator/backend/.venv/bin/gunicorn \
     --bind 127.0.0.1:8000 \
     --timeout 300 \
     --graceful-timeout 30 \
-    --max-requests 300 \
-    --max-requests-jitter 50 \
+    --max-requests 100 \
+    --max-requests-jitter 25 \
     --access-logfile - \
     --error-logfile - \
     app.main:app
@@ -44,6 +44,8 @@ ReadWritePaths=/opt/dwg_estimator/storage
 
 # Resource limits (prevent runaway CAD parsing memory leak)
 LimitNOFILE=65535
+MemoryHigh=2000M
+MemoryMax=2800M
 
 [Install]
 WantedBy=multi-user.target

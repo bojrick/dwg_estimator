@@ -15,6 +15,7 @@ import {
   CheckSquare,
   Wand2,
   RefreshCw,
+  AlertTriangle,
 } from 'lucide-react';
 import { authFetch } from '../auth';
 import { logWarn } from '../utils/logger';
@@ -62,6 +63,9 @@ interface SheetSelectorModalProps {
     activeSheetId: string;
   }) => void;
   onCancel: () => void;
+  saving?: boolean;
+  saveError?: string | null;
+  onDismissSaveError?: () => void;
 }
 
 export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
@@ -72,6 +76,9 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
   filesData,
   onConfirm,
   onCancel,
+  saving = false,
+  saveError = null,
+  onDismissSaveError,
 }) => {
   const hasMultipleFiles = Boolean(filesData && filesData.length > 1);
 
@@ -209,6 +216,7 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
   const [sheetSnapshots, setSheetSnapshots] = useState<Record<string, string>>({});
   const [aiCleaning, setAiCleaning] = useState<boolean>(false);
   const [aiStatusMsg, setAiStatusMsg] = useState<string | null>(null);
+  const [aiStatusTone, setAiStatusTone] = useState<'neutral' | 'error'>('neutral');
 
   // Offscreen CAD bitmap cache & rAF refs for 60fps pan/zoom on huge drawings
   const cadCacheRef = useRef<HTMLCanvasElement | null>(null);
@@ -1053,7 +1061,8 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
   const handleAiCleanSheets = async () => {
     if (aiCleaning || visibleSheetsInFile.length === 0) return;
     setAiCleaning(true);
-    setAiStatusMsg('Analyzing sheets with DeepInfra...');
+    setAiStatusTone('neutral');
+    setAiStatusMsg('Analyzing sheets with DeepSeek-V3...');
     try {
       const payloadSheets = visibleSheetsInFile.map((s) => ({
         id: s.id,
@@ -1118,8 +1127,10 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
       }
 
       if (data.source === 'cache') {
+        setAiStatusTone('neutral');
         setAiStatusMsg(`Cached · ${finalVisibleKept.length}/${visibleSheetsInFile.length} sheets kept`);
       } else if (data.source === 'ai') {
+        setAiStatusTone('neutral');
         const rawModel = String(data.usage?.model || 'DeepInfra');
         const shortModel = rawModel.includes('/') ? rawModel.split('/').pop() : rawModel;
         const cost = Number(data.usage?.estimated_cost_usd || 0).toFixed(4);
@@ -1127,9 +1138,15 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
           `${shortModel} · ${finalVisibleKept.length}/${visibleSheetsInFile.length} sheets · $${cost}`
         );
       } else {
-        setAiStatusMsg('AI unavailable — kept deterministic sheets');
+        setAiStatusTone('error');
+        setAiStatusMsg(
+          data.error_reason
+            ? `AI unavailable: ${data.error_reason}`
+            : 'AI unavailable — kept deterministic sheets'
+        );
       }
     } catch (err: any) {
+      setAiStatusTone('error');
       setAiStatusMsg(err?.message || 'AI unavailable — kept deterministic sheets');
     } finally {
       setAiCleaning(false);
@@ -1199,22 +1216,44 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
           <div className="flex items-center gap-2 shrink-0">
             <button
               onClick={onCancel}
-              className="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg bg-zinc-800 hover:bg-zinc-700 border border-zinc-700/60 text-xs font-medium text-zinc-300 transition"
+              disabled={saving}
+              className="px-3 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg bg-zinc-800 hover:bg-zinc-700 disabled:opacity-40 border border-zinc-700/60 text-xs font-medium text-zinc-300 transition"
             >
               Cancel
             </button>
             <button
               onClick={handleFinish}
-              disabled={keptCount === 0}
+              disabled={keptCount === 0 || saving}
               className="flex items-center gap-1.5 px-4 py-2 sm:py-1.5 min-h-[40px] sm:min-h-0 rounded-lg bg-zinc-100 hover:bg-white disabled:opacity-40 text-xs font-medium text-zinc-950 transition"
             >
-              <Check className="w-4 h-4" />
+              {saving ? <RefreshCw className="w-4 h-4 animate-spin" /> : <Check className="w-4 h-4" />}
               <span>
-                Keep {keptCount} {keptCount === 1 ? 'sheet' : 'sheets'}
+                {saving
+                  ? 'Saving...'
+                  : `Keep ${keptCount} ${keptCount === 1 ? 'sheet' : 'sheets'}`}
               </span>
             </button>
           </div>
         </div>
+
+        {saveError && (
+          <div className="px-3 sm:px-4 py-2 bg-red-950/70 border-b border-red-800/70 flex items-center justify-between gap-2 text-xs text-red-200 shrink-0">
+            <div className="flex items-center gap-2 min-w-0">
+              <AlertTriangle className="w-4 h-4 text-red-400 shrink-0" />
+              <span className="break-words">{saveError}</span>
+            </div>
+            {onDismissSaveError && (
+              <button
+                type="button"
+                onClick={onDismissSaveError}
+                className="p-1 rounded hover:bg-red-900/60 text-red-300 shrink-0"
+                title="Dismiss error"
+              >
+                <X className="w-3.5 h-3.5" />
+              </button>
+            )}
+          </div>
+        )}
 
         {/* Master Plan Name & Multi-file bar */}
         <div className="px-3 sm:px-4 py-2 bg-zinc-900/90 border-b border-zinc-800/80 flex flex-wrap items-center justify-between gap-2.5 sm:gap-3 text-xs shrink-0">
@@ -1429,7 +1468,12 @@ export const SheetSelectorModal: React.FC<SheetSelectorModalProps> = ({
                 </button>
               </div>
               {aiStatusMsg && (
-                <p className="text-[11px] font-mono tabular-nums text-zinc-400 truncate" title={aiStatusMsg}>
+                <p
+                  className={`text-[11px] font-mono tabular-nums break-words ${
+                    aiStatusTone === 'error' ? 'text-amber-300' : 'text-zinc-400'
+                  }`}
+                  title={aiStatusMsg}
+                >
                   {aiStatusMsg}
                 </p>
               )}

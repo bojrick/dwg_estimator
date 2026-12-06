@@ -1,9 +1,12 @@
+from concurrent.futures import ThreadPoolExecutor
 import hashlib
 import json
 import math
 import os
 import re
+import socket
 import time
+import urllib.error
 import urllib.request
 from typing import Any, Dict, List, Optional, Tuple
 from sqlmodel import Session, select
@@ -110,7 +113,7 @@ def _record_llm_usage(
         f"DeepInfra {task} [{status}] model={model} tokens={total_tokens} cost=${estimated_cost:.6f} latency={rounded_latency:.1f}ms",
         extra=log_extra,
     )
-    return {
+    out_rec: Dict[str, Any] = {
         "task": task,
         "model": model,
         "prompt_tokens": prompt_tokens,
@@ -121,6 +124,9 @@ def _record_llm_usage(
         "cache_hit": cache_hit,
         "status": status,
     }
+    if error_message:
+        out_rec["error_message"] = error_message
+    return out_rec
 
 
 def expand_compound_member_marks(
@@ -209,6 +215,74 @@ def expand_compound_member_marks(
     return result
 
 
+def _compute_llm_hash_key(
+    model: str, task_name: str, system_prompt: str, canonical_payload: str
+) -> str:
+    hash_input = f"{model}:{task_name}:{system_prompt}:{canonical_payload}"
+    return hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
+
+
+def _http_deepinfra_json(
+    *,
+    api_key: str,
+    model: str,
+    system_prompt: str,
+    canonical_payload: str,
+    max_tokens: int,
+    timeout: int,
+) -> Tuple[Optional[Dict[str, Any]], int, int, int, float, Optional[str]]:
+    """Executes the DeepInfra HTTP call without touching SQLAlchemy Session."""
+    t0 = time.perf_counter()
+    body = json.dumps({
+        "model": model,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": canonical_payload},
+        ],
+        "temperature": 0.0,
+        "max_tokens": max_tokens,
+        "response_format": {"type": "json_object"},
+    }).encode("utf-8")
+
+    req = urllib.request.Request(
+        DEEPINFRA_URL,
+        data=body,
+        headers={
+            "Content-Type": "application/json",
+            "Authorization": f"Bearer {api_key}",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw_resp = json.loads(resp.read().decode("utf-8"))
+            content = raw_resp["choices"][0]["message"]["content"]
+            usage_obj = raw_resp.get("usage") or {}
+            prompt_tokens = int(usage_obj.get("prompt_tokens", 0) or 0)
+            completion_tokens = int(usage_obj.get("completion_tokens", 0) or 0)
+            total_tokens = int(usage_obj.get("total_tokens", prompt_tokens + completion_tokens) or 0)
+            parsed = json.loads(content)
+            return parsed, prompt_tokens, completion_tokens, total_tokens, (time.perf_counter() - t0) * 1000.0, None
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace").strip()[:200]
+        except Exception:
+            pass
+        err_msg = f"DeepInfra HTTP {exc.code}: {err_body or exc.reason}"[:300]
+        return None, 0, 0, 0, (time.perf_counter() - t0) * 1000.0, err_msg
+    except (TimeoutError, socket.timeout):
+        return None, 0, 0, 0, (time.perf_counter() - t0) * 1000.0, f"DeepInfra request timed out ({timeout}s)"
+    except urllib.error.URLError as exc:
+        if isinstance(exc.reason, (TimeoutError, socket.timeout)):
+            err_msg = f"DeepInfra request timed out ({timeout}s)"
+        else:
+            err_msg = f"DeepInfra network error: {exc.reason}"[:300]
+        return None, 0, 0, 0, (time.perf_counter() - t0) * 1000.0, err_msg
+    except Exception as exc:
+        return None, 0, 0, 0, (time.perf_counter() - t0) * 1000.0, str(exc)[:300]
+
+
 def _call_deepinfra_json(
     session: Optional[Session],
     task_name: str,
@@ -220,6 +294,7 @@ def _call_deepinfra_json(
     plan_id: Optional[int] = None,
     filename: Optional[str] = None,
     meta_out: Optional[Dict[str, Any]] = None,
+    timeout: int = 60,
 ) -> Optional[Dict[str, Any]]:
     """
     Calls DeepInfra OpenAI-compatible chat completions with strict JSON output,
@@ -227,8 +302,7 @@ def _call_deepinfra_json(
     """
     t0 = time.perf_counter()
     canonical_payload = json.dumps(user_payload, sort_keys=True, ensure_ascii=False)
-    hash_input = f"{model}:{task_name}:{system_prompt}:{canonical_payload}"
-    hash_key = hashlib.sha256(hash_input.encode("utf-8")).hexdigest()
+    hash_key = _compute_llm_hash_key(model, task_name, system_prompt, canonical_payload)
 
     if session is not None:
         cached = session.get(LlmCache, hash_key)
@@ -277,83 +351,62 @@ def _call_deepinfra_json(
             meta_out.update(usage_rec)
         return None
 
-    body = json.dumps({
-        "model": model,
-        "messages": [
-            {"role": "system", "content": system_prompt},
-            {"role": "user", "content": canonical_payload},
-        ],
-        "temperature": 0.0,
-        "max_tokens": max_tokens,
-        "response_format": {"type": "json_object"},
-    }).encode("utf-8")
-
-    req = urllib.request.Request(
-        DEEPINFRA_URL,
-        data=body,
-        headers={
-            "Content-Type": "application/json",
-            "Authorization": f"Bearer {api_key}",
-        },
-        method="POST",
+    parsed, prompt_tokens, completion_tokens, total_tokens, latency_ms, err_msg = _http_deepinfra_json(
+        api_key=api_key,
+        model=model,
+        system_prompt=system_prompt,
+        canonical_payload=canonical_payload,
+        max_tokens=max_tokens,
+        timeout=timeout,
     )
-
-    try:
-        with urllib.request.urlopen(req, timeout=25) as resp:
-            raw_resp = json.loads(resp.read().decode("utf-8"))
-            content = raw_resp["choices"][0]["message"]["content"]
-            usage_obj = raw_resp.get("usage") or {}
-            prompt_tokens = int(usage_obj.get("prompt_tokens", 0) or 0)
-            completion_tokens = int(usage_obj.get("completion_tokens", 0) or 0)
-            total_tokens = int(usage_obj.get("total_tokens", prompt_tokens + completion_tokens) or 0)
-            parsed = json.loads(content)
-            if session is not None:
-                session.merge(
-                    LlmCache(
-                        hash_key=hash_key,
-                        task=task_name,
-                        model=model,
-                        response_json=json.dumps(parsed),
-                        tokens_used=total_tokens,
-                    )
+    if parsed is not None and err_msg is None:
+        if session is not None:
+            session.merge(
+                LlmCache(
+                    hash_key=hash_key,
+                    task=task_name,
+                    model=model,
+                    response_json=json.dumps(parsed),
+                    tokens_used=total_tokens,
                 )
-                session.commit()
-            usage_rec = _record_llm_usage(
-                session,
-                task=task_name,
-                model=model,
-                prompt_tokens=prompt_tokens,
-                completion_tokens=completion_tokens,
-                total_tokens=total_tokens,
-                latency_ms=(time.perf_counter() - t0) * 1000.0,
-                cache_hit=False,
-                status="ok",
-                user_id=user_id,
-                plan_id=plan_id,
-                filename=filename,
             )
-            if meta_out is not None:
-                meta_out.update(usage_rec)
-            return parsed
-    except Exception as exc:
+            session.commit()
         usage_rec = _record_llm_usage(
             session,
             task=task_name,
             model=model,
-            prompt_tokens=0,
-            completion_tokens=0,
-            total_tokens=0,
-            latency_ms=(time.perf_counter() - t0) * 1000.0,
+            prompt_tokens=prompt_tokens,
+            completion_tokens=completion_tokens,
+            total_tokens=total_tokens,
+            latency_ms=latency_ms,
             cache_hit=False,
-            status="error",
-            error_message=str(exc)[:300],
+            status="ok",
             user_id=user_id,
             plan_id=plan_id,
             filename=filename,
         )
         if meta_out is not None:
             meta_out.update(usage_rec)
-        return None
+        return parsed
+
+    usage_rec = _record_llm_usage(
+        session,
+        task=task_name,
+        model=model,
+        prompt_tokens=0,
+        completion_tokens=0,
+        total_tokens=0,
+        latency_ms=latency_ms,
+        cache_hit=False,
+        status="error",
+        error_message=err_msg or "Unknown DeepInfra error",
+        user_id=user_id,
+        plan_id=plan_id,
+        filename=filename,
+    )
+    if meta_out is not None:
+        meta_out.update(usage_rec)
+    return None
 
 
 def analyze_sheets_and_specs(
@@ -1131,8 +1184,13 @@ def ai_refine_detected_sheets(
 
     refined_by_id: Dict[str, Dict[str, Any]] = {}
     statuses: List[str] = []
-    chunk_size = 40
+    error_reasons: List[str] = []
+    chunk_size = 12
+    task_name = "sheet_intelligence_v1"
+    max_tokens = 2200
+    timeout_sec = 60
 
+    chunks_meta: List[Dict[str, Any]] = []
     for start in range(0, len(sheets), chunk_size):
         chunk = sheets[start : start + chunk_size]
         payload = [
@@ -1151,21 +1209,140 @@ def ai_refine_detected_sheets(
             }
             for s in chunk
         ]
-        meta_out: Dict[str, Any] = {}
-        ai_resp = _call_deepinfra_json(
-            session=session,
-            task_name="sheet_intelligence_v1",
-            model=model,
-            system_prompt=system_prompt,
-            user_payload={"filename": filename, "sheets": payload},
-            max_tokens=2400,
-            user_id=user_id,
-            plan_id=plan_id,
-            filename=filename or None,
-            meta_out=meta_out,
-        )
+        canonical_payload = json.dumps({"filename": filename, "sheets": payload}, sort_keys=True, ensure_ascii=False)
+        hash_key = _compute_llm_hash_key(model, task_name, system_prompt, canonical_payload)
+        chunks_meta.append({
+            "canonical_payload": canonical_payload,
+            "hash_key": hash_key,
+            "cached_resp": None,
+        })
+
+    # Check SQLite LlmCache strictly on the main request thread
+    uncached_indices: List[int] = []
+    for idx, cm in enumerate(chunks_meta):
+        if session is not None:
+            cached = session.get(LlmCache, cm["hash_key"])
+            if cached and cached.response_json:
+                try:
+                    t0 = time.perf_counter()
+                    parsed_cached = json.loads(cached.response_json)
+                    usage_rec = _record_llm_usage(
+                        session,
+                        task=task_name,
+                        model=model,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        total_tokens=0,
+                        latency_ms=(time.perf_counter() - t0) * 1000.0,
+                        cache_hit=True,
+                        status="cache_hit",
+                        user_id=user_id,
+                        plan_id=plan_id,
+                        filename=filename or None,
+                        cached_tokens_saved=int(cached.tokens_used or 0),
+                    )
+                    cm["cached_resp"] = parsed_cached
+                    cm["usage_rec"] = usage_rec
+                    continue
+                except Exception:
+                    pass
+        uncached_indices.append(idx)
+
+    api_key = (os.getenv("DEEPINFRA_API") or os.getenv("DEEPINFRA_API_KEY") or "").strip()
+    if uncached_indices:
+        if not api_key:
+            for idx in uncached_indices:
+                usage_rec = _record_llm_usage(
+                    session,
+                    task=task_name,
+                    model=model,
+                    prompt_tokens=0,
+                    completion_tokens=0,
+                    total_tokens=0,
+                    latency_ms=0.0,
+                    cache_hit=False,
+                    status="fallback",
+                    error_message="DEEPINFRA_API not configured on server",
+                    user_id=user_id,
+                    plan_id=plan_id,
+                    filename=filename or None,
+                )
+                chunks_meta[idx]["usage_rec"] = usage_rec
+        else:
+            def _run_chunk(cm: Dict[str, Any]):
+                return _http_deepinfra_json(
+                    api_key=api_key,
+                    model=model,
+                    system_prompt=system_prompt,
+                    canonical_payload=cm["canonical_payload"],
+                    max_tokens=max_tokens,
+                    timeout=timeout_sec,
+                )
+
+            if len(uncached_indices) == 1:
+                idx = uncached_indices[0]
+                http_results = {idx: _run_chunk(chunks_meta[idx])}
+            else:
+                with ThreadPoolExecutor(max_workers=2, thread_name_prefix="ai-sheets") as pool:
+                    fut_map = {idx: pool.submit(_run_chunk, chunks_meta[idx]) for idx in uncached_indices}
+                    http_results = {idx: fut.result() for idx, fut in fut_map.items()}
+
+            # Persist cache and usage logs strictly on the main thread
+            for idx in uncached_indices:
+                cm = chunks_meta[idx]
+                parsed, p_tok, c_tok, t_tok, lat_ms, err_msg = http_results[idx]
+                if parsed is not None and err_msg is None:
+                    if session is not None:
+                        session.merge(
+                            LlmCache(
+                                hash_key=cm["hash_key"],
+                                task=task_name,
+                                model=model,
+                                response_json=json.dumps(parsed),
+                                tokens_used=t_tok,
+                            )
+                        )
+                        session.commit()
+                    usage_rec = _record_llm_usage(
+                        session,
+                        task=task_name,
+                        model=model,
+                        prompt_tokens=p_tok,
+                        completion_tokens=c_tok,
+                        total_tokens=t_tok,
+                        latency_ms=lat_ms,
+                        cache_hit=False,
+                        status="ok",
+                        user_id=user_id,
+                        plan_id=plan_id,
+                        filename=filename or None,
+                    )
+                    cm["cached_resp"] = parsed
+                    cm["usage_rec"] = usage_rec
+                else:
+                    usage_rec = _record_llm_usage(
+                        session,
+                        task=task_name,
+                        model=model,
+                        prompt_tokens=0,
+                        completion_tokens=0,
+                        total_tokens=0,
+                        latency_ms=lat_ms,
+                        cache_hit=False,
+                        status="error",
+                        error_message=err_msg or "DeepInfra request failed",
+                        user_id=user_id,
+                        plan_id=plan_id,
+                        filename=filename or None,
+                    )
+                    cm["usage_rec"] = usage_rec
+
+    for cm in chunks_meta:
+        meta_out = cm.get("usage_rec") or {}
         status = meta_out.get("status", "fallback")
         statuses.append(status)
+        if meta_out.get("error_message"):
+            error_reasons.append(str(meta_out["error_message"]))
         usage_agg["calls"] += 1
         if meta_out.get("cache_hit"):
             usage_agg["cache_hits"] += 1
@@ -1181,6 +1358,7 @@ def ai_refine_detected_sheets(
             2,
         )
 
+        ai_resp = cm.get("cached_resp")
         if ai_resp and isinstance(ai_resp.get("sheets"), list):
             for item in ai_resp["sheets"]:
                 if isinstance(item, dict) and item.get("id"):
@@ -1236,6 +1414,7 @@ def ai_refine_detected_sheets(
         "sheets": out_sheets,
         "usage": usage_agg,
         "source": source,
+        "error_reason": error_reasons[0] if source == "fallback" and error_reasons else None,
     }
 
 

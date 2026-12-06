@@ -1457,12 +1457,12 @@ def merge_dwg_views_to_single_plan(
             new_lines.append({
                 "layer": ln.get("layer", "0"),
                 "color": ln.get("color", "#f1f5f9"),
-                "start": [ln["start"][0] * scale_to_m + dx, ln["start"][1] * scale_to_m + dy],
-                "end": [ln["end"][0] * scale_to_m + dx, ln["end"][1] * scale_to_m + dy],
+                "start": [round(ln["start"][0] * scale_to_m + dx, 4), round(ln["start"][1] * scale_to_m + dy, 4)],
+                "end": [round(ln["end"][0] * scale_to_m + dx, 4), round(ln["end"][1] * scale_to_m + dy, 4)],
             })
 
         for pl in cropped.get("polylines", []):
-            new_pts = [[pt[0] * scale_to_m + dx, pt[1] * scale_to_m + dy] for pt in pl.get("points", [])]
+            new_pts = [[round(pt[0] * scale_to_m + dx, 4), round(pt[1] * scale_to_m + dy, 4)] for pt in pl.get("points", [])]
             new_polylines.append({
                 "layer": pl.get("layer", "0"),
                 "color": pl.get("color", "#f1f5f9"),
@@ -1475,8 +1475,8 @@ def merge_dwg_views_to_single_plan(
                 "layer": ac.get("layer", "0"),
                 "color": ac.get("color", "#f1f5f9"),
                 "type": ac.get("type", "CIRCLE"),
-                "center": [ac["center"][0] * scale_to_m + dx, ac["center"][1] * scale_to_m + dy],
-                "radius": ac["radius"] * scale_to_m,
+                "center": [round(ac["center"][0] * scale_to_m + dx, 4), round(ac["center"][1] * scale_to_m + dy, 4)],
+                "radius": round(ac["radius"] * scale_to_m, 4),
                 "start_angle": ac.get("start_angle", 0),
                 "end_angle": ac.get("end_angle", 360),
             })
@@ -1486,14 +1486,14 @@ def merge_dwg_views_to_single_plan(
                 "layer": t.get("layer", "0"),
                 "color": t.get("color", "#f1f5f9"),
                 "text": t.get("text", ""),
-                "x": t["x"] * scale_to_m + dx,
-                "y": t["y"] * scale_to_m + dy,
-                "height": (t.get("height", 0.25) or 0.25) * scale_to_m,
+                "x": round(t["x"] * scale_to_m + dx, 4),
+                "y": round(t["y"] * scale_to_m + dy, 4),
+                "height": round((t.get("height", 0.25) or 0.25) * scale_to_m, 4),
                 "rotation": t.get("rotation", 0),
             })
 
         for hatch in cropped.get("hatches", []):
-            new_h_pts = [[pt[0] * scale_to_m + dx, pt[1] * scale_to_m + dy] for pt in hatch.get("points", [])]
+            new_h_pts = [[round(pt[0] * scale_to_m + dx, 4), round(pt[1] * scale_to_m + dy, 4)] for pt in hatch.get("points", [])]
             new_hatches.append({
                 "layer": hatch.get("layer", "0"),
                 "color": hatch.get("color", "#f1f5f9"),
@@ -1502,8 +1502,8 @@ def merge_dwg_views_to_single_plan(
 
         for ins in cropped.get("inserts", []):
             pos = ins.get("pos") or [0.0, 0.0]
-            tx = pos[0] * scale_to_m + dx
-            ty = pos[1] * scale_to_m + dy
+            tx = round(pos[0] * scale_to_m + dx, 4)
+            ty = round(pos[1] * scale_to_m + dy, 4)
             new_ins: Dict[str, Any] = {
                 "layer": ins.get("layer", "0"),
                 "name": ins.get("name", ""),
@@ -1513,15 +1513,15 @@ def merge_dwg_views_to_single_plan(
             if ins.get("rotation") is not None:
                 new_ins["rotation"] = ins["rotation"]
             if ins.get("width_raw") is not None:
-                new_ins["width_raw"] = ins["width_raw"] * scale_to_m
+                new_ins["width_raw"] = round(ins["width_raw"] * scale_to_m, 4)
             if ins.get("depth_raw") is not None:
-                new_ins["depth_raw"] = ins["depth_raw"] * scale_to_m
+                new_ins["depth_raw"] = round(ins["depth_raw"] * scale_to_m, 4)
             if isinstance(ins.get("bbox"), list) and len(ins["bbox"]) >= 4:
                 new_ins["bbox"] = [
-                    ins["bbox"][0] * scale_to_m + dx,
-                    ins["bbox"][1] * scale_to_m + dy,
-                    ins["bbox"][2] * scale_to_m + dx,
-                    ins["bbox"][3] * scale_to_m + dy,
+                    round(ins["bbox"][0] * scale_to_m + dx, 4),
+                    round(ins["bbox"][1] * scale_to_m + dy, 4),
+                    round(ins["bbox"][2] * scale_to_m + dx, 4),
+                    round(ins["bbox"][3] * scale_to_m + dy, 4),
                 ]
             new_inserts.append(new_ins)
 
