@@ -200,6 +200,23 @@ sed -e "s|/opt/dwg_estimator|$INSTALL_DIR|g" \
     -e "s|ProtectHome=true|ProtectHome=$PROTECT_HOME|g" \
     "$INSTALL_DIR/deploy/systemd/planvault.service" > /etc/systemd/system/planvault.service
 
+chmod +x "$INSTALL_DIR/deploy/scripts/litestream_run.sh" \
+    "$INSTALL_DIR/scripts/restore_db.sh" \
+    "$INSTALL_DIR/scripts/install_litestream.sh"
+
+# Install Litestream binary & systemd unit (SQLite continuous replication to R2)
+if "$INSTALL_DIR/scripts/install_litestream.sh" /usr/local/bin; then
+    sed -e "s|/opt/dwg_estimator|$INSTALL_DIR|g" \
+        -e "s|/home/ubuntu/dwg_estimator|$INSTALL_DIR|g" \
+        -e "s|ProtectHome=true|ProtectHome=$PROTECT_HOME|g" \
+        "$INSTALL_DIR/deploy/systemd/litestream.service" > /etc/systemd/system/litestream.service
+    systemctl daemon-reload
+    systemctl enable litestream
+    systemctl restart litestream
+else
+    echo "WARNING: Litestream installation failed; continuing without R2 SQLite replication."
+fi
+
 # Install VictoriaLogs binary & systemd unit (bound to 127.0.0.1:9428)
 if "$INSTALL_DIR/scripts/install_victorialogs.sh" /usr/local/bin; then
     sed -e "s|/opt/dwg_estimator|$INSTALL_DIR|g" \

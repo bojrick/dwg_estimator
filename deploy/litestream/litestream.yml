@@ -1,0 +1,14 @@
+dbs:
+  - path: ${LITESTREAM_DB_PATH}
+    replicas:
+      - type: s3
+        bucket: ${LITESTREAM_R2_BUCKET}
+        path: ${LITESTREAM_R2_PATH}
+        endpoint: ${LITESTREAM_R2_ENDPOINT}
+        region: ${LITESTREAM_R2_REGION}
+        access-key-id: ${R2_ACCESS_KEY_ID}
+        secret-access-key: ${R2_SECRET_ACCESS_KEY}
+        force-path-style: true
+        sync-interval: 10s
+        snapshot-interval: 24h
+        retention: 168h

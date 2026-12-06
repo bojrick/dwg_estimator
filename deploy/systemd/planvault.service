@@ -1,6 +1,7 @@
 [Unit]
 Description=Plan Vault PWA FastAPI Backend Service
-After=network.target
+After=network.target litestream.service
+Wants=litestream.service
 
 [Service]
 Type=simple

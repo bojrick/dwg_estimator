@@ -50,6 +50,34 @@ if [ "${SWAP_MB:-0}" -lt 2048 ] && [ ! -f /swapfile ]; then
 fi
 mkdir -p "$INSTALL_DIR/storage/logs"
 chown -R planvault:www-data "$INSTALL_DIR/storage"
+
+PROTECT_HOME="true"
+if [[ "$INSTALL_DIR" == /home/* ]]; then
+    PROTECT_HOME="false"
+fi
+
+chmod +x "$INSTALL_DIR/deploy/scripts/litestream_run.sh" \
+    "$INSTALL_DIR/scripts/restore_db.sh" \
+    "$INSTALL_DIR/scripts/install_litestream.sh"
+
+sed -e "s|/opt/dwg_estimator|$INSTALL_DIR|g" \
+    -e "s|/home/ubuntu/dwg_estimator|$INSTALL_DIR|g" \
+    -e "s|ProtectHome=true|ProtectHome=$PROTECT_HOME|g" \
+    "$INSTALL_DIR/deploy/systemd/planvault.service" > /etc/systemd/system/planvault.service
+
+if "$INSTALL_DIR/scripts/install_litestream.sh" /usr/local/bin; then
+    sed -e "s|/opt/dwg_estimator|$INSTALL_DIR|g" \
+        -e "s|/home/ubuntu/dwg_estimator|$INSTALL_DIR|g" \
+        -e "s|ProtectHome=true|ProtectHome=$PROTECT_HOME|g" \
+        "$INSTALL_DIR/deploy/systemd/litestream.service" > /etc/systemd/system/litestream.service
+    systemctl daemon-reload
+    systemctl enable litestream
+    systemctl restart litestream
+else
+    echo "WARNING: Litestream installation failed; continuing without updating litestream service."
+    systemctl daemon-reload
+fi
+
 systemctl restart planvault
 
 # 5. Reload Nginx

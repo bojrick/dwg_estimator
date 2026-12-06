@@ -1,0 +1,28 @@
+[Unit]
+Description=Litestream SQLite Replication to Cloudflare R2
+After=network.target
+
+[Service]
+Type=simple
+User=planvault
+Group=www-data
+WorkingDirectory=/opt/dwg_estimator
+EnvironmentFile=/opt/dwg_estimator/backend/.env
+
+ExecStartPre=/opt/dwg_estimator/deploy/scripts/litestream_run.sh restore-if-missing
+ExecStart=/opt/dwg_estimator/deploy/scripts/litestream_run.sh replicate
+
+Restart=on-failure
+RestartPreventExitStatus=0
+RestartSec=5s
+
+# Security sandboxing
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/dwg_estimator/storage
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target
