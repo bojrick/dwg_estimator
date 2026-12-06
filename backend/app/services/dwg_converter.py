@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import List, Optional, Tuple
 import ezdxf
 from ezdxf import recover
+from app.services.logger import app_logger
 
 try:
     import fcntl
@@ -180,11 +181,111 @@ def convert_dxf_to_dwg(dxf_path: Path, dwg_path: Path) -> bool:
         return False
 
 
-def load_ezdxf_doc(dxf_path: Path):
-    """Safely loads an ezdxf Document using standard readfile with recover fallback."""
+def _strip_dxf_objects_section(src: Path, dst: Path) -> bool:
+    """Streams an ASCII DXF to dst without its OBJECTS section (handles corrupt ACAD_LAYOUT/IMAGEDEF dicts)."""
+    stripped_any = False
+    in_objects = False
+    with src.open("r", encoding="latin-1", errors="replace") as fin, dst.open(
+        "w", encoding="latin-1", errors="replace"
+    ) as fout:
+        while True:
+            code_line = fin.readline()
+            if not code_line:
+                break
+            val_line = fin.readline()
+            if not val_line:
+                if not in_objects:
+                    fout.write(code_line)
+                break
+
+            code_s = code_line.strip()
+            val_s = val_line.strip()
+
+            if not in_objects:
+                if code_s == "0" and val_s == "SECTION":
+                    c2 = fin.readline()
+                    v2 = fin.readline()
+                    if c2 and v2 and c2.strip() == "2" and v2.strip().upper() == "OBJECTS":
+                        in_objects = True
+                        stripped_any = True
+                        continue
+                    fout.write(code_line)
+                    fout.write(val_line)
+                    if c2:
+                        fout.write(c2)
+                    if v2:
+                        fout.write(v2)
+                    continue
+                fout.write(code_line)
+                fout.write(val_line)
+            else:
+                if code_s == "0" and val_s == "ENDSEC":
+                    in_objects = False
+    return stripped_any
+
+
+def load_ezdxf_doc(dxf_path: Path, source_dwg: Optional[Path] = None):
+    """
+    4-tier resilient DXF loader:
+      1. ezdxf.readfile
+      2. ezdxf.recover.readfile
+      3. Strip corrupt OBJECTS section (preserving layers/blocks/entities) + recover.readfile
+      4. Retry dwg2dxf --minimal if source_dwg is provided
+    """
     try:
         return ezdxf.readfile(str(dxf_path))
-    except Exception:
-        doc, _ = recover.readfile(str(dxf_path))
-        return doc
+    except Exception as exc1:
+        try:
+            doc, _ = recover.readfile(str(dxf_path))
+            app_logger.warning(
+                "DXF loaded via ezdxf.recover fallback for %s (initial error: %s)",
+                dxf_path.name,
+                exc1,
+                extra={"category": "cad_pipeline"},
+            )
+            return doc
+        except Exception as exc2:
+            last_err: Exception = exc2
+            stripped_path = dxf_path.with_name(f".{dxf_path.stem}.no_objects.dxf")
+            try:
+                if _strip_dxf_objects_section(dxf_path, stripped_path):
+                    doc, _ = recover.readfile(str(stripped_path))
+                    app_logger.warning(
+                        "DXF loaded via stripped-OBJECTS recovery for %s (recover error: %s)",
+                        dxf_path.name,
+                        exc2,
+                        extra={"category": "cad_pipeline"},
+                    )
+                    return doc
+            except Exception as exc3:
+                last_err = exc3
+            finally:
+                stripped_path.unlink(missing_ok=True)
+
+            if source_dwg is not None and source_dwg.suffix.lower() == ".dwg" and source_dwg.exists():
+                min_target = dxf_path.with_name(f".{dxf_path.stem}.minimal.dxf")
+                try:
+                    dwg2dxf_bin = find_binary("dwg2dxf")
+                    with _dwg_convert_lock():
+                        min_out, _, _ = _run_dwg2dxf(
+                            dwg2dxf_bin, source_dwg, dxf_path.parent, min_target, ["--minimal"]
+                        )
+                    if min_out is not None:
+                        try:
+                            doc = ezdxf.readfile(str(min_out))
+                        except Exception:
+                            doc, _ = recover.readfile(str(min_out))
+                        app_logger.warning(
+                            "DXF loaded via dwg2dxf --minimal fallback for %s (layers/blocks may be reduced; error: %s)",
+                            source_dwg.name,
+                            last_err,
+                            extra={"category": "cad_pipeline"},
+                        )
+                        return doc
+                except Exception as exc4:
+                    last_err = exc4
+                finally:
+                    min_target.unlink(missing_ok=True)
+
+            raise last_err
 

@@ -362,6 +362,73 @@ def test_guest_upload_endpoints_http():
         thread.join(timeout=3)
 
 
+def test_load_ezdxf_doc_recovers_corrupt_imagedef_in_acad_layout():
+    import pytest
+    from ezdxf.lldxf.const import DXFAttributeError
+    from ezdxf import recover
+    from app.services import logger as logger_mod
+
+    with tempfile.TemporaryDirectory(prefix="dxf_imagedef_test_") as td:
+        td_path = Path(td)
+        dxf_path = td_path / "corrupt_layout.dxf"
+
+        doc = ezdxf.new("R2010")
+        doc.layers.add("WALLS", color=1)
+        blk = doc.blocks.new("DOOR_BLK")
+        blk.add_line((0, 0), (0, 0.9))
+        msp = doc.modelspace()
+        msp.add_line((0, 0), (5, 0), dxfattribs={"layer": "WALLS"})
+        msp.add_blockref("DOOR_BLK", (2, 0), dxfattribs={"layer": "WALLS"})
+        doc.saveas(str(dxf_path))
+
+        # Corrupt OBJECTS: turn a PaperSpace LAYOUT entity in OBJECTS into an IMAGEDEF
+        raw = dxf_path.read_text(encoding="utf-8")
+        assert "\n  0\nLAYOUT\n" in raw
+        corrupt_raw = raw.replace("\n  0\nLAYOUT\n", "\n  0\nIMAGEDEF\n", 1)
+        dxf_path.write_text(corrupt_raw, encoding="utf-8")
+
+        with pytest.raises(DXFAttributeError, match="IMAGEDEF"):
+            ezdxf.readfile(str(dxf_path))
+        with pytest.raises(DXFAttributeError, match="IMAGEDEF"):
+            recover.readfile(str(dxf_path))
+
+        loaded = dwg_converter_mod.load_ezdxf_doc(dxf_path)
+        assert "WALLS" in loaded.layers
+        assert "DOOR_BLK" in loaded.blocks
+        assert len(loaded.modelspace()) >= 2
+        logs = logger_mod.get_logs(source="backend", search="stripped-OBJECTS", limit=10)
+        assert logs["total"] >= 1
+        assert logs["logs"][0]["extra"]["category"] == "cad_pipeline"
+
+
+def test_load_ezdxf_doc_tier4_minimal_fallback():
+    with tempfile.TemporaryDirectory(prefix="dxf_tier4_test_") as td:
+        td_path = Path(td)
+        bad_dxf = td_path / "broken.dxf"
+        bad_dxf.write_text("NOT_A_VALID_DXF_AT_ALL", encoding="utf-8")
+        dummy_dwg = td_path / "source.dwg"
+        dummy_dwg.write_bytes(b"AC1024dummy")
+
+        def fake_run(dwg2dxf_bin, input_path, output_dir, target_dxf, extra_args):
+            if "--minimal" in extra_args:
+                min_doc = ezdxf.new("R2010")
+                min_doc.modelspace().add_line((0, 0), (3, 4))
+                min_doc.saveas(str(target_dxf))
+                return target_dxf, 0, ""
+            return None, 1, "failed"
+
+        orig_find = dwg_converter_mod.find_binary
+        orig_run = dwg_converter_mod._run_dwg2dxf
+        dwg_converter_mod.find_binary = lambda name: "/usr/bin/true"
+        dwg_converter_mod._run_dwg2dxf = fake_run
+        try:
+            loaded = dwg_converter_mod.load_ezdxf_doc(bad_dxf, source_dwg=dummy_dwg)
+            assert len(loaded.modelspace()) == 1
+        finally:
+            dwg_converter_mod.find_binary = orig_find
+            dwg_converter_mod._run_dwg2dxf = orig_run
+
+
 if __name__ == "__main__":
     try:
         test_ensure_dxf_non_utf8_stderr()
@@ -369,6 +436,8 @@ if __name__ == "__main__":
         test_ensure_dxf_oom_message_when_all_attempts_killed()
         test_non_finite_floats_sanitized_in_dxf()
         test_guest_upload_endpoints_http()
+        test_load_ezdxf_doc_recovers_corrupt_imagedef_in_acad_layout()
+        test_load_ezdxf_doc_tier4_minimal_fallback()
         print("✓ ALL GUEST UPLOAD TESTS PASSED!")
     finally:
         _TMP_DIR.cleanup()

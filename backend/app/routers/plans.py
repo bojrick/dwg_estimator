@@ -220,7 +220,7 @@ def _process_dwg_for_plan(
         orig_path.write_bytes(dwg_bytes)
 
         dxf_path, _ = ensure_dxf(orig_path, work_dir)
-        doc = load_ezdxf_doc(dxf_path)
+        doc = load_ezdxf_doc(dxf_path, source_dwg=orig_path)
         full_raw = extract_dxf_raw_entities(dxf_path, doc=doc)
 
         matched_sheet = None
@@ -474,7 +474,7 @@ async def _save_upload_to_path(upload: UploadFile, dest: Path) -> int:
 def _parse_cad_path(in_path: Path, work_dir: Path) -> Dict[str, Any]:
     work_dir.mkdir(parents=True, exist_ok=True)
     dxf_path, _ = ensure_dxf(in_path, work_dir)
-    doc = load_ezdxf_doc(dxf_path)
+    doc = load_ezdxf_doc(dxf_path, source_dwg=in_path)
     raw_data = extract_dxf_raw_entities(dxf_path, doc=doc)
     cleaned_raw = clean_raw_data_to_sheet(raw_data, None)
     del doc
@@ -798,7 +798,7 @@ async def create_plan(
                     f_path = temp_dir / f_name
                     f_path.write_bytes(f_bytes)
                     dxf_path, _ = ensure_dxf(f_path, temp_dir)
-                    doc = load_ezdxf_doc(dxf_path)
+                    doc = load_ezdxf_doc(dxf_path, source_dwg=f_path)
                     raw_entities = extract_dxf_raw_entities(dxf_path, doc=doc)
                     cleaned_entities = clean_raw_data_to_sheet(raw_entities, None)
                     file_id = f"file_{idx}"
